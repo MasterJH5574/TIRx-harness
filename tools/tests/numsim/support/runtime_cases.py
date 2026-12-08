@@ -1399,6 +1399,16 @@ RUNTIME_CASES = (
         tests=("runtime/test_gate_intrinsics.py::test_gate_intrinsics_match_float32_semantics",),
     ),
     RuntimeCase(
+        target_ids=(
+            "call:prim.erf",
+            "call:prim.exp2",
+            "call:prim.pow",
+            "call:prim.sqrt",
+            "call:prim.tanh",
+        ),
+        tests=("runtime/test_math_intrinsics.py::test_math_intrinsics_match_float32_semantics",),
+    ),
+    RuntimeCase(
         target_ids=("call:prim.if_then_else",),
         tests=(
             "runtime/test_dynamic_pure_call_runtime_domains.py::test_complete_if_then_else_domain_executes_both_branches",

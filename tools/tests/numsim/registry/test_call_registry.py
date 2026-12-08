@@ -94,13 +94,19 @@ def test_registry_remains_closed_for_unregistered_calls():
         "prim.fabs",
         "prim.log1p",
         "prim.sigmoid",
+        "prim.exp2",
+        "prim.sqrt",
+        "prim.tanh",
+        "prim.erf",
     ],
 )
 def test_registry_accepts_float32_gate_intrinsics(op_name: str):
     assert _accepted("float32", op_name, "T.float32(1)")
 
 
-@pytest.mark.parametrize("op_name", ["prim.fabs", "prim.log1p", "prim.sigmoid"])
+@pytest.mark.parametrize(
+    "op_name", ["prim.fabs", "prim.log1p", "prim.sigmoid", "prim.exp2", "prim.sqrt", "prim.tanh", "prim.erf"]
+)
 def test_gate_intrinsics_reject_unmodeled_float64_forms(op_name: str):
     assert f"Call({op_name}(float64)->float64)" in _rejected("float64", op_name, "T.float64(1)")
 
@@ -217,3 +223,10 @@ def test_registry_exposes_scalar_and_collective_names():
     assert _accepted("float32", "prim.fma", "T.float32(1)", "T.float32(1)", "T.float32(1)")
     assert _accepted("handle", "tirx.reinterpret", "T.uint64(1)")
     assert _accepted("uint64", "tirx.reinterpret", "values.ptr_to([lane])", value_dtype="uint8")
+
+
+def test_registry_accepts_float32_pow_and_rejects_float64():
+    assert _accepted("float32", "prim.pow", "T.float32(2)", "T.float32(1.5)")
+    assert "Call(prim.pow(float64, float64)->float64)" in _rejected(
+        "float64", "prim.pow", "T.float64(2)", "T.float64(1.5)"
+    )

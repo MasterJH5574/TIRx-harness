@@ -437,6 +437,10 @@ fn validate_fabs(_ctx: &Ctx, s: &CallSignature) -> Result<bool, String> {
     exact(s, "float32", &["float32"])
 }
 
+fn validate_pow(_ctx: &Ctx, s: &CallSignature) -> Result<bool, String> {
+    exact(s, "float32", &["float32", "float32"])
+}
+
 fn validate_cuda_thread_rank(_ctx: &Ctx, s: &CallSignature) -> Result<bool, String> {
     exact(s, "int32", &[])
 }
@@ -2881,6 +2885,71 @@ pub fn exp(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustValue>> 
         .with_call_expr(call.node, |emitter| {
             let expr = call.node;
             emitter.emit_unary_atom(expr, "exp", "f32", ".exp()")
+        })
+        .map(Some)
+}
+pub fn exp2(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustValue>> {
+    let signature = signature(call.node, call.call)?;
+    check_signature(&signature, validate_fabs(emitter.ctx, &signature))?;
+
+    emitter
+        .with_call_expr(call.node, |emitter| {
+            let expr = call.node;
+            emitter.emit_unary_atom(expr, "exp2", "f32", ".exp2()")
+        })
+        .map(Some)
+}
+pub fn sqrt(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustValue>> {
+    let signature = signature(call.node, call.call)?;
+    check_signature(&signature, validate_fabs(emitter.ctx, &signature))?;
+
+    emitter
+        .with_call_expr(call.node, |emitter| {
+            let expr = call.node;
+            emitter.emit_unary_atom(expr, "sqrt", "f32", ".sqrt()")
+        })
+        .map(Some)
+}
+pub fn tanh(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustValue>> {
+    let signature = signature(call.node, call.call)?;
+    check_signature(&signature, validate_fabs(emitter.ctx, &signature))?;
+
+    emitter
+        .with_call_expr(call.node, |emitter| {
+            let expr = call.node;
+            emitter.emit_unary_atom(expr, "tanh", "f32", ".tanh()")
+        })
+        .map(Some)
+}
+pub fn erf(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustValue>> {
+    let signature = signature(call.node, call.call)?;
+    check_signature(&signature, validate_fabs(emitter.ctx, &signature))?;
+
+    emitter
+        .with_call_expr(call.node, |emitter| {
+            let expr = call.node;
+            {
+                let arguments = emitter.emit_arguments(expr)?;
+                emitter.emit_call_atom("erf", &arguments, "f32", |codes| {
+                    format!("prim_erf_f32({})", codes[0])
+                })
+            }
+        })
+        .map(Some)
+}
+pub fn pow(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustValue>> {
+    let signature = signature(call.node, call.call)?;
+    check_signature(&signature, validate_pow(emitter.ctx, &signature))?;
+
+    emitter
+        .with_call_expr(call.node, |emitter| {
+            let expr = call.node;
+            {
+                let arguments = emitter.emit_arguments(expr)?;
+                emitter.emit_call_atom("pow", &arguments, "f32", |codes| {
+                    format!("({}).powf({})", codes[0], codes[1])
+                })
+            }
         })
         .map(Some)
 }

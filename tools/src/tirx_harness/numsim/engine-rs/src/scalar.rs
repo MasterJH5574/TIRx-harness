@@ -485,6 +485,12 @@ pub fn ptx_lg2_approx_ftz_f32(value: f32) -> f32 {
     flush_subnormal_f32(libm::log2(value as f64) as f32)
 }
 
+/// CUDA erff, as the other accurate float32 intrinsics: the correctly rounded result of the f64
+/// software erf (Rust std has no erf).
+pub fn prim_erf_f32(value: f32) -> f32 {
+    libm::erf(value as f64) as f32
+}
+
 pub fn ptx_tanh_approx_f32(value: f32) -> f32 {
     // Use one target-independent software representative rather than replaying
     // an architecture-specific tanh.approx polynomial.
