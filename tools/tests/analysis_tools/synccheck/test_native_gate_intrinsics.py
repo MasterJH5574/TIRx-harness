@@ -16,6 +16,8 @@ def gate_intrinsics(output: T.Tensor((1,), "float32")):
     if lane == 0:
         value: T.float32 = T.float32(-0.5)
         output[0] = T.abs(value) + T.log1p(T.exp(value)) + T.sigmoid(value)
+        output[0] += T.exp2(value) + T.sqrt(T.abs(value)) + T.tanh(value)
+        output[0] += T.pow(T.abs(value), T.float32(1.5)) + T.erf(value)
 
 
 def test_native_synccheck_accepts_scalar_gate_intrinsics(tmp_path):
