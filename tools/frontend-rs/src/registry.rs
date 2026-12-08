@@ -732,6 +732,7 @@ pub const OPS: &[OpRow] = &[
     OpRow::new("tirx.ptx.tcgen05_ld_spcompress", "raw_tcgen", crate::emit::raw_tcgen::emit_ldst).reason(TCGEN_COMPRESSED_TRANSFER),
     OpRow::new("tirx.ptx.tcgen05_ld_split", "raw_tcgen", crate::emit::raw_tcgen::emit_ldst).reason(TCGEN_TRANSFER),
     OpRow::new("tirx.ptx.tcgen05_mma_ashift_collector_b_ts", "raw_tcgen_mma", crate::emit::raw_tcgen::emit_mma).reason(TCGEN_MMA_COLLECTOR),
+    OpRow::new("tirx.ptx.tcgen05_mma_ashift_ts", "unreviewed_target_ptx", crate::emit::calls::rejected).support("rejected").reason(UNREVIEWED_TARGET_PTX_REASON),
     OpRow::new("tirx.ptx.tcgen05_mma_block_scale_block_ss", "raw_tcgen_mma", crate::emit::raw_tcgen::emit_mma).reason(TCGEN_MMA_BLOCK),
     OpRow::new("tirx.ptx.tcgen05_mma_block_scale_block_ts", "raw_tcgen_mma", crate::emit::raw_tcgen::emit_mma).reason(TCGEN_MMA_BLOCK),
     OpRow::new("tirx.ptx.tcgen05_mma_block_scale_collector_ab_ss", "raw_tcgen_mma", crate::emit::raw_tcgen::emit_mma).reason(TCGEN_MMA_BLOCK),
