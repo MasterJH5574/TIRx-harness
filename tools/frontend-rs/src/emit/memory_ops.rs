@@ -326,8 +326,8 @@ impl<'a> Emitter<'a> {
         } else {
             variant = cp_async_variant(parts.byte_count, "");
         }
-        let source = self.emit_expr(&parts.source)?;
-        let source = self.emit_raw_generic_pointer(source, &source_access_mask)?;
+        let source =
+            self.emit_address_pointer(&parts.source, "global", None, &source_access_mask)?;
         let arguments = format!(
             "({}, {}{})",
             abi::address("v2::Shared", &abi::cloned(&destination.code), None),

@@ -294,10 +294,12 @@ impl<'a> Emitter<'a> {
     ) -> AResult<RustValue> {
         let value = match value {
             Some(value) => value,
-            None => match self.global_address_of_pointer(address, space)? {
-                Some(pointer) => return Ok(pointer),
-                None => self.emit_expr(address)?,
-            },
+            None => {
+                if let Some(pointer) = self.global_root_pointer(address, space, active_mask)? {
+                    return Ok(pointer);
+                }
+                self.emit_expr(address)?
+            }
         };
         if value.rust_type == "PhysicalPtr" {
             return Ok(value);
@@ -319,48 +321,98 @@ impl<'a> Emitter<'a> {
         self.emit_raw_generic_pointer(value, active_mask)
     }
 
-    /// The pointer of an exact `address_of(G[indices])` on a global tensor
-    /// parameter `G`, addressed by a global or generic access, keeps `G` as
-    /// its allocation: the access is checked against `G` itself, as CUDA
-    /// dereferences `&G[indices]`. The same element through its integer
-    /// generic address resolves to whichever allocation owns those bits, and
-    /// to no binding at all (an incomplete analysis) once it leaves `G`.
-    /// Only parameters qualify: a declared view of an allocation may be
-    /// indexed past its own extent while staying inside the allocation, and
-    /// its integer address resolves that correctly.
-    fn global_address_of_pointer(
+    /// The global tensor parameter `G` a pointer expression is derived from:
+    /// through `ptr_byte_offset`, `T.ptx.addr` and `reinterpret` layers, the
+    /// tensor of a `tensor_data_ptr` or an exact `address_of(T[indices])`,
+    /// where `T` is `G` itself or a declared view whose storage root is `G`.
+    fn global_parameter_root(&self, address: &ObjectRef) -> AResult<Option<tvm_tirx::ir::Var>> {
+        let mut node = address.clone();
+        loop {
+            let Some(call) = node.downcast_ref::<CallObj>() else {
+                return Ok(None);
+            };
+            let name = call_op_name(call)?;
+            let next = match name.as_deref() {
+                Some("tirx.ptr_byte_offset" | "tirx.ptx.addr") if call.args.len() == 2 => {
+                    oref(call.args[0].clone())
+                }
+                Some("tirx.reinterpret") if call.args.len() == 1 => oref(call.args[0].clone()),
+                _ => break,
+            };
+            node = next;
+        }
+        let tensor = match crate::decode::projected_buffer(&node)? {
+            Some(tensor) => tensor,
+            None => {
+                let Some(call) = node.downcast_ref::<CallObj>() else {
+                    return Ok(None);
+                };
+                if call_op_name(call)?.as_deref() != Some("tirx.address_of") || call.args.len() != 1
+                {
+                    return Ok(None);
+                }
+                let argument = oref(call.args[0].clone());
+                let Some(load) = argument.downcast_ref::<TensorLoadObj>() else {
+                    return Ok(None);
+                };
+                let Some(tensor) = as_buffer(&oref(load.source.clone())) else {
+                    return Ok(None);
+                };
+                tensor
+            }
+        };
+        let Some(root) = as_buffer(&self.buffer_bindings.storage_key(&tensor)?) else {
+            return Ok(None);
+        };
+        Ok((buffer_scope(&root) == "global"
+            && self.params.iter().any(|parameter| same(parameter, &root)))
+        .then_some(root))
+    }
+
+    /// A global or generic access through a pointer derived from a global
+    /// tensor parameter `G` is checked against `G`, as CUDA dereferences a
+    /// pointer formed from `G`: `&G[indices]`, `G.data` moved by
+    /// `ptr_byte_offset` (how a kernel retypes `G`; `txl.ptx.addr` spells
+    /// it too) or `reinterpret`, or an element of a view declared over `G`.
+    /// The address is lowered once, as before, and its integer value is
+    /// taken relative to `G`'s own address: the same allocation and offset
+    /// for an access inside `G`, an out-of-bounds error of `G` past it.
+    /// Resolved against the whole memory map instead, an address past `G`
+    /// named no binding (an incomplete analysis), or silently whichever
+    /// tensor the arena placed there. A view keeps its allocation's bounds,
+    /// not its own extent: it may be indexed past its extent inside `G`.
+    fn global_root_pointer(
         &mut self,
         address: &ObjectRef,
         space: &str,
+        active_mask: &str,
     ) -> AResult<Option<RustValue>> {
         if !(space.is_empty() || space == "global") {
             return Ok(None);
         }
-        let Some(call) = address.downcast_ref::<CallObj>() else {
+        let Some(root) = self.global_parameter_root(address)? else {
             return Ok(None);
         };
-        if call_op_name(call)?.as_deref() != Some("tirx.address_of") || call.args.len() != 1 {
-            return Ok(None);
+        let value = self.emit_expr(address)?;
+        if value.rust_type == "PhysicalPtr" {
+            return Ok(Some(value));
         }
-        let argument = oref(call.args[0].clone());
-        let Some(load) = argument.downcast_ref::<TensorLoadObj>() else {
-            return Ok(None);
-        };
-        let Some(source) = as_buffer(&oref(load.source.clone())) else {
-            return Ok(None);
-        };
-        if buffer_scope(&source) != "global"
-            || !self.params.iter().any(|parameter| same(parameter, &source))
-        {
-            return Ok(None);
+        let value = self.as_warp_value(value);
+        if value.rust_type != "u64" {
+            return unsupported(format!(
+                "global address lowered to {}, expected u64",
+                value.rust_type
+            ));
         }
-        // Lower the call as before, for its bookkeeping; only its integer
-        // result is replaced.
-        self.emit_expr(address)?;
-        let indices: Vec<Expr> = load.indices.iter().map(|x| x.clone().into()).collect();
-        let pointer = self.emit_buffer_address(&source, &indices)?;
-        let name = self.control_name("global_address_of_pointer");
-        self.emit_line(&format!("let {name} = {};", pointer.code));
+        let root_reference = self.buffer_ref(&root)?;
+        let name = self.control_name("global_root_pointer");
+        self.emit_line(&format!(
+            "let {name} = {{ let root = PhysicalPtr::new({root_reference}.clone(), WarpValue::splat(0_i64), 1); \
+             let origin = root.generic_addresses_u64(&ctx, {active_mask})?; \
+             let offsets = WarpValue::from_fn(|lane| {}[lane].wrapping_sub(origin[lane]) as i64); \
+             physical_ptr_byte_offset(&root, &offsets, 1_usize, {active_mask})? }};",
+            value.code
+        ));
         Ok(Some(RustValue::new(name, "PhysicalPtr", Uniformity::Varying)))
     }
 
