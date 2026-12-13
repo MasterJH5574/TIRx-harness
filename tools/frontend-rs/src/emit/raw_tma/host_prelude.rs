@@ -9,7 +9,8 @@ use std::collections::HashSet;
 use crate::analyze::buffers::{call_op_name, BufferBindings};
 use crate::analyze::util::{
     as_buffer, buffer_dtype, dtype_of, dtype_text, ffi_error, ffi_text, function_body, int_const,
-    int_imm, kind, oref, prim, same, scalar_bind, unsupported, AResult, Json,
+    int_imm, kind, node_span, oref, prim, same, scalar_bind, span_json, unsupported, AResult,
+    Failure, Json,
 };
 use tvm_tirx::sym::Analyzer;
 use tvm_tirx::ir::StringImmObj;
@@ -266,6 +267,16 @@ impl Context<'_> {
         }
         let (base_buffer, base_byte_offset) =
             self.base_buffer_and_offset(bindings, oref(args[4].clone()))?;
+        self.check_encode_rules(
+            call,
+            &base_buffer,
+            &dtype,
+            rank,
+            &args,
+            &interleave,
+            &swizzle,
+            &fp4_shared_layout,
+        )?;
         Ok(serde_json::json!({
             "name": ffi_text(&variable.name), "base_buffer": base_buffer,
             "base_byte_offset": base_byte_offset, "dtype": dtype,
@@ -275,6 +286,67 @@ impl Context<'_> {
             "interleave": interleave, "swizzle": swizzle,
             "l2_promotion": l2_promotion, "fill_mode": fill_mode,
         }))
+    }
+
+    /// Fail with `Failure::InvalidLaunch` when `cuTensorMapEncodeTiled`
+    /// rejects the descriptor, so the host prelude fails before the kernel is
+    /// launched. Only the documented rules for a non-interleaved descriptor of
+    /// whole-byte elements with a static inner box are checked: the inner box
+    /// (`boxDim[0] * elementSize`) must be a multiple of 16 bytes, and with a
+    /// swizzle mode it must not exceed the swizzle span (32, 64 or 128 bytes).
+    #[allow(clippy::too_many_arguments)]
+    fn check_encode_rules(
+        &self,
+        call: &Call,
+        base_buffer: &str,
+        dtype: &str,
+        rank: usize,
+        args: &[&Expr],
+        interleave: &Json,
+        swizzle: &Json,
+        fp4_shared_layout: &Json,
+    ) -> AResult<()> {
+        if !interleave.is_null() || !fp4_shared_layout.is_null() {
+            return Ok(());
+        }
+        let Ok(element) = DLDataType::try_from_str(dtype) else {
+            return Ok(());
+        };
+        let element_bits = i64::from(element.bits) * i64::from(element.lanes);
+        if element_bits <= 0 || element_bits % 8 != 0 {
+            return Ok(());
+        }
+        let inner_box = oref(self.simplify(&oref(args[4 + 2 * rank].clone()))?);
+        let Some(inner_box) = int_imm(&inner_box).filter(|value| *value > 0) else {
+            return Ok(());
+        };
+        let inner_bytes = inner_box * element_bits / 8;
+        let violation = if inner_bytes % 16 != 0 {
+            Some(format!(
+                "its inner box is {inner_bytes} bytes (boxDim[0]={inner_box} x {dtype}), \
+                 not a multiple of 16 bytes"
+            ))
+        } else {
+            swizzle.as_str().and_then(|mode| {
+                let span: i64 = mode.trim_end_matches('B').parse().ok()?;
+                (inner_bytes > span).then(|| {
+                    format!(
+                        "its inner box is {inner_bytes} bytes (boxDim[0]={inner_box} x {dtype}), \
+                         exceeding the {span}-byte span of swizzle {mode}"
+                    )
+                })
+            })
+        };
+        match violation {
+            None => Ok(()),
+            Some(reason) => Err(Failure::InvalidLaunch {
+                message: format!(
+                    "TensorMap over {base_buffer}: cuTensorMapEncodeTiled rejects the descriptor \
+                     because {reason}; the host encode fails, so the kernel is never launched"
+                ),
+                span: span_json(node_span(&oref(call.clone())).as_ref()),
+            }),
+        }
     }
 }
 
