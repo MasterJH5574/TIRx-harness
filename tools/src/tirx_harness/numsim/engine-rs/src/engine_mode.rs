@@ -380,6 +380,11 @@ pub(crate) trait EngineModeImpl: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Observe that a warp's body finished successfully: none of its lanes
+    /// issues another operation. Asynchronous work it started may still
+    /// complete; that completion is observed on its own.
+    fn after_warp_exit(_state: &Self::LaunchState, _global_warp_id: usize) {}
+
     /// Begin one checker-visible global-memory transaction over `spans` (the
     /// global bytes the operation touches; an empty list joins no
     /// transaction).

@@ -360,6 +360,14 @@ impl LaunchSelection {
             .count()
     }
 
+    pub(crate) fn selected_warp_ids(&self, topology: LaunchTopology) -> BTreeSet<usize> {
+        topology
+            .warp_contexts()
+            .filter(|context| self.includes(*context))
+            .map(|context| context.global_warp_id())
+            .collect()
+    }
+
     pub(crate) fn selected_cluster_ids(&self, topology: LaunchTopology) -> Vec<usize> {
         topology
             .warp_contexts()
@@ -702,11 +710,20 @@ where
                 services,
                 Arc::clone(&mode_state),
             );
-            release_private_on_exit(
+            let global_warp_id = context.global_warp_id();
+            let body = release_private_on_exit(
                 physical.clone(),
-                context.global_warp_id(),
+                global_warp_id,
                 Box::pin(make_warp(WarpEngine::new(context, kernel))),
-            )
+            );
+            let mode_state = Arc::clone(&mode_state);
+            async move {
+                let result = body.await;
+                if result.is_ok() {
+                    M::after_warp_exit(&mode_state, global_warp_id);
+                }
+                result
+            }
         },
     )
 }

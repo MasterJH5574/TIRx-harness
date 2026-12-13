@@ -95,6 +95,7 @@ where
         )
     };
     mode_state.set_global_memory_model_enabled(global_memory_model_enabled);
+    mode_state.set_launch_warps(selection.selected_warp_ids(topology));
     let mode_state = Arc::new(mode_state);
     // Keep one arena reference past the launch so the generated caller's own
     // handles are no longer the last owners; the arena (hundreds of thousands

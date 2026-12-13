@@ -2960,7 +2960,9 @@ struct GlobalActorState {
     /// The lane appeared after the collector retired entries and has not yet
     /// been shown to dominate the retirement watermark: its next global
     /// access is reported as `RetiredRecordsUnobserved` (see
-    /// `AsyncClockRegistry::retirement`).
+    /// `AsyncClockRegistry::retirement`). Nothing retires before every lane
+    /// of the launch has state (`GlobalRaceState::meet_actor_clocks`), so
+    /// this only fails closed for a lane the launch did not account for.
     laggard: bool,
 }
 
@@ -10305,6 +10307,13 @@ impl GlobalFloor {
         self.bottom
     }
 
+    /// Account for a lane that has observed nothing: the floor then
+    /// dominates nothing.
+    pub(crate) fn meet_bottom(&mut self) {
+        debug_assert!(!self.finished, "a finished floor accepts no more clocks");
+        self.bottom = true;
+    }
+
     /// Account for `clock`; call [`Self::finish`] once every clock is in.
     pub(crate) fn meet(&mut self, clock: &SparseLaneClock) {
         debug_assert!(!self.finished, "a finished floor accepts no more clocks");
@@ -10630,17 +10639,44 @@ impl GlobalRaceShared {
 }
 
 impl GlobalRaceState {
-    /// Lower `floor` to what every actor of this shard has observed. A lane
-    /// that has no state yet has observed nothing, and may still access
-    /// memory later, so it makes the floor bottom.
-    /// Meets the present actors' clocks into `floor` and returns how many
-    /// there were. Lanes without global state are skipped: they never
-    /// touched global memory nor acquired a global release, so their clocks
-    /// are bottom by construction and would pin every record forever (two
-    /// warps per cluster on MegaMoE). A lane that appears after a retirement
-    /// is marked a laggard instead and reports an analysis gap on its first
-    /// global access unless it has caught up with the retirement watermark.
-    pub(crate) fn meet_actor_clocks(&self, floor: &mut GlobalFloor) -> usize {
+    /// Lower `floor` to what every lane of the launch in `warps` has
+    /// observed, and return how many clocks were met. The launch's lanes are
+    /// those of the warps in `launch_warps` (every warp when `None`), minus
+    /// the upper lanes a partial warp does not have.
+    ///
+    /// A lane of the launch without global state has observed nothing yet
+    /// and may still access global memory, or acquire a barrier payload,
+    /// later: it makes the floor bottom, so nothing retires that such a lane
+    /// could still race with. Skipping it instead retired records a later
+    /// lane had not observed, and that lane's first global access was then
+    /// an analysis gap (`RetiredRecordsUnobserved`) rather than checked.
+    ///
+    /// A warp `exited` reports finished accesses nothing more: its lanes
+    /// without global state never touched global memory, issued a global
+    /// copy or acquired a payload, and never will, so they bound nothing.
+    /// Its lanes with state are met like any other.
+    pub(crate) fn meet_actor_clocks(
+        &self,
+        floor: &mut GlobalFloor,
+        warps: std::ops::Range<usize>,
+        launch_warps: Option<&BTreeSet<usize>>,
+        exited: impl Fn(usize) -> bool,
+    ) -> usize {
+        for warp in warps {
+            if launch_warps.is_some_and(|selected| !selected.contains(&warp)) || exited(warp) {
+                continue;
+            }
+            let lanes = self
+                .topology
+                .map_or(WarpMask::FULL, |topology| topology.lane_mask_for_warp(warp));
+            if lanes
+                .into_iter()
+                .any(|lane| self.actors.get(&GlobalActor::new(warp, lane)).is_none())
+            {
+                floor.meet_bottom();
+                return 0;
+            }
+        }
         let mut present = 0;
         for state in self.actors.slots.iter().flatten() {
             floor.meet(&state.clock);
@@ -11472,31 +11508,126 @@ mod tests {
         assert!(eager.replay_storage_stats().event_count >= 4);
     }
 
+    fn word_access(lane: usize, sequence: u64, kind: PhysicalAccessKind) -> PhysicalAccessBatch {
+        batch_range_in_allocation(
+            PhysicalAllocationId::new(9),
+            0,
+            lane,
+            sequence,
+            kind,
+            0,
+            4,
+            MemoryAccessSemantics::plain(),
+        )
+    }
+
     #[test]
-    fn global_floor_skips_stateless_lanes_and_flags_lanes_that_appear_after_a_retirement() {
+    fn global_floor_retires_nothing_a_stateless_launch_lane_could_race_with() {
         let topology = LaunchTopology::new(1, 1, 1).unwrap();
         let mut state = GlobalRaceState::new(Some(topology));
         let barrier = PhysicalBarrierId::new(7, 0, 0);
-        let write = batch_range_in_allocation(
-            PhysicalAllocationId::new(9),
-            0,
-            0,
-            1,
-            PhysicalAccessKind::Write,
-            0,
-            4,
-            MemoryAccessSemantics::plain(),
-        );
-        let read = batch_range_in_allocation(
-            PhysicalAllocationId::new(9),
-            0,
-            1,
-            2,
-            PhysicalAccessKind::Read,
-            0,
-            4,
-            MemoryAccessSemantics::plain(),
-        );
+        commit(&mut state, &word_access(0, 1, PhysicalAccessKind::Write));
+        state
+            .physical_barrier_release(barrier, 0, 0, WarpMask::from_bits(1))
+            .unwrap();
+        state
+            .physical_barrier_acquire(None, barrier, 0, 0, WarpMask::from_bits(0b1010), true)
+            .unwrap();
+        commit(&mut state, &word_access(1, 2, PhysicalAccessKind::Read));
+        assert!(state.findings().next().is_none());
+
+        // Lanes 0, 1 and 3 have global state and observed the write. The other
+        // 29 lanes of the launch have none yet: any of them may still read the
+        // word unordered, so the floor is bottom and nothing retires.
+        let mut floor = GlobalFloor::new(1, state.shared.async_slot_count());
+        state.meet_actor_clocks(&mut floor, 0..1, None, |_| false);
+        assert!(floor.is_bottom());
+
+        // Lane 2 appears only now and reads without acquiring the release: the
+        // race with lane 0's write is still checked, not an analysis gap.
+        commit(&mut state, &word_access(2, 3, PhysicalAccessKind::Read));
+        assert!(state.findings().next().is_some());
+        assert!(state.shared.incomplete_reasons().is_empty());
+
+        // Once every lane of the launch has observed the release, the write
+        // retires; the reads are not observed by every lane and stay.
+        state
+            .physical_barrier_acquire(None, barrier, 0, 0, WarpMask::from_bits(!0b1011), true)
+            .unwrap();
+        let mut floor = GlobalFloor::new(1, state.shared.async_slot_count());
+        assert_eq!(state.meet_actor_clocks(&mut floor, 0..1, None, |_| false), 32);
+        floor.finish(&state.shared);
+        assert!(!floor.is_bottom());
+        state.shared.note_retirement_floor(&floor);
+        assert_eq!(state.shared.retire_dominated(&floor), (1, 0));
+        assert!(state.shared.incomplete_reasons().is_empty());
+    }
+
+    #[test]
+    fn global_floor_waits_only_for_the_lanes_a_launch_runs() {
+        // Two single-CTA clusters of 48 threads: warps 0-1 and 2-3, of which
+        // warps 1 and 3 have only lanes 0-15. The launch runs cluster 0.
+        let topology = LaunchTopology::with_threads_per_cta(2, 1, 48).unwrap();
+        let mut state = GlobalRaceState::new(Some(topology));
+        let barrier = PhysicalBarrierId::new(7, 0, 0);
+        commit(&mut state, &word_access(0, 1, PhysicalAccessKind::Write));
+        state
+            .physical_barrier_release(barrier, 0, 0, WarpMask::from_bits(1))
+            .unwrap();
+        state
+            .physical_barrier_acquire(None, barrier, 0, 0, WarpMask::FULL, true)
+            .unwrap();
+        state
+            .physical_barrier_acquire(None, barrier, 0, 1, WarpMask::from_bits(0xffff), true)
+            .unwrap();
+        let launch = BTreeSet::from([0, 1]);
+        let mut floor = GlobalFloor::new(4, state.shared.async_slot_count());
+        assert_eq!(state.meet_actor_clocks(&mut floor, 0..4, Some(&launch), |_| false), 48);
+        floor.finish(&state.shared);
+        assert!(!floor.is_bottom());
+        assert_eq!(state.shared.retire_dominated(&floor), (1, 0));
+        // Run in full, the launch's cluster 1 lanes have no state yet.
+        let mut floor = GlobalFloor::new(4, state.shared.async_slot_count());
+        state.meet_actor_clocks(&mut floor, 0..4, None, |_| false);
+        assert!(floor.is_bottom());
+    }
+
+    #[test]
+    fn global_floor_skips_only_the_stateless_lanes_of_exited_warps() {
+        // Warp 0 writes and observes its write; warps 1 and 2 never touch
+        // global memory, and warp 2 has finished.
+        let topology = LaunchTopology::new(1, 1, 3).unwrap();
+        let mut state = GlobalRaceState::new(Some(topology));
+        let barrier = PhysicalBarrierId::new(7, 0, 0);
+        commit(&mut state, &word_access(0, 1, PhysicalAccessKind::Write));
+        state
+            .physical_barrier_release(barrier, 0, 0, WarpMask::from_bits(1))
+            .unwrap();
+        state
+            .physical_barrier_acquire(None, barrier, 0, 0, WarpMask::FULL, true)
+            .unwrap();
+        let exited = |warp| warp == 2;
+
+        // Live warp 1 may still read the word unordered: nothing retires.
+        let mut floor = GlobalFloor::new(3, state.shared.async_slot_count());
+        state.meet_actor_clocks(&mut floor, 0..3, None, exited);
+        assert!(floor.is_bottom());
+
+        // Once warp 1 has exited too, only warp 0's lanes bound the floor.
+        let mut floor = GlobalFloor::new(3, state.shared.async_slot_count());
+        assert_eq!(state.meet_actor_clocks(&mut floor, 0..3, None, |warp| warp != 0), 32);
+        floor.finish(&state.shared);
+        assert!(!floor.is_bottom());
+        assert_eq!(state.shared.retire_dominated(&floor), (1, 0));
+    }
+
+    #[test]
+    fn lane_unaccounted_for_by_a_retirement_fails_closed() {
+        let topology = LaunchTopology::new(1, 1, 1).unwrap();
+        let mut state = GlobalRaceState::new(Some(topology));
+        let barrier = PhysicalBarrierId::new(7, 0, 0);
+        let write = word_access(0, 1, PhysicalAccessKind::Write);
+        let read = word_access(1, 2, PhysicalAccessKind::Read);
         commit(&mut state, &write);
         state
             .physical_barrier_release(barrier, 0, 0, WarpMask::from_bits(1))
@@ -11510,12 +11641,11 @@ mod tests {
         commit(&mut state, &read);
         assert!(state.findings().next().is_none());
 
-        // Lanes without global state never touched global memory nor acquired
-        // a global release: they are skipped, so the floor is the meet of the
-        // three present lanes. All of them observed the write's release, so
-        // the write retires; the read is only known to lane 1 and stays.
+        // A launch that names none of its warps leaves the floor to the three
+        // present lanes. All of them observed the write's release, so the
+        // write retires; the read is only known to lane 1 and stays.
         let mut floor = GlobalFloor::new(1, state.shared.async_slot_count());
-        assert_eq!(state.meet_actor_clocks(&mut floor), 3);
+        assert_eq!(state.meet_actor_clocks(&mut floor, 0..1, Some(&BTreeSet::new()), |_| false), 3);
         floor.finish(&state.shared);
         assert!(!floor.is_bottom());
         state.shared.note_retirement_floor(&floor);
