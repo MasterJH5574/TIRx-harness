@@ -514,6 +514,11 @@ struct RaceObserverState {
     retain_accesses: bool,
     direct_compact: bool,
     global_memory_model_enabled: bool,
+    /// The warps of an execution subset; `None` runs every warp of the shards.
+    launch_warps: Option<BTreeSet<usize>>,
+    /// Per global warp: its body has finished, so its lanes access nothing
+    /// more. Set once, never cleared.
+    exited_warps: Box<[AtomicBool]>,
 }
 
 /// A racecheck launch: one shared context, two peer observers over one
@@ -2340,12 +2345,35 @@ impl RaceCheckLaunchState {
                 retain_accesses,
                 direct_compact,
                 global_memory_model_enabled: true,
+                launch_warps: None,
+                exited_warps: (0..requested_end).map(|_| AtomicBool::new(false)).collect(),
             },
         }
     }
 
     pub fn set_global_memory_model_enabled(&mut self, enabled: bool) {
         self.race.global_memory_model_enabled = enabled;
+    }
+
+    /// The warps a launch selects (an execution subset). Only their lanes
+    /// bound the global floor: the other warps of the topology never run.
+    pub fn set_launch_warps(&mut self, warps: BTreeSet<usize>) {
+        self.race.launch_warps = Some(warps);
+    }
+
+    /// A warp's body finished: its lanes no longer bound the global floor
+    /// unless they hold global state (see `GlobalRaceState::meet_actor_clocks`).
+    pub(crate) fn note_warp_exit(&self, global_warp_id: usize) {
+        if let Some(exited) = self.race.exited_warps.get(global_warp_id) {
+            exited.store(true, AtomicOrdering::Release);
+        }
+    }
+
+    fn warp_exited(&self, global_warp_id: usize) -> bool {
+        self.race
+            .exited_warps
+            .get(global_warp_id)
+            .is_some_and(|exited| exited.load(AtomicOrdering::Acquire))
     }
 
     pub fn transition_log(&self) -> &ResolvedTransitionLog {
@@ -6305,8 +6333,13 @@ impl RaceCheckLaunchState {
             .unwrap_or(0);
         let mut floor = GlobalFloor::new(warp_count, self.race.global_shared.async_slot_count());
         let mut present = 0;
-        for guard in &guards {
-            present += guard.meet_actor_clocks(&mut floor);
+        for (shard, guard) in self.race.race_shards.iter().zip(&guards) {
+            present += guard.meet_actor_clocks(
+                &mut floor,
+                shard.global_warp_base..shard.global_warp_end,
+                self.race.launch_warps.as_ref(),
+                |warp| self.warp_exited(warp),
+            );
             if floor.is_bottom() {
                 return Some((0, 0));
             }
@@ -7939,6 +7972,10 @@ impl EngineModeImpl for RaceCheckMode {
     const OBSERVES_PROXY_MEMORY_DOMAINS: bool = true;
     const USES_GLOBAL_MEMORY_TRANSACTION: bool = true;
     const USES_CACHED_GLOBAL_READ_FAST_PATH: bool = true;
+
+    fn after_warp_exit(state: &Self::LaunchState, global_warp_id: usize) {
+        state.note_warp_exit(global_warp_id);
+    }
 
     fn begin_global_memory_transaction<'a>(
         state: &'a Self::LaunchState,
