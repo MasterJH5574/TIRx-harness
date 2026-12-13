@@ -294,10 +294,15 @@ impl<'a> Emitter<'a> {
     ) -> AResult<RustValue> {
         let value = match value {
             Some(value) => value,
-            None => match self.global_address_of_pointer(address, space)? {
-                Some(pointer) => return Ok(pointer),
-                None => self.emit_expr(address)?,
-            },
+            None => {
+                if let Some(pointer) = self.global_address_of_pointer(address, space)? {
+                    return Ok(pointer);
+                }
+                if let Some(pointer) = self.global_byte_offset_pointer(address, space)? {
+                    return Ok(pointer);
+                }
+                self.emit_expr(address)?
+            }
         };
         if value.rust_type == "PhysicalPtr" {
             return Ok(value);
@@ -361,6 +366,92 @@ impl<'a> Emitter<'a> {
         let pointer = self.emit_buffer_address(&source, &indices)?;
         let name = self.control_name("global_address_of_pointer");
         self.emit_line(&format!("let {name} = {};", pointer.code));
+        Ok(Some(RustValue::new(name, "PhysicalPtr", Uniformity::Varying)))
+    }
+
+    /// The pointer of `ptr_byte_offset` layers over the data of a global
+    /// tensor parameter `G`, or over an exact `address_of(G[indices])`, keeps
+    /// `G` as its allocation for the same reason. This is how a kernel
+    /// retypes `G` (`ptr_byte_offset(G.data, offset, ty=...)`, which
+    /// `txl.ptx.addr` also spells). Through its integer generic address an
+    /// access past `G` named no binding, an incomplete analysis instead of an
+    /// out-of-bounds error, or whichever tensor the arena placed there.
+    fn global_byte_offset_pointer(
+        &mut self,
+        address: &ObjectRef,
+        space: &str,
+    ) -> AResult<Option<RustValue>> {
+        if !(space.is_empty() || space == "global") {
+            return Ok(None);
+        }
+        let mut base = address.clone();
+        let mut offsets = Vec::new();
+        loop {
+            let Some(call) = base.downcast_ref::<CallObj>() else {
+                break;
+            };
+            if call_op_name(call)?.as_deref() != Some("tirx.ptr_byte_offset")
+                || call.args.len() != 2
+            {
+                break;
+            }
+            let next = oref(call.args[0].clone());
+            offsets.push(oref(call.args[1].clone()));
+            base = next;
+        }
+        if offsets.is_empty() {
+            return Ok(None);
+        }
+        let tensor_data = match crate::decode::projected_buffer(&base)? {
+            Some(tensor) => {
+                buffer_scope(&tensor) == "global"
+                    && self.params.iter().any(|parameter| same(parameter, &tensor))
+            }
+            None => false,
+        };
+        let pointer = if tensor_data {
+            // Lower the call as before, for its bookkeeping; only its
+            // integer result is replaced.
+            self.emit_expr(address)?;
+            self.emit_expr(&base)?
+        } else {
+            match self.global_address_of_pointer(&base, space)? {
+                Some(pointer) => {
+                    self.emit_expr(address)?;
+                    pointer
+                }
+                None => return Ok(None),
+            }
+        };
+        if pointer.rust_type != "PhysicalPtr" {
+            return unsupported(format!(
+                "global tensor data lowered to {}, expected PhysicalPtr",
+                pointer.rust_type
+            ));
+        }
+        let mut total: Option<String> = None;
+        for offset in &offsets {
+            let value = self.emit_expr(offset)?;
+            let value = self.as_i64(value)?;
+            let value = self.as_warp_value(value);
+            total = Some(match total {
+                None => value.code,
+                Some(sum) => {
+                    let name = self.control_name("global_byte_offset_sum");
+                    self.emit_line(&format!(
+                        "let {name} = WarpValue::from_fn(|lane| {sum}[lane].wrapping_add({}[lane]));",
+                        value.code
+                    ));
+                    name
+                }
+            });
+        }
+        let total = total.expect("a ptr_byte_offset layer has a byte offset");
+        let name = self.control_name("global_byte_offset_pointer");
+        self.emit_line(&format!(
+            "let {name} = physical_ptr_byte_offset(&{}, &{total}, 1_usize, ctx.active_mask())?.into_byte_address(ctx.active_mask())?;",
+            pointer.code
+        ));
         Ok(Some(RustValue::new(name, "PhysicalPtr", Uniformity::Varying)))
     }
 
