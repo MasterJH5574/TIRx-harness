@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from tirx_harness import numsim, racecheck, synccheck
-from tirx_harness.numsim.errors import UnsupportedTIRxError
+from tirx_harness.numsim.errors import InvalidLaunchError, UnsupportedTIRxError
 from tvm_tirx.script import tirx as T
 
 
@@ -95,6 +95,80 @@ def test_typed_tensor_maps_are_accepted_by_native_checkers(checker):
 def test_typed_tensor_map_modes_are_validated(tmp_path):
     with pytest.raises(UnsupportedTIRxError, match="swizzle enum value 99"):
         numsim.transpile(_typed_host_tensor_map_2d(swizzle=99), cache_dir=tmp_path)
+
+
+def _typed_host_tensor_map_box(box_inner, swizzle):
+    """A bfloat16 rank-2 TensorMap over a 128 x 128 source with a 64-row box."""
+
+    @T.function
+    def kernel(source: T.Tensor((128, 128), "bfloat16"), output: T.Tensor((32,), "int32")):
+        tensor_map: T.let[T.Ptr(T.TensorMap())] = T.stack_alloca("tensormap", 1)
+        T.cuda.tensormap_encode_tiled(
+            tensor_map,
+            source.data,
+            128,
+            128,
+            256,
+            box_inner,
+            64,
+            1,
+            1,
+            descriptor_dtype="bfloat16",
+            rank=2,
+            interleave=0,
+            swizzle=swizzle,
+            l2_promotion=2,
+            oob_fill=0,
+            force_cu_dtype=-1,
+        )
+        T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+        lane = T.cuda.lane_id()
+        output[lane] = lane
+
+    return kernel
+
+
+_BOX_INPUTS = {
+    "source": np.zeros((128, 128), dtype=np.uint16),
+    "output": np.zeros(32, dtype=np.int32),
+}
+
+
+@pytest.mark.parametrize(
+    ("box_inner", "swizzle", "reason"),
+    [
+        # 128 bf16 = 256 bytes: twice the 128B swizzle span.
+        (128, 3, "256 bytes .* exceeding the 128-byte span of swizzle 128B"),
+        # 64 bf16 = 128 bytes: over the 64B and 32B spans.
+        (64, 2, "128 bytes .* exceeding the 64-byte span of swizzle 64B"),
+        (64, 1, "128 bytes .* exceeding the 32-byte span of swizzle 32B"),
+        # 4 bf16 = 8 bytes: not a multiple of 16 bytes, with or without a swizzle.
+        (4, 0, "8 bytes .* not a multiple of 16 bytes"),
+        (4, 3, "8 bytes .* not a multiple of 16 bytes"),
+    ],
+)
+def test_tensor_map_the_driver_rejects_is_an_error_in_every_checker(box_inner, swizzle, reason):
+    kernel = _typed_host_tensor_map_box(box_inner, swizzle)
+    for checker in (synccheck, racecheck):
+        report = checker(kernel, dict(_BOX_INPUTS))
+        assert report.verdict == "error", report.format()
+        (finding,) = report.findings
+        assert finding.kind == "invalid_launch"
+        assert "cuTensorMapEncodeTiled rejects" in finding.message
+    with pytest.raises(InvalidLaunchError, match=reason):
+        numsim.transpile(kernel)
+
+
+@pytest.mark.parametrize(
+    ("box_inner", "swizzle"),
+    # Each inner box exactly fills its swizzle span; without a swizzle the
+    # inner box may be any multiple of 16 bytes.
+    [(64, 3), (32, 2), (16, 1), (8, 0), (128, 0)],
+)
+def test_tensor_map_within_the_encode_rules_is_clean(box_inner, swizzle):
+    kernel = _typed_host_tensor_map_box(box_inner, swizzle)
+    for checker in (synccheck, racecheck):
+        checker(kernel, dict(_BOX_INPUTS)).require_clean()
 
 
 @T.function
