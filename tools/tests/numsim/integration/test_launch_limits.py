@@ -8,6 +8,8 @@ CUDA provably rejects on the kernel's architecture is an error located at its
 * SM107 (measured on VR200, CUDA 13.5): opt-in 232448 B, oversized 334848 B;
   a 327 KiB launch with an oversized mode runs, 328 KiB fails.
 * SM100/SM103: opt-in 232448 B; oversized shared memory is treated as absent.
+* No authored architecture: only past the largest ceiling of every listed
+  architecture (the SM107 oversized 334848 B) is a launch rejected.
 """
 
 import numpy as np
@@ -111,6 +113,11 @@ def test_launch_resource_modes_do_not_change_execution(launch_extra):
         ("sm_100a", 300 * 1024, "", {}, "SM100 maximum opt-in"),
         ("sm_103f", OPTIN + 1, ', shared_memory_mode="allow_oversized"', {}, "SM103"),
         ("sm_100a", OPTIN - 64, "", {"static_words": 32}, "SM100 maximum opt-in"),
+        # Without an authored architecture, only past the largest ceiling of
+        # every listed architecture (SM107 oversized) is the launch rejected.
+        (None, 500000, "", {}, "any supported CUDA architecture"),
+        (None, OVERSIZED_SM107 + 1024, "", {}, "rejects the launch on every architecture"),
+        (None, OVERSIZED_SM107 - 64, "", {"static_words": 32}, "128 static"),
         # A portable cluster holds at most eight CTAs.
         (
             "sm_107a",
@@ -144,9 +151,11 @@ def test_launch_cuda_rejects_is_an_error_at_the_device_entry(
         # function attribute the launch does not determine.
         ("sm_107a", 64 * 1024, ', shared_memory_mode="default"', {}),
         ("sm_100a", OPTIN, "", {}),
-        # No limits are known for SM90 or for a kernel without an architecture.
+        # No limits are known for SM90; a kernel without an architecture is
+        # bounded only by the largest ceiling of every listed architecture.
         ("sm_90a", 500000, "", {}),
-        (None, 500000, "", {}),
+        (None, OVERSIZED_SM107, "", {}),
+        (None, OPTIN + 1, ', shared_memory_mode="default"', {}),
         (
             "sm_107a",
             1024,

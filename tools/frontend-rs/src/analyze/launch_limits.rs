@@ -162,6 +162,54 @@ fn static_shared_bytes(
     (total, names)
 }
 
+/// The largest per-block shared memory of any architecture in
+/// `SHARED_MEMORY_LIMITS`: its oversized ceiling, or else its opt-in limit.
+fn largest_shared_memory_ceiling() -> (i64, &'static str) {
+    SHARED_MEMORY_LIMITS
+        .iter()
+        .map(|(_, limits)| (limits.oversized.unwrap_or(limits.optin), limits.family))
+        .max_by_key(|(ceiling, _)| *ceiling)
+        .expect("at least one architecture")
+}
+
+/// Without an authored architecture, a launch is still provably rejected when
+/// its shared memory exceeds the ceiling of every listed architecture, in every
+/// shared-memory mode. Below that ceiling nothing is proven, as before.
+fn check_shared_memory_on_any_architecture(
+    ctx: &Ctx,
+    statements: &[Stmt],
+    nodes: &[ObjectRef],
+    buffer_bindings: &BufferBindings,
+    region: &Stmt,
+) -> AResult<()> {
+    let Ok(dynamic) = dynamic_shared_capacity(statements) else {
+        return Ok(());
+    };
+    let dynamic = dynamic.unwrap_or(0);
+    let (static_bytes, static_names) = static_shared_bytes(ctx, statements, nodes, buffer_bindings);
+    let total = dynamic + static_bytes;
+    let (ceiling, family) = largest_shared_memory_ceiling();
+    if total <= ceiling {
+        return Ok(());
+    }
+    let footprint = if static_bytes == 0 {
+        format!("{total} bytes of dynamic shared memory per block")
+    } else {
+        format!(
+            "{total} bytes of shared memory per block ({dynamic} dynamic + {static_bytes} static: {})",
+            static_names.join(", ")
+        )
+    };
+    invalid_launch(
+        region,
+        format!(
+            "launch requests {footprint}, exceeding {ceiling} bytes, the largest per-block shared \
+             memory of any supported CUDA architecture ({family} with oversized shared memory; \
+             no {CUDA_ARCH_FIELD} is authored); CUDA rejects the launch on every architecture"
+        ),
+    )
+}
+
 /// The launch region's source span carries the evidence: every operand it
 /// names is a field of that one `T.device_entry(launch=...)`.
 fn invalid_launch<T>(region: &Stmt, message: String) -> AResult<T> {
@@ -193,8 +241,18 @@ pub fn check_launch_limits(
     let Ok(launch) = launch_values(entry) else {
         return Ok(());
     };
-    let Ok(Some(arch)) = cuda_arch(func) else {
-        return Ok(());
+    let arch = match cuda_arch(func) {
+        Ok(Some(arch)) => arch,
+        Ok(None) => {
+            return check_shared_memory_on_any_architecture(
+                ctx,
+                statements,
+                nodes,
+                buffer_bindings,
+                region,
+            );
+        }
+        Err(_) => return Ok(()),
     };
     let cluster = ["x", "y", "z"].iter().try_fold(1i64, |product, axis| {
         match launch
