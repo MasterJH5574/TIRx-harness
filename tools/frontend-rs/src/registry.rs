@@ -155,6 +155,7 @@ const UNREVIEWED_TARGET_PTX_REASON: &str =
 
 /// Every reviewed row, sorted by canonical IR name.
 pub const OPS: &[OpRow] = &[
+    OpRow::new("prim.clz", "pure_scalar", crate::emit::pure::clz),
     OpRow::new("prim.erf", "pure_scalar", crate::emit::pure::erf),
     OpRow::new("prim.exp", "pure_scalar", crate::emit::pure::exp),
     OpRow::new("prim.exp2", "pure_scalar", crate::emit::pure::exp2),

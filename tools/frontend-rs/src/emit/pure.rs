@@ -469,6 +469,14 @@ fn validate_tvm_warp_activemask(_ctx: &Ctx, s: &CallSignature) -> Result<bool, S
     exact(s, "uint32", &[])
 }
 
+fn validate_clz(_ctx: &Ctx, s: &CallSignature) -> Result<bool, String> {
+    match s.arg_dtypes.first().map(String::as_str) {
+        Some("int64" | "uint64") => exact(s, "int32", &[s.arg_dtypes[0].as_str()]),
+        Some("uint32") => exact(s, "int32", &["uint32"]),
+        _ => exact(s, "int32", &["int32"]),
+    }
+}
+
 fn validate_popcount(_ctx: &Ctx, s: &CallSignature) -> Result<bool, String> {
     exact(s, "uint32", &["uint32"])
 }
@@ -3036,6 +3044,24 @@ pub fn popcount(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustVal
         .with_call_expr(call.node, |emitter| {
             let expr = call.node;
             emitter.emit_unary_atom(expr, "popcount", "u32", ".count_ones()")
+        })
+        .map(Some)
+}
+/// CUDA `__clz` / `__clzll` (TVM's lowering of `prim.clz` by operand width):
+/// the number of leading zero bits of the operand's bit pattern, 32 or 64 for
+/// zero, as int32.
+pub fn clz(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustValue>> {
+    let signature = signature(call.node, call.call)?;
+    check_signature(&signature, validate_clz(emitter.ctx, &signature))?;
+    let bits = if signature.arg_dtypes[0].ends_with("64") { "u64" } else { "u32" };
+
+    emitter
+        .with_call_expr(call.node, |emitter| {
+            let expr = call.node;
+            let arguments = emitter.emit_arguments(expr)?;
+            emitter.emit_call_atom("clz", &arguments, "i32", |codes| {
+                format!("(({}) as {bits}).leading_zeros() as i32", codes[0])
+            })
         })
         .map(Some)
 }

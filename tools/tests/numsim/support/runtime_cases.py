@@ -1409,6 +1409,10 @@ RUNTIME_CASES = (
         tests=("runtime/test_math_intrinsics.py::test_math_intrinsics_match_float32_semantics",),
     ),
     RuntimeCase(
+        target_ids=("call:prim.clz",),
+        tests=("runtime/test_math_intrinsics.py::test_clz_counts_leading_zero_bits_as_cuda_clz",),
+    ),
+    RuntimeCase(
         target_ids=("call:prim.if_then_else",),
         tests=(
             "runtime/test_dynamic_pure_call_runtime_domains.py::test_complete_if_then_else_domain_executes_both_branches",
