@@ -186,12 +186,6 @@ pub(crate) fn plan_raw_ldmatrix_access(
             "ldmatrix source must address local CTA shared memory",
         ));
     }
-    let descriptor = PhysicalAccessDescriptor::new(
-        PhysicalAccessKind::Read,
-        PhysicalAccessSpace::Shared,
-        register_count * 4,
-    )
-    .map_err(|error| EngineError::message(error.to_string()))?;
     let resolve_lane = |provenance: &crate::LaneProvenance| {
         let consumer_lane = provenance.lane();
         let row = consumer_lane / 4;
@@ -267,19 +261,17 @@ pub(crate) fn plan_raw_ldmatrix_access(
         }
         Ok(spans)
     };
-    // Several packed elements can share one physical byte; 6-bit transposed
-    // elements can straddle bytes. Retain their union as one lane event.
-    let batch = if source_bits == 16 {
-        PhysicalAccessBatch::resolve(operation.clone(), descriptor, resolve_lane)
-    } else {
-        PhysicalAccessBatch::resolve_lane_unions(
-            operation.clone(),
-            PhysicalAccessKind::Read,
-            PhysicalAccessSpace::Shared,
-            resolve_lane,
-        )
-    };
-    batch.map_err(|error| match error {
+    // A lane's fragments may name the same bytes: several packed elements can
+    // share one physical byte, 6-bit transposed elements can straddle bytes,
+    // and the row addresses of two matrices may name one row, which every
+    // lane then reads once per matrix. Retain their union as one lane event.
+    PhysicalAccessBatch::resolve_lane_unions(
+        operation.clone(),
+        PhysicalAccessKind::Read,
+        PhysicalAccessSpace::Shared,
+        resolve_lane,
+    )
+    .map_err(|error| match error {
         PhysicalAccessBatchError::LaneResolution { source, .. } => source,
         other => EngineError::message(other.to_string()),
     })
