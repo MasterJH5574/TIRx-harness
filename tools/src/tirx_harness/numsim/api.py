@@ -139,13 +139,23 @@ def default_coverage_bounds() -> CoverageBounds:
 
 
 def default_resource_limits() -> ResourceLimits:
-    """Return the single checker default for one bounded analysis run."""
+    """Return the single checker default for one bounded analysis run.
+
+    Synccheck charges every effect of its one concrete NumSim execution to
+    ``max_events_per_run`` and ``max_total_events`` after that execution has
+    completed, so these two caps prevent no work: a launch past them was fully
+    executed (and its fixed synchronization search, bounded by
+    ``max_backtrack_nodes`` and ``max_loop_steps``, fully run) and then only
+    reported as incomplete. Production kernels reach 1-7 million effects in one
+    launch; the caps sit well above that, as ``max_wall_time_ms`` does not
+    charge the execution at all.
+    """
 
     return ResourceLimits(
         max_schedules=10_000,
         max_backtrack_nodes=100_000,
-        max_events_per_run=1_000_000,
-        max_total_events=10_000_000,
+        max_events_per_run=64_000_000,
+        max_total_events=64_000_000,
         max_loop_steps=10_000_000,
         max_wall_time_ms=30_000,
         max_diagnostic_bytes=16 * 1024 * 1024,
