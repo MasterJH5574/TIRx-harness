@@ -1119,3 +1119,204 @@ def test_raw_global_address_of_past_its_tensor_is_out_of_bounds(tmp_path):
         report = checker(raw_global_address_of_oob_store, store_inputs)
         assert report.verdict == "error", report.format()
         assert "integer_address_without_binding" not in report.format()
+
+
+@T.function
+def raw_retyped_global_roundtrip(
+    source: T.Tensor((64,), "uint16"), output: T.Tensor((64,), "uint16")
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    word = T.alloc_local((1,), "uint32")
+    T.ptx.ld.global_.u32(
+        word[0], T.ptr_byte_offset(source.data, lane * 4, ty=T.Ptr("uint32", "global"))
+    )
+    T.ptx.st.global_.u32(
+        T.ptr_byte_offset(
+            T.ptr_byte_offset(output.ptr_to([0]), 64, ty=T.Ptr("uint32", "global")),
+            (lane - 16) * 4,
+            ty=T.Ptr("uint32", "global"),
+        ),
+        word[0],
+    )
+
+
+@T.function
+def raw_retyped_global_oob_store(
+    source: T.Tensor((64,), "uint16"),
+    output: T.Tensor((64,), "uint16"),
+    neighbor: T.Tensor((256,), "uint32"),
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    word = T.alloc_local((1,), "uint32")
+    T.ptx.ld.global_.u32(
+        word[0], T.ptr_byte_offset(source.data, lane * 4, ty=T.Ptr("uint32", "global"))
+    )
+    # Lanes 16-31 store past the 128-byte `output`: lane 16 at its end, the
+    # others beyond it, where no binding (or `neighbor`) may lie.
+    T.ptx.st.global_.u32(
+        T.ptr_byte_offset(output.data, (lane + 16) * 4, ty=T.Ptr("uint32", "global")), word[0]
+    )
+    neighbor[lane] = word[0]
+
+
+@T.function
+def raw_retyped_global_oob_load(
+    source: T.Tensor((64,), "uint16"), output: T.Tensor((32,), "uint32")
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    T.ptx.ld.global_.u32(
+        output[lane],
+        T.ptr_byte_offset(source.data, (lane + 16) * 4, ty=T.Ptr("uint32", "global")),
+    )
+
+
+def test_raw_retyped_global_access_binds_its_tensor(tmp_path):
+    source = np.arange(64, dtype=np.uint16) * np.uint16(3) + np.uint16(1)
+    inputs = {"source": source, "output": np.zeros(64, dtype=np.uint16)}
+    result = numsim.Engine().run(
+        numsim.transpile(raw_retyped_global_roundtrip, cache_dir=tmp_path), inputs
+    )
+    np.testing.assert_array_equal(result.outputs["output"], source)
+    for checker in (synccheck, racecheck):
+        report = checker(raw_retyped_global_roundtrip, inputs)
+        assert report.verdict == "clean", report.format()
+
+
+def test_raw_retyped_global_access_past_its_tensor_is_out_of_bounds(tmp_path):
+    # Positive control. Resolved from its integer address, a retyped pointer
+    # past `output` named no binding (an incomplete analysis), or `neighbor`
+    # had the arena placed it there. As a pointer into `output`, it is an
+    # out-of-bounds access of `output`.
+    store_inputs = {
+        "source": np.zeros(64, dtype=np.uint16),
+        "output": np.zeros(64, dtype=np.uint16),
+        "neighbor": np.zeros(256, dtype=np.uint32),
+    }
+    load_inputs = {
+        "source": np.zeros(64, dtype=np.uint16),
+        "output": np.zeros(32, dtype=np.uint32),
+    }
+    for kernel, inputs in (
+        (raw_retyped_global_oob_store, store_inputs),
+        (raw_retyped_global_oob_load, load_inputs),
+    ):
+        for checker in (synccheck, racecheck):
+            report = checker(kernel, inputs)
+            assert report.verdict == "error", report.format()
+            assert "integer_address_without_binding" not in report.format()
+            assert {finding.kind for finding in report.findings} == {"oob"}, report.format()
+        module = numsim.transpile(kernel, cache_dir=tmp_path)
+        with pytest.raises(numsim.NumSimExecutionError, match="(?i)out of bounds|exceeds"):
+            numsim.Engine().run(module, inputs)
+
+
+@T.function
+def raw_global_view_past_its_extent_store(
+    source: T.Tensor((32,), "uint32"), output: T.Tensor((32,), "uint32")
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    # Lanes 16-31 index past the view's 16 words but stay inside `output`.
+    words = T.decl_tensor(output.data, ty_args=[T.Tensor((16,), "uint32", scope="global")])
+    T.ptx.st.global_.u32(words.ptr_to([lane]), source[lane])
+
+
+@T.function
+def raw_global_view_oob_store(
+    source: T.Tensor((32,), "uint32"),
+    output: T.Tensor((32,), "uint32"),
+    neighbor: T.Tensor((256,), "uint32"),
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    words = T.decl_tensor(output.data, ty_args=[T.Tensor((16,), "uint32", scope="global")])
+    T.ptx.st.global_.u32(words.ptr_to([lane + 16]), source[lane])
+    neighbor[lane] = source[lane]
+
+
+@T.function
+def raw_global_reinterpreted_oob_store(
+    source: T.Tensor((32,), "uint32"), output: T.Tensor((32,), "uint32")
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    T.ptx.st.global_.u32(T.reinterpret(output.ptr_to([lane + 16]), ty="handle"), source[lane])
+
+
+@T.function
+def raw_cp_async_source_inside_its_tensor(
+    source: T.Tensor((128,), "uint32"), output: T.Tensor((32,), "uint32")
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    shared = T.alloc_shared((128,), "uint32", align=16)
+    T.ptx["cp.async.ca.shared.global"](shared.ptr_to([lane * 4]), source.ptr_to([lane * 4]), 16)
+    T.ptx.cp.async_.commit_group()
+    T.ptx.cp.async_.wait_group(0)
+    output[lane] = shared[lane * 4]
+
+
+@T.function
+def raw_cp_async_source_past_its_tensor(
+    source: T.Tensor((128,), "uint32"), output: T.Tensor((32,), "uint32")
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    shared = T.alloc_shared((128,), "uint32", align=16)
+    # Lanes 16-31 copy from past the 512-byte `source`.
+    T.ptx["cp.async.ca.shared.global"](
+        shared.ptr_to([lane * 4]), source.ptr_to([lane * 4 + 64]), 16
+    )
+    T.ptx.cp.async_.commit_group()
+    T.ptx.cp.async_.wait_group(0)
+    output[lane] = shared[lane * 4]
+
+
+def test_global_access_derived_from_a_parameter_inside_it_is_clean(tmp_path):
+    source = np.arange(128, dtype=np.uint32) + np.uint32(5)
+    view_inputs = {"source": source[:32].copy(), "output": np.zeros(32, dtype=np.uint32)}
+    copy_inputs = {"source": source, "output": np.zeros(32, dtype=np.uint32)}
+    for kernel, inputs, output in (
+        (raw_global_view_past_its_extent_store, view_inputs, source[:32]),
+        (raw_cp_async_source_inside_its_tensor, copy_inputs, source[::4]),
+    ):
+        result = numsim.Engine().run(numsim.transpile(kernel, cache_dir=tmp_path), inputs)
+        np.testing.assert_array_equal(result.outputs["output"], output)
+        for checker in (synccheck, racecheck):
+            report = checker(kernel, inputs)
+            assert report.verdict == "clean", report.format()
+
+
+def test_global_access_derived_from_a_parameter_past_it_is_out_of_bounds(tmp_path):
+    # Positive control: a view, a reinterpreted address and a cp.async source,
+    # each derived from a parameter and past it, are out-of-bounds accesses
+    # of that parameter, not an unbound integer address or a neighbor's bytes.
+    for kernel, inputs in (
+        (
+            raw_global_view_oob_store,
+            {
+                "source": np.zeros(32, dtype=np.uint32),
+                "output": np.zeros(32, dtype=np.uint32),
+                "neighbor": np.zeros(256, dtype=np.uint32),
+            },
+        ),
+        (
+            raw_global_reinterpreted_oob_store,
+            {"source": np.zeros(32, dtype=np.uint32), "output": np.zeros(32, dtype=np.uint32)},
+        ),
+        (
+            raw_cp_async_source_past_its_tensor,
+            {"source": np.zeros(128, dtype=np.uint32), "output": np.zeros(32, dtype=np.uint32)},
+        ),
+    ):
+        for checker in (synccheck, racecheck):
+            report = checker(kernel, inputs)
+            assert report.verdict == "error", report.format()
+            assert "integer_address_without_binding" not in report.format()
+            assert {finding.kind for finding in report.findings} == {"oob"}, report.format()
+        module = numsim.transpile(kernel, cache_dir=tmp_path)
+        with pytest.raises(numsim.NumSimExecutionError, match="(?i)out of bounds|exceeds"):
+            numsim.Engine().run(module, inputs)
