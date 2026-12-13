@@ -360,6 +360,14 @@ impl LaunchSelection {
             .count()
     }
 
+    pub(crate) fn selected_warp_ids(&self, topology: LaunchTopology) -> BTreeSet<usize> {
+        topology
+            .warp_contexts()
+            .filter(|context| self.includes(*context))
+            .map(|context| context.global_warp_id())
+            .collect()
+    }
+
     pub(crate) fn selected_cluster_ids(&self, topology: LaunchTopology) -> Vec<usize> {
         topology
             .warp_contexts()
