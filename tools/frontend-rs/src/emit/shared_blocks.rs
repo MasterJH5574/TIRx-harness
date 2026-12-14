@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use super::super::analyze::util::{ffi_error, AResult, Failure};
-use super::module::render_split_future_calls;
+use super::module::{render_split_future_calls, SplitModule};
 use super::SplitHelper;
 
 #[cfg(test)]
@@ -583,13 +583,13 @@ pub fn render_shared_splits(
     split_helpers: &[SplitHelper],
     root: &str,
     warp_engine_type: &str,
-) -> AResult<(String, String)> {
+) -> AResult<(Vec<SplitModule>, String)> {
     if split_helpers.iter().filter(|helper| helper.inline_never).count() < 2 {
-        let modules: Vec<String> = split_helpers
+        let modules: Vec<SplitModule> = split_helpers
             .iter()
             .map(|helper| helper.render_module(warp_engine_type, None, None, None, false))
             .collect();
-        return Ok((modules.join("\n\n"), render_split_future_calls(root)));
+        return Ok((modules, render_split_future_calls(root)));
     }
     let helpers: Vec<Helper> = split_helpers
         .iter()
@@ -690,5 +690,5 @@ pub fn render_shared_splits(
     } else {
         rewrite(root, &replacements)?
     };
-    Ok((modules.join("\n\n"), render_split_future_calls(&root)))
+    Ok((modules, render_split_future_calls(&root)))
 }
