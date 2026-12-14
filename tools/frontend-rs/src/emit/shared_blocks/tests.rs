@@ -88,6 +88,9 @@ fn check_shared_blocks(is_async: bool) {
         expected += argument * 3 + constant + label_offset + 9;
     }
     let (modules, root) = render_shared_splits(&helpers, &calls.join("\n"), "WarpEngine").unwrap();
+    let modules = super::super::module::assemble_split_modules("numsim_split_kernel_0", &modules, &root);
+    // Helpers import the crate root and their callees, never a module holding every helper.
+    assert!(!modules.contains("use super::*;"));
     // Verify this exercises factoring as well as compiling equivalent helpers.
     assert!(modules.contains("fn helper_0_shared("));
     assert!(!modules.contains("fn helper_1("));
