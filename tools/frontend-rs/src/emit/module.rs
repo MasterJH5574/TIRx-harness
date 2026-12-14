@@ -12,6 +12,7 @@ use super::tcgen_descriptor::tcgen_descriptor_layout_for_arch;
 use super::{BufferCode, EmitOptions, Emitter, RustValue, SplitHelper, Uniformity, Variables};
 use crate::decode::projected_buffer;
 use crate::tables::{json_string, phase_binding_name};
+use std::collections::{HashMap, HashSet};
 use tvm_tirx::ir::Var;
 
 pub struct ModuleRequest {
@@ -131,11 +132,11 @@ impl SplitHelper {
             .map(|(name, rust_type)| format!("    {name}: {rust_type},\n"))
             .collect();
         format!(
-            "{attribute}pub(super) {async_prefix}fn {name}(\n    mut ctx: WarpContext,\n    warp: &mut {warp_engine_type},\n{declarations}) -> Result<WarpContext, EngineError> {{\n{body}\n    Ok(ctx)\n}}"
+            "{attribute}pub(crate) {async_prefix}fn {name}(\n    mut ctx: WarpContext,\n    warp: &mut {warp_engine_type},\n{declarations}) -> Result<WarpContext, EngineError> {{\n{body}\n    Ok(ctx)\n}}"
         )
     }
 
-    /// One private module per split helper.
+    /// One module per split helper, for [`assemble_split_modules`] to place.
     pub fn render_module(
         &self,
         warp_engine_type: &str,
@@ -143,23 +144,17 @@ impl SplitHelper {
         parameters: Option<&[(String, String)]>,
         body: Option<&str>,
         optimize_size: bool,
-    ) -> String {
+    ) -> SplitModule {
         let function_name = name.unwrap_or(&self.name);
         let module_name = format!("numsim_split_{function_name}");
         let rendered_body = render_split_future_calls(&match body {
             Some(body) => body.to_owned(),
             None => self.body.join("\n"),
         });
-        let (local_future, future_import) = if self.is_async {
-            (
-                "numsim_local_future!(pub(super));",
-                format!(
-                    "\nuse {module_name}::NumSimModuleFuture as {};",
-                    split_future_type(function_name)
-                ),
-            )
+        let local_future = if self.is_async {
+            "numsim_local_future!(pub(crate));"
         } else {
-            ("", String::new())
+            ""
         };
         let own_parameters: Vec<(String, String)>;
         let parameters = match parameters {
@@ -180,10 +175,127 @@ impl SplitHelper {
             parameters,
             optimize_size,
         );
-        format!(
-            "mod {module_name} {{\n    use super::*;\n    {local_future}\n{function}\n}}\nuse {module_name}::{function_name};{future_import}"
-        )
+        SplitModule {
+            module_name,
+            function_name: function_name.to_owned(),
+            is_async: self.is_async,
+            text: format!("    {local_future}\n{function}\n}}"),
+        }
     }
+}
+
+/// A rendered split helper: its module's text after the opening line and imports.
+pub struct SplitModule {
+    module_name: String,
+    function_name: String,
+    is_async: bool,
+    text: String,
+}
+
+/// Each identifier of Rust source `text`, once.
+fn identifiers(text: &str) -> HashSet<&str> {
+    let bytes = text.as_bytes();
+    let mut found = HashSet::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let c = bytes[at];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = at;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+            found.insert(&text[start..at]);
+        } else if c.is_ascii_digit() {
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// The `use` lines that bring into scope, from `prefix`, each split helper (and its future
+/// wrapper) that `text` names, except `own`.
+fn split_imports(
+    text: &str,
+    modules: &[SplitModule],
+    by_name: &HashMap<&str, usize>,
+    own: Option<usize>,
+    prefix: &str,
+    indent: &str,
+) -> String {
+    let mut used: Vec<(usize, bool)> = Vec::new();
+    for word in identifiers(text) {
+        let (name, future) = match word.strip_prefix("NumSimFuture_") {
+            Some(name) => (name, true),
+            None => (word, false),
+        };
+        if let Some(&index) = by_name.get(name) {
+            if Some(index) != own {
+                used.push((index, future));
+            }
+        }
+    }
+    used.sort_unstable();
+    used.dedup();
+    let mut lines = String::new();
+    for (index, future) in used {
+        let module = &modules[index];
+        let module_name = &module.module_name;
+        if future {
+            if module.is_async {
+                lines.push_str(&format!(
+                    "{indent}use {prefix}{module_name}::NumSimModuleFuture as NumSimFuture_{};\n",
+                    module.function_name
+                ));
+            }
+        } else {
+            lines.push_str(&format!(
+                "{indent}use {prefix}{module_name}::{};\n",
+                module.function_name
+            ));
+        }
+    }
+    lines
+}
+
+/// Place one kernel's split helpers in module `container`, followed by the imports of the
+/// helpers its root `body` calls.
+///
+/// Each helper imports the crate root by glob and only the sibling helpers it names. A glob
+/// import binds every name its source module holds, so helpers that are children of the crate
+/// root, each importing a root that also imports every helper, bind a number of names
+/// quadratic in the helper count: rustc's name resolution then needs tens of GB for a kernel
+/// unrolled into thousands of helpers. Here the root holds a fixed set of names plus the few
+/// helpers it calls, and every helper binds only that set and its own callees.
+pub fn assemble_split_modules(container: &str, modules: &[SplitModule], body: &str) -> String {
+    if modules.is_empty() {
+        return String::new();
+    }
+    let by_name: HashMap<&str, usize> = modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| (module.function_name.as_str(), index))
+        .collect();
+    let rendered: Vec<String> = modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            format!(
+                "pub(crate) mod {} {{\n    use crate::*;\n{}{}",
+                module.module_name,
+                split_imports(&module.text, modules, &by_name, Some(index), "super::", "    "),
+                module.text
+            )
+        })
+        .collect();
+    format!(
+        "mod {container} {{\n{}\n}}\n{}",
+        rendered.join("\n\n"),
+        split_imports(body, modules, &by_name, None, &format!("{container}::"), "")
+    )
 }
 
 struct KernelItem {
@@ -345,13 +457,15 @@ fn render_kernel(
     let (split_helpers, body) = if !request.analysis_capable {
         super::shared_blocks::render_shared_splits(&emitter.split_helpers, &body, warp_engine_type)?
     } else {
-        let modules: Vec<String> = emitter
+        let modules: Vec<SplitModule> = emitter
             .split_helpers
             .iter()
             .map(|helper| helper.render_module(warp_engine_type, None, None, None, true))
             .collect();
-        (modules.join("\n\n"), render_split_future_calls(&body))
+        (modules, render_split_future_calls(&body))
     };
+    let split_helpers =
+        assemble_split_modules(&format!("numsim_split_kernel_{index}"), &split_helpers, &body);
     let struct_fields = buffer_struct_fields(emitter);
     let mut shared_handle_fields: Vec<String> = Vec::new();
     if backings.shared_virtual_end != 0 {

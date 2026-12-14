@@ -325,13 +325,18 @@ def test_analysis_inner_split_without_suspend_is_synchronous(checker, tmp_path, 
     if checker == "synccheck":
         assert payload["coverage"]["status"] == "complete_within_bounds", payload
     assert payload["stats"]["completed_task_count"] == payload["stats"]["task_count"], payload
+    # Helpers import the crate root, never a module holding every helper.
+    assert "use super::*;" not in module.rust_source
     sync_helpers = re.findall(
-        r"(?m)^pub\(super\) fn (kernel_0_inner_async_\d+)\(", module.rust_source
+        r"(?m)^pub\(crate\) fn (kernel_0_inner_async_\d+)\(", module.rust_source
     )
     assert sync_helpers
     for helper in sync_helpers:
         assert f"mod numsim_split_{helper} {{" in module.rust_source
-        assert f"use numsim_split_{helper}::{helper};" in module.rust_source
+        assert re.search(
+            rf"use (?:super::|numsim_split_kernel_0::)numsim_split_{helper}::{helper};",
+            module.rust_source,
+        )
         call = re.search(
             rf"ctx = {re.escape(helper)}\([\s\S]*?\n\s*(\)\?;|\)\.await\?;)",
             module.rust_source,
@@ -339,13 +344,16 @@ def test_analysis_inner_split_without_suspend_is_synchronous(checker, tmp_path, 
         assert call is not None
         assert call.group(1) == ")?;"
     async_helpers = re.findall(
-        r"(?m)^pub\(super\) async fn (kernel_0_(?:inner|root)[A-Za-z0-9_]+)\(",
+        r"(?m)^pub\(crate\) async fn (kernel_0_(?:inner|root)[A-Za-z0-9_]+)\(",
         module.rust_source,
     )
     assert async_helpers
     for helper in async_helpers:
         assert f"mod numsim_split_{helper} {{" in module.rust_source
-        assert f"use numsim_split_{helper}::{helper};" in module.rust_source
+        assert re.search(
+            rf"use (?:super::|numsim_split_kernel_0::)numsim_split_{helper}::{helper};",
+            module.rust_source,
+        )
         assert re.search(
             rf"ctx = NumSimFuture_{re.escape(helper)}\({re.escape(helper)}\([\s\S]*?\)\)\.await\?;",
             module.rust_source,
