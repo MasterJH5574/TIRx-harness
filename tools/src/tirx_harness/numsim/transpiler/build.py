@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1188,7 +1189,9 @@ def _prepare_dependencies(
             build_log = completed.stdout + completed.stderr
             if completed.returncode != 0:
                 raise NumSimBuildError(
-                    "NumSim Rust dependency build failed:\n" + build_log[-12000:]
+                    "NumSim Rust dependency build failed "
+                    f"({_exit_description('cargo', completed.returncode)}):\n"
+                    + build_log[-12000:]
                 )
 
             dependency_dir = target_dir / "release" / "deps"
@@ -1294,6 +1297,21 @@ def _compile_generated_artifact(
         capture_output=True,
         text=True,
     )
+
+
+def _exit_description(tool: str, returncode: int) -> str:
+    """How a build tool ended: its exit status, or the signal that killed it.
+
+    A tool killed by a signal (the kernel's out-of-memory killer sends SIGKILL) often
+    writes nothing, so its log alone would leave the failure unexplained.
+    """
+    if returncode >= 0:
+        return f"{tool} exited with status {returncode}"
+    try:
+        name = signal.Signals(-returncode).name
+    except ValueError:
+        name = f"signal {-returncode}"
+    return f"{tool} was killed by {name}"
 
 
 def _remove_cache_entry(path: Path) -> None:
@@ -1474,7 +1492,9 @@ def build_artifact(
                         (build_dir / "build.log").write_text(build_log)
                         if completed.returncode != 0:
                             raise NumSimBuildError(
-                                f"Generated Rust build failed for {key}:\n{build_log[-12000:]}"
+                                f"Generated Rust build failed for {key} "
+                                f"({_exit_description('rustc', completed.returncode)}):\n"
+                                f"{build_log[-12000:]}"
                             )
                         library_sha256 = hashlib.sha256(
                             (build_dir / "module.so").read_bytes()

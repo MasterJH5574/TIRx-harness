@@ -937,3 +937,34 @@ def test_metadata_failure_waits_for_compiler_before_removing_workdir(monkeypatch
             future.result(timeout=5)
     assert not directories[0].exists()
     assert not prepared.shared_artifact_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stderr", "expected"),
+    [
+        # The out-of-memory killer's SIGKILL leaves rustc no chance to write anything.
+        (-9, "", r"\(rustc was killed by SIGKILL\):\n$"),
+        (1, "error[E0308]: mismatched types\n", r"\(rustc exited with status 1\):\nerror\[E0308\]"),
+    ],
+)
+def test_generated_build_failure_names_how_rustc_ended(
+    monkeypatch, tmp_path, returncode, stderr, expected
+):
+    _mock_build_environment(monkeypatch, tmp_path)
+    spec = analyze(no_op_kernel)
+    prepared = build.prepare_generated_artifact(no_op_kernel, cache_dir=tmp_path / "local")
+
+    def fake_run(args, *, cwd, env, capture_output, text):
+        del cwd, capture_output, text
+        if args[0] == "/tool/cargo":
+            return _fake_dependency_build(args, env=env)
+        return subprocess.CompletedProcess(args, returncode, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(build.subprocess, "run", fake_run)
+    with pytest.raises(NumSimBuildError, match=expected):
+        build.build_artifact(
+            spec,
+            "module=__NUMSIM_MODULE__; key=__NUMSIM_CACHE_KEY__",
+            cache_dir=tmp_path / "local",
+            prepared=prepared,
+        )
