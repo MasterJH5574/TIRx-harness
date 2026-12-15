@@ -491,15 +491,30 @@ fn execute_commit(
     cta_group: u32,
     shared_a_only: bool,
 ) -> Result<(), EngineError> {
-    let operation = begin(warp, context, site, OperationKind::AsyncIssue, true)?;
-    engine(warp).tcgen_commit_issue_with_work(
-        operation.as_ref(),
-        barrier.inner(),
-        cta_group,
-        cta_masks.as_ref().map(R::inner),
-        shared_a_only,
-    )?;
-    finish(warp, &operation)
+    // PTX 9.7.18.5 and 9.7.18.12.1: commit is a single-thread instruction.
+    // Each issuing thread makes the mbarrier track its own prior tcgen05
+    // operations and signals its own arrive-on (count 1) when they complete,
+    // so several issuing threads are several independent commits.
+    let mask = context.active_mask();
+    let lanes: Vec<ExecCtx> = if mask.len() > 1 {
+        mask.iter()
+            .map(|lane| Ok(context.with_active_mask(super::LaneMask::single(lane)?)))
+            .collect::<Result<_, EngineError>>()?
+    } else {
+        vec![context]
+    };
+    for lane_context in lanes {
+        let operation = begin(warp, lane_context, site, OperationKind::AsyncIssue, true)?;
+        engine(warp).tcgen_commit_issue_with_work(
+            operation.as_ref(),
+            barrier.inner(),
+            cta_group,
+            cta_masks.as_ref().map(R::inner),
+            shared_a_only,
+        )?;
+        finish(warp, &operation)?;
+    }
+    Ok(())
 }
 
 macro_rules! commit_variant {

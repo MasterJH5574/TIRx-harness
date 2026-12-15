@@ -10,6 +10,8 @@ and the valid form of the same kernel stays clean.
   shape for the kind and CTA group.
 - tcgen05.mma (9.7.18.5, 9.7.18.6.2): each issuing thread starts its own MMA,
   so threads issuing into one accumulator at once race.
+- tcgen05.commit (9.7.18.12.1): a commit by several threads is several
+  commits, one arrive-on per thread; that is valid and is modeled.
 """
 
 from __future__ import annotations
@@ -145,6 +147,34 @@ def tcgen05_mma_contract(
         T.ptx.tcgen05.relinquish_alloc_permit.cta_group__1.sync.aligned()
 
 
+@T.function
+def warp_wide_commit(write_after_commit: T.int32, data: T.Tensor((1,), "int32"), output: T.Tensor((1,), "int32")):
+    # Every thread of warp 0 commits (no prior tcgen05 work); the barrier
+    # expects all 32 arrive-ons. Lane 31 writes data before (or after) its own
+    # commit; warp 1 reads it after the phase completes.
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
+    warp = T.cuda.warp_id()
+    lane = T.cuda.lane_id()
+    barrier = T.alloc_shared((1,), "uint64")
+    if warp == 0 and lane == 0:
+        T.ptx.mbarrier.init.shared.b64(T.address_of(barrier[0]), 32)
+    T.ptx.fence.proxy.async_.shared__cta()
+    T.ptx.fence.mbarrier_init.release.cluster()
+    T.cuda.cta_sync()
+    if warp == 0:
+        if lane == 31 and write_after_commit == 0:
+            data[0] = T.int32(7)
+        T.ptx.tcgen05.commit.cta_group__1.mbarrier__arrive__one.shared__cluster.b64(
+            T.address_of(barrier[0])
+        )
+        if lane == 31 and write_after_commit != 0:
+            data[0] = T.int32(7)
+    else:
+        T.cuda.mbarrier_wait(T.address_of(barrier[0]), 0)
+        if lane == 0:
+            output[0] = data[0]
+
+
 def _mma_inputs(mode: int, n_field: int = 1) -> dict:
     return {
         "mode": np.int32(mode),
@@ -194,3 +224,17 @@ def test_invalid_mma_shape_is_a_finding(tmp_path, check):
     # M=64 allows N up to 256; N=264 (field 33) is outside Table 48.
     report = check(tcgen05_mma_contract, inputs=_mma_inputs(0, n_field=33), cache_dir=tmp_path)
     assert "encodes M=64, N=264, which is not a valid shape" in _contract_error(report)
+
+
+def test_commit_by_every_thread_arrives_once_per_thread(tmp_path):
+    inputs = {"write_after_commit": np.int32(0), "data": np.zeros(1, np.int32), "output": np.zeros(1, np.int32)}
+    for check in (synccheck, racecheck):
+        report = check(warp_wide_commit, inputs=dict(inputs), cache_dir=tmp_path)
+        assert report.verdict == "clean", report.format()
+
+
+def test_commit_by_every_thread_releases_only_each_thread_s_prior_writes(tmp_path):
+    inputs = {"write_after_commit": np.int32(1), "data": np.zeros(1, np.int32), "output": np.zeros(1, np.int32)}
+    report = racecheck(warp_wide_commit, inputs=inputs, cache_dir=tmp_path)
+    assert report.verdict == "error", report.format()
+    assert any(finding.kind == "data_race" for finding in report.findings), report.format()
