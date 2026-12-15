@@ -293,11 +293,8 @@ impl<'a> Emitter<'a> {
                 selected.push((key, position));
             }
         }
-        if selected.is_empty() {
-            return unsupported(
-                "raw shared address requires a declared physical shared-memory view",
-            );
-        }
+        // With no declared shared memory the list is empty: no address can
+        // name shared memory, which the engine reports per access.
         selected.sort_by(|left, right| left.0.cmp(&right.0));
         Ok(selected
             .iter()
@@ -399,12 +396,8 @@ impl<'a> Emitter<'a> {
         if value.rust_type == "u64" {
             let narrowed = self.control_name("raw_shared_address_u32");
             self.emit_line(&format!(
-                "if ({active_mask}).into_iter().any(|lane| decode_generic_shared_address({}[lane]).is_none() && {}[lane] > u64::from(u32::MAX)) {{ return Err(EngineError::message(\"shared instruction received an address outside shared memory\")); }}",
-                value.code, value.code
-            ));
-            self.emit_line(&format!(
-                "let {narrowed} = WarpValue::from_fn(|lane| decode_generic_shared_address({}[lane]).unwrap_or({}[lane] as u32));",
-                value.code, value.code
+                "let {narrowed} = shared_window_addresses_u32(&{}, ({active_mask}))?;",
+                value.code
             ));
             value = RustValue::new(narrowed, "u32", Uniformity::Varying);
         } else if value.rust_type != "u32" {

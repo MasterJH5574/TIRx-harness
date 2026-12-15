@@ -12,7 +12,8 @@ use crate::runtime::matrix_ops::{raw_tcgen05_shift, raw_tcgen05_shift_footprints
 use crate::runtime::tcgen_ops::{
     raw_tcgen05_cp, raw_tcgen05_cp_footprints, raw_tcgen05_cta1_dense_tmem_layout,
     raw_tcgen05_dense_f32_tmem_footprints, raw_tcgen05_f8_shared_footprints,
-    raw_tcgen05_f8_tmem_a_address, raw_tcgen05_ld_register, raw_tcgen05_ldst_location,
+    raw_tcgen05_address, raw_tcgen05_f8_tmem_a_address, raw_tcgen05_ld_register,
+    raw_tcgen05_ldst_location,
     raw_tcgen05_lut_b_tmem_footprints, raw_tcgen05_mma_block_mxf4_footprints,
     raw_tcgen05_mma_block_mxf4_shape, raw_tcgen05_mma_block_mxf8f6f4_footprints,
     raw_tcgen05_mma_block_mxf8f6f4_shape, raw_tcgen05_mma_block_scale_mxf4,
@@ -676,22 +677,43 @@ valid_nums!(variant::Shape16x128b; 1, 2, 4, 8, 16, 32, 64);
 valid_nums!(variant::Shape32x32b; 1, 2, 4, 8, 16, 32, 64, 128);
 valid_nums!(variant::Shape16x256b; 1, 2, 4, 8, 16, 32);
 
-fn uniform<T: Copy + PartialEq>(
-    values: &R<T>,
+/// Resolve the one TMEM address of a warp-collective `tcgen05.ld`/`.st`.
+///
+/// PTX 9.7.18.8.3 and 9.7.18.8.4: every thread of the warp must specify the
+/// same `taddr`, which is the base address of the collective access;
+/// otherwise the behavior is undefined. The generated code passes `taddr` as
+/// a base plus lane/column offsets, so uniformity is judged on the address
+/// they compose, not on each part.
+fn uniform_tmem_address(
+    address: &R<u32>,
+    row: &R<i64>,
+    column: &R<i64>,
     context: ExecCtx,
     label: &str,
-) -> Result<T, EngineError> {
+) -> Result<(u32, i64, i64), EngineError> {
     let mask = context.active_mask();
-    let lane = mask
+    let first = mask
         .first_active()
         .ok_or_else(|| EngineError::message(format!("{label} has no active lane")))?;
-    let value = values[lane];
-    if mask.into_iter().any(|other| values[other] != value) {
-        return Err(EngineError::message(format!(
-            "{label} must be uniform across active lanes"
-        )));
+    let parts = |lane: usize| (address[lane], row[lane], column[lane]);
+    if mask.into_iter().all(|lane| parts(lane) == parts(first)) {
+        return Ok(parts(first));
     }
-    Ok(value)
+    let resolved = |lane: usize| raw_tcgen05_address(address[lane], row[lane], column[lane]);
+    let expected = resolved(first)?;
+    for lane in mask {
+        let actual = resolved(lane)?;
+        if actual != expected {
+            return Err(crate::EngineError::ptx_contract_violation(format!(
+                "{label} taddr differs across the warp: lane {first} passes TMEM lane {} \
+                 column {}, lane {lane} passes TMEM lane {} column {}; every thread of the \
+                 warp must pass the same taddr, otherwise the behavior is undefined",
+                expected.0, expected.1, actual.0, actual.1
+            ))
+            .into());
+        }
+    }
+    Ok(parts(first))
 }
 
 fn raw_ldst_footprint_anchor(
@@ -801,8 +823,19 @@ macro_rules! collector_mma_variant {
                 args: Self::Args,
             ) -> Result<Self::Output, EngineError> {
                 // The caller has already applied the instruction predicate.
-                let (lane, _) = require_single_issue_lane(context, None, "tcgen05.mma collector")?
-                    .expect("non-predicated single issue has a lane");
+                // Several issuing threads each start their own MMA; the
+                // underlying form reports that before any collector state
+                // could be shared between them.
+                if context.active_mask().len() > 1 {
+                    V::execute(warp, context, site, args)?;
+                    return Err(EngineError::message(
+                        "tcgen05.mma collector requires exactly one issuing lane",
+                    ));
+                }
+                let lane = context
+                    .active_mask()
+                    .first_active()
+                    .ok_or_else(|| EngineError::message("tcgen05.mma collector has no issuing lane"))?;
                 let next = match collector_transition(
                     engine(warp).tcgen_collectors[lane],
                     FILL,
@@ -1077,7 +1110,7 @@ macro_rules! ashift_sparse_mma {
                     metadata,
                 ) = args;
                 let Some((lane, context)) =
-                    require_single_issue_lane(context, None, "tcgen05.mma.sp.ashift")?
+                    require_single_issue_lane(warp, site, context, None, &destination, "tcgen05.mma.sp.ashift")?
                 else {
                     return Ok(());
                 };
@@ -1107,34 +1140,90 @@ ashift_sparse_mma!(MmaSparseTsCta1, issue_mma_dense_ts::<true, 4>);
 ashift_sparse_mma!(MmaSparseTsCta2, issue_mma_dense_ts::<true, 8>);
 
 
+/// Select the one thread that issues a single-thread tcgen05 instruction
+/// (`.mma`, `.cp`, `.shift`).
+///
+/// PTX 9.7.18.5 (Issue Granularity): an issue from a single thread initiates
+/// the whole operation, so every issuing thread starts its own operation.
+/// Asynchronous tcgen05 operations from different threads are not ordered
+/// with each other (9.7.18.6.1, 9.7.18.6.2) unless the threads synchronize,
+/// so several threads issuing at once into one TMEM destination write it
+/// concurrently, which no ordering makes well defined. Several threads with
+/// different destinations are legal but not modeled.
 fn require_single_issue_lane(
+    warp: &mut super::Engine,
+    site: SiteId,
     context: ExecCtx,
     predicate: Option<&R<u32>>,
+    destination: &R<u32>,
     label: &str,
 ) -> Result<Option<(usize, ExecCtx)>, EngineError> {
-    let active = context.active_mask();
-    let lane = if let Some(predicate) = predicate {
-        let mut selected = active.into_iter().filter(|&lane| predicate[lane] != 0);
-        let first = selected.next();
-        if selected.next().is_some() {
-            return Err(EngineError::message(format!(
-                "{label} predicate selects more than one issuing lane"
-            )));
+    single_issue_lane(context, predicate, destination, label)
+        .or_else(|error| Err(with_issue_operation(warp, site, context, error)))
+}
+
+/// Attach the issuing instruction's identity to an error raised before its
+/// operation opens, so the report names the source site.
+fn with_issue_operation(
+    warp: &mut super::Engine,
+    site: SiteId,
+    context: ExecCtx,
+    error: EngineError,
+) -> EngineError {
+    match begin(warp, context, site, OperationKind::TcgenWork, true) {
+        Ok(Some(operation)) => crate::EngineError::from(error)
+            .with_operation_context(&operation)
+            .into(),
+        Ok(None) => error,
+        Err(begin_error) => begin_error,
+    }
+}
+
+fn single_issue_lane(
+    context: ExecCtx,
+    predicate: Option<&R<u32>>,
+    destination: &R<u32>,
+    label: &str,
+) -> Result<Option<(usize, ExecCtx)>, EngineError> {
+    let active = context.active_mask().into_inner();
+    let issuing = match predicate {
+        Some(predicate) => {
+            crate::WarpMask::from_predicate(|lane| active.contains(lane) && predicate[lane] != 0)
         }
-        let Some(first) = first else {
-            return Ok(None);
-        };
-        first
-    } else {
-        if active.len() != 1 {
-            return Err(EngineError::message(format!(
-                "{label} requires exactly one issuing lane"
-            )));
-        }
-        active
-            .first_active()
-            .ok_or_else(|| EngineError::message(format!("{label} has no issuing lane")))?
+        None => active,
     };
+    let mut lanes = issuing.into_iter();
+    let Some(lane) = lanes.next() else {
+        if predicate.is_some() {
+            return Ok(None);
+        }
+        return Err(EngineError::message(format!("{label} has no issuing lane")));
+    };
+    if lanes.next().is_some() {
+        // Any two issuing threads naming one destination already conflict.
+        for first in issuing {
+            let target = destination[first];
+            let sharing = crate::WarpMask::from_predicate(|other| {
+                issuing.contains(other) && destination[other] == target
+            });
+            if sharing.len() > 1 {
+                return Err(crate::EngineError::ptx_contract_violation(format!(
+                    "{label} is issued by {} threads of one warp at once (lane mask 0x{:08x}), \
+                     and lanes 0x{:08x} all name TMEM destination 0x{target:08x}; each issuing \
+                     thread starts its own {label}, and operations from different threads are \
+                     not ordered with each other, so their accesses to that destination race",
+                    issuing.len(),
+                    issuing.bits(),
+                    sharing.bits()
+                ))
+                .into());
+            }
+        }
+        return Err(crate::EngineError::analysis_incomplete(
+            "tcgen05 single-thread instruction issued by several threads with different TMEM destinations",
+        )
+        .into());
+    }
     let selected = crate::WarpMask::from_bits(1_u32 << lane);
     Ok(Some((
         lane,
@@ -1287,9 +1376,8 @@ fn execute_ld_entry(
     } else {
         None
     };
-    let address = uniform(&address, context, "tcgen05.ld address")?;
-    let row = uniform(&row, context, "tcgen05.ld row offset")?;
-    let column = uniform(&column, context, "tcgen05.ld column offset")?;
+    let (address, row, column) =
+        uniform_tmem_address(&address, &row, &column, context, "tcgen05.ld")?;
     let base_context = context.into_inner();
     let issuer_lane = context
         .active_mask()
@@ -1519,9 +1607,8 @@ fn execute_st_entry(
             sources.len()
         )));
     }
-    let address = uniform(&address, context, "tcgen05.st address")?;
-    let row = uniform(&row, context, "tcgen05.st row offset")?;
-    let column = uniform(&column, context, "tcgen05.st column offset")?;
+    let (address, row, column) =
+        uniform_tmem_address(&address, &row, &column, context, "tcgen05.st")?;
     let base_context = context.into_inner();
     let issuer_lane = context
         .active_mask()
@@ -1686,7 +1773,7 @@ fn execute_cp_entry(
     access: TmemAccessMode,
     descriptor_layout: RawTcgenMatrixDescriptorLayout,
 ) -> Result<(), EngineError> {
-    let Some((lane, issue_context)) = require_single_issue_lane(context, None, "tcgen05.cp")?
+    let Some((lane, issue_context)) = require_single_issue_lane(warp, site, context, None, &address, "tcgen05.cp")?
     else {
         unreachable!()
     };
@@ -2221,7 +2308,7 @@ macro_rules! dense_ws_mma_variant {
                 (anchor, shared, destination, a, b, descriptor, enable_d, mask): Self::Args,
             ) -> Result<(), EngineError> {
                 let Some((lane, issue_context)) =
-                    require_single_issue_lane(context, None, "tcgen05.mma.ws")?
+                    require_single_issue_lane(warp, site, context, None, &destination, "tcgen05.mma.ws")?
                 else {
                     return Ok(());
                 };
@@ -2308,7 +2395,7 @@ macro_rules! sparse_variant {
                     ws_mask,
                     metadata,
                 ) = args;
-                let Some((lane, _)) = require_single_issue_lane(context, None, "tcgen05.mma.sp")?
+                let Some((lane, _)) = require_single_issue_lane(warp, site, context, None, &destination, "tcgen05.mma.sp")?
                 else {
                     return Ok(());
                 };
@@ -2393,7 +2480,7 @@ fn issue_mma_dense<A: Copy, const ASHIFT: bool, const MASKS: usize>(
 ) -> Result<(), EngineError> {
     let (anchor, shared, destination, a, b, descriptor, enable_d, masks) = args;
     let Some((lane, issue_context)) =
-        require_single_issue_lane(context, predicate.as_ref(), "tcgen05.mma")?
+        require_single_issue_lane(warp, site, context, predicate.as_ref(), &destination, "tcgen05.mma")?
     else {
         return Ok(());
     };
@@ -2739,7 +2826,7 @@ fn issue_mma_f8f6f4<const ASHIFT: bool>(
 ) -> Result<(), EngineError> {
     let (anchor, shared, destination, a, b, descriptor, enable_d, masks) = args;
     let Some((lane, issue_context)) =
-        require_single_issue_lane(context, predicate.as_ref(), "tcgen05.mma")?
+        require_single_issue_lane(warp, site, context, predicate.as_ref(), &destination, "tcgen05.mma")?
     else {
         return Ok(());
     };
@@ -2962,7 +3049,7 @@ fn issue_mma_f8f6f4_cta2<const ASHIFT: bool>(
 ) -> Result<(), EngineError> {
     let (anchor, shared, destination, a, b, descriptor, enable_d, masks) = args;
     let Some((lane, issue_context)) =
-        require_single_issue_lane(context, predicate.as_ref(), "tcgen05.mma")?
+        require_single_issue_lane(warp, site, context, predicate.as_ref(), &destination, "tcgen05.mma")?
     else {
         return Ok(());
     };
@@ -3462,7 +3549,7 @@ fn issue_block_mma<A: Copy>(
     let cta_group = form.cta_group();
     let (anchor, shared, destination, a, b, sfa, sfb, descriptor, enable_d) = args;
     let Some((lane, issue_context)) =
-        require_single_issue_lane(context, None, "tcgen05.mma.block_scale")?
+        require_single_issue_lane(warp, site, context, None, &destination, "tcgen05.mma.block_scale")?
     else {
         unreachable!()
     };
@@ -3877,7 +3964,7 @@ fn issue_sparse_block_mma(
     access: TmemAccessMode,
 ) -> Result<(), EngineError> {
     let Some((lane, issue_context)) =
-        require_single_issue_lane(context, None, "tcgen05.mma.sp.block_scale")?
+        require_single_issue_lane(warp, site, context, None, &destination, "tcgen05.mma.sp.block_scale")?
     else {
         unreachable!()
     };
@@ -3946,7 +4033,7 @@ fn shift_entry(
     cta_group: usize,
     access: TmemAccessMode,
 ) -> Result<(), EngineError> {
-    let Some((lane, issue_context)) = require_single_issue_lane(context, None, "tcgen05.shift")?
+    let Some((lane, issue_context)) = require_single_issue_lane(warp, site, context, None, &address, "tcgen05.shift")?
     else {
         unreachable!()
     };

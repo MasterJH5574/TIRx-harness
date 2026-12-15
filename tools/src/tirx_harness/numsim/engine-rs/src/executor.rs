@@ -643,6 +643,11 @@ pub(crate) enum EngineErrorKind {
         component_index: usize,
         byte_offset: i64,
     },
+    /// An instruction use the PTX ISA defines as invalid or undefined: a
+    /// shape outside the instruction's valid set, an operand that must be
+    /// warp-uniform but differs across lanes, or a read of another lane's
+    /// register that the ISA leaves undefined.
+    PtxContractViolation(String),
     AnalysisIncomplete {
         kind: &'static str,
     },
@@ -803,6 +808,12 @@ impl EngineError {
             component_index,
             byte_offset,
         })
+    }
+
+    /// A kernel's use of an instruction that the PTX ISA leaves invalid or
+    /// undefined. The message names the instruction and the violated rule.
+    pub(crate) fn ptx_contract_violation(message: impl Into<String>) -> Self {
+        Self::from_kind(EngineErrorKind::PtxContractViolation(message.into()))
     }
 
     pub(crate) const fn analysis_incomplete(kind: &'static str) -> Self {
@@ -1041,6 +1052,7 @@ impl fmt::Display for EngineError {
                 f,
                 "TMA shared payload component {component_index} byte offset {byte_offset} must be 128-byte aligned"
             ),
+            EngineErrorKind::PtxContractViolation(message) => f.write_str(message),
             EngineErrorKind::AnalysisIncomplete { kind } => {
                 write!(f, "{kind} requires an unmodeled analysis contract")
             }
@@ -1109,6 +1121,7 @@ pub(crate) fn engine_error_kind(error: &EngineError) -> &'static str {
         EngineErrorKind::WarpCollectiveDivergence { .. } => "warp_collective_divergence",
         EngineErrorKind::AsyncGroupIssuerViolation { .. } => "async_group_issuer_violation",
         EngineErrorKind::TmaSharedAddressMisaligned { .. } => "tma_shared_address_misaligned",
+        EngineErrorKind::PtxContractViolation(_) => "ptx_contract_violation",
         EngineErrorKind::AnalysisIncomplete { .. } => "analysis_incomplete",
         EngineErrorKind::OutOfBounds(_) => "oob",
         EngineErrorKind::Message(_) => "engine_error",

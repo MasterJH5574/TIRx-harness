@@ -112,8 +112,9 @@ pub(crate) fn raw_tcgen05_integer_shape(
         _ => false,
     };
     if !valid {
-        return Err(EngineError::message(format!(
-            "{kind:?} CTA{cta_group} has invalid M={m}, N={n} geometry",
+        return Err(EngineError::ptx_contract_violation(format!(
+            "tcgen05.mma.cta_group::{cta_group} {kind:?} instruction descriptor encodes M={m}, \
+             N={n}, which is not a valid shape for this instruction (PTX ISA Table 48)",
         )));
     }
     // PTX 9.4 Table 51 requires zero transpose bits for TI16, whereas
