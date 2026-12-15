@@ -40,7 +40,7 @@ pub use crate::runtime::launch::{
 };
 pub use crate::runtime::operand::{
     physical_ptr_from_generic_addresses_u64, physical_ptr_from_shared_addresses_u32,
-    physical_ptr_from_view_addresses_u64,
+    physical_ptr_from_view_addresses_u64, shared_window_addresses_u32,
     runtime_buffer_byte_len, PhysicalPtr, PointerSpace, PtxStateSpace, RuntimeBuffer,
 };
 pub use crate::runtime::tensor_map::RuntimeTensorMap;

@@ -2037,6 +2037,33 @@ pub fn runtime_buffer_byte_len(buffer: &RuntimeBuffer) -> usize {
     }
 }
 
+/// The 32-bit shared-window addresses of a shared-memory instruction's 64-bit
+/// address operand: a generic shared address decodes to its window address,
+/// and a value that fits in 32 bits already is one. Any other value is a
+/// generic address outside the shared window, which PTX leaves undefined for
+/// an instruction that accesses only shared memory (5.5.1 generic
+/// addressing; e.g. ldmatrix, ld.shared).
+pub fn shared_window_addresses_u32(
+    addresses: &WarpValue<u64>,
+    mask: WarpMask,
+) -> Result<WarpValue<u32>, EngineError> {
+    let mut window = WarpValue::splat(0_u32);
+    for lane in mask {
+        let address = addresses[lane];
+        window[lane] = match crate::instruction_codec::decode_generic_shared_address(address) {
+            Some(shared) => shared,
+            None => u32::try_from(address).map_err(|_| {
+                EngineError::ptx_contract_violation(format!(
+                    "lane {lane} passes address 0x{address:016x} to an instruction that accesses \
+                     only shared memory, but that address is not in the shared window; the \
+                     behavior is undefined"
+                ))
+            })?,
+        };
+    }
+    Ok(window)
+}
+
 pub fn physical_ptr_from_shared_addresses_u32(
     candidates: &[RuntimeBuffer],
     addresses: &WarpValue<u32>,
@@ -2073,8 +2100,13 @@ pub fn physical_ptr_from_shared_addresses_u32(
         ))
         .map_err(|_| EngineError::message("raw shared CTA rank conversion failed"))?;
         if target_rank >= context.topology().ctas_per_cluster() {
-            return Err(EngineError::message(format!(
-                "raw shared address {:#010x} targets CTA rank {target_rank}, outside cluster size {} on lane {lane}",
+            // A shared::cluster window address names a CTA rank in its high byte; a rank
+            // outside the cluster is no shared-memory address at all (PTX leaves the
+            // access undefined).
+            return Err(EngineError::ptx_contract_violation(format!(
+                "lane {lane} passes address {:#010x} to an instruction that accesses only shared \
+                 memory, but that address is not in the shared window of this cluster (it would \
+                 name CTA rank {target_rank} of a {}-CTA cluster); the behavior is undefined",
                 addresses[lane],
                 context.topology().ctas_per_cluster(),
             )));

@@ -510,7 +510,7 @@ fn validate_raw_tcgen05_address_columns(
     )
 }
 
-fn raw_tcgen05_address(
+pub(crate) fn raw_tcgen05_address(
     address: u32,
     row_offset: i64,
     col_offset: i64,
@@ -3215,8 +3215,9 @@ fn decode_raw_tcgen_f8f6f4_instruction_descriptor(
                 "M in {{128, 256}} and N in {cta2_n_granularity}..=256 by {cta2_n_granularity} for {b_major} B"
             )
         };
-        return Err(EngineError::message(format!(
-            "raw f8f6f4 tcgen05.mma cta_group={cta_group} requires {requirement}, got M={m}, N={n}"
+        return Err(EngineError::ptx_contract_violation(format!(
+            "tcgen05.mma.cta_group::{cta_group}.kind::f8f6f4 requires {requirement} \
+             (PTX ISA Table 48), got M={m}, N={n} from its instruction descriptor"
         )));
     }
     Ok(RawTcgenF8f6f4InstructionDescriptor {
@@ -3337,8 +3338,10 @@ fn decode_raw_tcgen_tf32_instruction_descriptor(
         .checked_mul(8)
         .ok_or_else(|| EngineError::message("raw TF32 N overflow"))?;
     if !valid_b16_tf32_shape(cta_group, m, n, weight_stationary, sparse) {
-        return Err(EngineError::message(format!(
-            "raw TF32 tcgen05.mma invalid cta_group={cta_group}, WS={weight_stationary}, M={m}, N={n} geometry"
+        let ws = if weight_stationary { ".ws" } else { "" };
+        return Err(EngineError::ptx_contract_violation(format!(
+            "tcgen05.mma{ws}.cta_group::{cta_group}.kind::tf32 instruction descriptor encodes \
+             M={m}, N={n}, which is not a valid shape for this instruction (PTX ISA Table 48)"
         )));
     }
     Ok(RawTcgenDenseInstructionDescriptor {
@@ -3394,8 +3397,10 @@ fn decode_raw_tcgen_b16_instruction_descriptor(
         .checked_mul(8)
         .ok_or_else(|| EngineError::message("raw f16 N overflow"))?;
     if !valid_b16_tf32_shape(cta_group as usize, m, n, weight_stationary, sparse) {
-        return Err(EngineError::message(format!(
-            "raw f16 tcgen05.mma has invalid cta_group={cta_group}, M={m}, N={n} geometry"
+        let ws = if weight_stationary { ".ws" } else { "" };
+        return Err(EngineError::ptx_contract_violation(format!(
+            "tcgen05.mma{ws}.cta_group::{cta_group}.kind::f16 instruction descriptor encodes \
+             M={m}, N={n}, which is not a valid shape for this instruction (PTX ISA Table 48)"
         )));
     }
     // NVIDIA's Blackwell functionality table specifies F16 x F16 or BF16 x

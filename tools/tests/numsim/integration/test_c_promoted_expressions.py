@@ -7,6 +7,9 @@
 - ``if_then_else`` with branches of another integer dtype than its result:
   code generation assigns each branch to a result variable of the call's
   dtype, so each branch takes the integer conversion a ``Cast`` performs.
+- A shared-memory instruction in a kernel with no shared memory receives an
+  address no shared-memory view can hold; that is a kernel finding, not a
+  transpile failure.
 """
 
 
@@ -50,6 +53,22 @@ def mixed_branch_select(X: txl.Tensor((32,), "uint32"), Q: txl.Tensor((32,), "in
     txl.ptx.st.global_.b32(Q.ptr_to([t]), out)
 
 
+@txl.kernel()
+def ldmatrix_from_global(
+    A: txl.Tensor((16, 16), "bfloat16"),
+    C: txl.Tensor((32, 4), "uint32"),
+):
+    # No shared memory is declared; ldmatrix reads shared memory only.
+    txl.device_entry(launch=txl.cuda.LaunchConfig(grid=1, block=32))
+    lane = txl.lane_id()
+    a0 = txl.local_scalar("uint32")
+    a1 = txl.local_scalar("uint32")
+    a2 = txl.local_scalar("uint32")
+    a3 = txl.local_scalar("uint32")
+    txl.ptx.ldmatrix.sync.aligned.m8n8.x4.b16(a0, a1, a2, a3, txl.ptx.addr(A.ptr_to([0, 0]), (lane % 16) * 32))
+    txl.ptx.st.global_.b32(C.ptr_to([lane, 0]), a0)
+
+
 def test_boolean_sums_are_c_ints(tmp_path):
     bounds = np.array([8, 16], np.int32)
     module = numsim.transpile(boolean_sums, cache_dir=tmp_path)
@@ -75,3 +94,13 @@ def test_mixed_integer_branches_convert_to_the_result_dtype(tmp_path):
     wrapped = ((x.astype(np.uint64) + inner) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
     expected = np.where(x == 0, np.where(t > 3, 1, 0), wrapped).astype(np.int32)
     np.testing.assert_array_equal(output, expected)
+
+
+def test_shared_instruction_without_shared_memory_is_a_finding(tmp_path):
+    func = getattr(ldmatrix_from_global, "func", ldmatrix_from_global)
+    inputs = {"A": np.zeros((16, 16), np.uint16), "C": np.zeros((32, 4), np.uint32)}
+    for check in (synccheck, racecheck):
+        report = check(func, inputs=dict(inputs), cache_dir=tmp_path)
+        assert report.verdict == "error", report.format()
+        kinds = {finding.kind for finding in report.findings if finding.status == "error"}
+        assert kinds and kinds <= {"ptx_contract_violation", "oob"}, report.format()

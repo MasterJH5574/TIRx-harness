@@ -122,7 +122,8 @@ def test_tcgen_runtime_descriptor_dispatch():
         for bf16, enabled in ((False, True), (True, True), (True, False)):
             replay(*dispatch_case(bf16=bf16, enabled=enabled, input_descriptor=input_descriptor))
         kernel, inputs, _ = dispatch_case(multiple_issuers=True, input_descriptor=input_descriptor)
-        assert_rejected(kernel, inputs, "requires exactly one issuing lane")
+        # Each issuing thread starts its own MMA into the same accumulator.
+        assert_rejected(kernel, inputs, "is issued by 2 threads of one warp at once")
 
     # The descriptor is not a whitelist: signs stay runtime fields, and
     # malformed values are ignored only when the instruction is disabled.

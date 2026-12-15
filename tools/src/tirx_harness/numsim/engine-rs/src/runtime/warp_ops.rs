@@ -67,19 +67,31 @@ fn resolve_warp_shuffle_sources(
             }
         };
         let source_lane = if valid { candidate } else { lane };
+        // PTX 9.7.10.6: results are undefined if a thread sources a register
+        // from an inactive thread or a thread that is not in membermask.
         if !launch_mask.contains(source_lane) {
             // An absent lane behaves as an exited thread: naming it in the
             // member mask is valid, but its register value is undefined.
-            return Err(EngineError::message(format!(
+            return Err(EngineError::ptx_contract_violation(format!(
                 "warp shuffle on lane {lane} reads lane {source_lane}, which does not exist \
-                 in this partial warp (lanes {}..31 are absent)",
+                 in this partial warp (lanes {}..31 are absent); the value it reads is undefined",
                 launch_mask.len()
             )));
         }
-        if participant_mask & (1_u32 << source_lane) == 0 || !active_mask.contains(source_lane) {
-            return Err(EngineError::message(
-                "warp shuffle reads a non-participant lane",
-            ));
+        if participant_mask & (1_u32 << source_lane) == 0 {
+            return Err(EngineError::ptx_contract_violation(format!(
+                "warp shuffle reads a non-participant lane: shfl.sync on lane {lane} reads lane \
+                 {source_lane}, which is not in the member mask 0x{participant_mask:08x}; the \
+                 value it reads is undefined"
+            )));
+        }
+        if !active_mask.contains(source_lane) {
+            return Err(EngineError::ptx_contract_violation(format!(
+                "warp shuffle reads a non-participant lane: shfl.sync on lane {lane} reads lane \
+                 {source_lane}, which is not executing this shfl.sync (active mask 0x{:08x}); the \
+                 value it reads is undefined",
+                active_mask.bits()
+            )));
         }
         source_lanes[lane] = source_lane;
         in_range[lane] = valid;
@@ -478,6 +490,25 @@ mod tests {
         assert!(error
             .to_string()
             .contains("warp shuffle reads a non-participant lane"));
+    }
+
+    #[test]
+    fn shuffle_from_outside_the_member_mask_is_a_ptx_contract_violation() {
+        let active = WarpMask::from_lanes(0..16).unwrap();
+        let error = warp_shuffle_ptx(
+            active,
+            WarpMask::FULL,
+            &WarpValue::splat(active.bits()),
+            &WarpValue::from_fn(|lane| lane as u32),
+            &WarpValue::splat(16),
+            &WarpValue::splat(31),
+            WarpShuffleMode::Xor,
+        )
+        .unwrap_err();
+        assert_eq!(crate::engine_error_kind(&error), "ptx_contract_violation");
+        assert!(error
+            .to_string()
+            .contains("lane 0 reads lane 16, which is not in the member mask 0x0000ffff"));
     }
 
     #[test]
