@@ -71,6 +71,12 @@ split_thresholds! {
     max_large_transfer_for_body_split_extent: i64 = 128, unsplit = 0;
     inner_async_split_target_lines: usize = 64, unsplit = usize::MAX;
     analysis_inner_async_split_target_lines: usize = 64, unsplit = usize::MAX;
+    // Once the root function holds this many lines, every further root run becomes a helper,
+    // whatever its length: no generated function grows without bound.
+    root_budget_lines: usize = 1024, unsplit = usize::MAX;
+    // A root sync run longer than this (one large statement) is captured again with its nested
+    // branches, loops and sequences split, as root async runs always are.
+    root_sync_nested_split_min_lines: usize = 2048, unsplit = usize::MAX;
 }
 
 fn static_positive_for_extent(loop_stmt: &ForObj) -> Option<i64> {
@@ -746,10 +752,12 @@ impl<'a> Emitter<'a> {
         start: usize,
         previous_stmt: Option<&Stmt>,
         kind: RunKind,
+        nested_root_sync: bool,
     ) -> AResult<(usize, CapturedSplitBody)> {
         let arm_depth = match kind {
             RunKind::RootAsync => 1,
             RunKind::InnerAsync => 2,
+            RunKind::RootSync if nested_root_sync => 1,
             RunKind::RootSync => self.split_arm_depth,
         };
         let target_lines = match kind {
@@ -839,19 +847,31 @@ impl<'a> Emitter<'a> {
             return Ok(0);
         }
         let checkpoint = self.partition_checkpoint();
-        let (consumed, body) = self.capture_run(statements, start, previous_stmt, kind)?;
+        let root_lines = self.lines.len();
+        let (mut consumed, mut body) =
+            self.capture_run(statements, start, previous_stmt, kind, false)?;
+        if kind == RunKind::RootSync
+            && self.split_arm_depth == 0
+            && body.lines.len() >= self.split_thresholds.root_sync_nested_split_min_lines
+        {
+            self.restore_partition_checkpoint(&checkpoint);
+            (consumed, body) = self.capture_run(statements, start, previous_stmt, kind, true)?;
+        }
         if consumed == 0 {
             self.restore_partition_checkpoint(&checkpoint);
             return Ok(0);
         }
         let arguments = self.split_arguments(&body.effects);
+        let over_budget = root_lines >= self.split_thresholds.root_budget_lines;
         let accepted = match kind {
             RunKind::RootSync => {
-                body.lines.len() >= self.split_thresholds.root_sync_split_min_lines
+                over_budget
+                    || body.lines.len() >= self.split_thresholds.root_sync_split_min_lines
             }
             RunKind::RootAsync => {
-                body.lines.len() + self.nested_split_lines(&checkpoint)
-                    >= self.split_thresholds.root_async_split_min_lines
+                (over_budget
+                    || body.lines.len() + self.nested_split_lines(&checkpoint)
+                        >= self.split_thresholds.root_async_split_min_lines)
                     && body.effects.suspend_count > 0
             }
             RunKind::InnerAsync => unreachable!("inner runs have their own admission rules"),
@@ -910,7 +930,7 @@ impl<'a> Emitter<'a> {
         let group_checkpoint = self.partition_checkpoint();
         let parent_line_count = self.lines.len();
         let (consumed, body) =
-            self.capture_run(statements, start, previous_stmt, RunKind::InnerAsync)?;
+            self.capture_run(statements, start, previous_stmt, RunKind::InnerAsync, false)?;
         if consumed == 0 {
             self.restore_partition_checkpoint(&group_checkpoint);
             return Ok(0);
