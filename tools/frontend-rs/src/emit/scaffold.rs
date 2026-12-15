@@ -74,9 +74,6 @@ split_thresholds! {
     // Once the root function holds this many lines, every further root run becomes a helper,
     // whatever its length: no generated function grows without bound.
     root_budget_lines: usize = 1024, unsplit = usize::MAX;
-    // A root sync run longer than this (one large statement) is captured again with its nested
-    // branches, loops and sequences split, as root async runs always are.
-    root_sync_nested_split_min_lines: usize = 2048, unsplit = usize::MAX;
 }
 
 fn static_positive_for_extent(loop_stmt: &ForObj) -> Option<i64> {
@@ -752,12 +749,10 @@ impl<'a> Emitter<'a> {
         start: usize,
         previous_stmt: Option<&Stmt>,
         kind: RunKind,
-        nested_root_sync: bool,
-    ) -> AResult<(usize, CapturedSplitBody)> {
+) -> AResult<(usize, CapturedSplitBody)> {
         let arm_depth = match kind {
             RunKind::RootAsync => 1,
             RunKind::InnerAsync => 2,
-            RunKind::RootSync if nested_root_sync => 1,
             RunKind::RootSync => self.split_arm_depth,
         };
         let target_lines = match kind {
@@ -848,15 +843,7 @@ impl<'a> Emitter<'a> {
         }
         let checkpoint = self.partition_checkpoint();
         let root_lines = self.lines.len();
-        let (mut consumed, mut body) =
-            self.capture_run(statements, start, previous_stmt, kind, false)?;
-        if kind == RunKind::RootSync
-            && self.split_arm_depth == 0
-            && body.lines.len() >= self.split_thresholds.root_sync_nested_split_min_lines
-        {
-            self.restore_partition_checkpoint(&checkpoint);
-            (consumed, body) = self.capture_run(statements, start, previous_stmt, kind, true)?;
-        }
+        let (consumed, body) = self.capture_run(statements, start, previous_stmt, kind)?;
         if consumed == 0 {
             self.restore_partition_checkpoint(&checkpoint);
             return Ok(0);
@@ -930,7 +917,7 @@ impl<'a> Emitter<'a> {
         let group_checkpoint = self.partition_checkpoint();
         let parent_line_count = self.lines.len();
         let (consumed, body) =
-            self.capture_run(statements, start, previous_stmt, RunKind::InnerAsync, false)?;
+            self.capture_run(statements, start, previous_stmt, RunKind::InnerAsync)?;
         if consumed == 0 {
             self.restore_partition_checkpoint(&group_checkpoint);
             return Ok(0);
@@ -1161,7 +1148,10 @@ impl<'a> Emitter<'a> {
         _condition: &RustValue,
         initial_stmt: Option<&Stmt>,
     ) -> AResult<Option<(SplitHelper, Option<SplitHelper>)>> {
-        if self.split_arm_depth != 1 {
+        // A varying branch splits its arms in a root async helper (depth 1) and, so that a kernel
+        // whose body is one varying branch is not a single function, at the root (depth 0): in the
+        // warp body or a root sync helper. Its arms are then split further, as inner sequences.
+        if self.split_arm_depth > 1 {
             return Ok(None);
         }
         self.try_capture_if_split(branch, initial_stmt, IfSplitKind::InnerVarying)
