@@ -936,6 +936,7 @@ impl<'a> Emitter<'a> {
             let value = self.emit_expr(&oref(bind.value.clone()))?;
             let mut value = self.materialize(value, "bound")?;
             let var_ref = oref(bind.var.clone());
+            value = self.as_bound_boolean(&var_ref, value)?;
             let pointer_dtype = pointer_pointee_dtype(&var_ref);
             if value.rust_type == "PhysicalPtr" {
                 let mut code = format!("({}).clone()", value.code);

@@ -138,11 +138,22 @@ fn validate_prim_if_then_else(ctx: &Ctx, s: &CallSignature) -> Result<bool, Stri
         if args[0] != "bool" {
             return Err("condition must be bool".into());
         }
-        if args[1] != args[2] || result != args[1] {
-            return Err("branches and result must have the same dtype".into());
+        if args[1] == args[2] && result == args[1] {
+            if !(is_scalar(ctx, &args[1]) || args[1] == "handle") {
+                return Err("branch dtype is not a supported scalar or handle".into());
+            }
+            return Ok(true);
         }
-        if !(is_scalar(ctx, &args[1]) || args[1] == "handle") {
-            return Err("branch dtype is not a supported scalar or handle".into());
+        // CUDA code generation declares the result variable with the call's
+        // dtype and assigns each branch to it, so a branch of another dtype
+        // takes C's assignment conversion: the same conversion as a Cast.
+        // That is exact between integer and Boolean dtypes; other mixes
+        // (floats, handles, vectors) are not modeled.
+        let integer_like = |dtype: &str| dtype == "bool" || is_integer_dtype(dtype);
+        if !args[1..].iter().chain(std::iter::once(&s.result_dtype)).all(|dtype| {
+            integer_like(dtype) && is_scalar(ctx, dtype)
+        }) {
+            return Err("branches and result of different dtypes must be integer or bool scalars".into());
         }
         Ok(true)
     }
@@ -2042,8 +2053,19 @@ pub fn prim_if_then_else(emitter: &mut Emitter, call: &Decoded) -> AResult<Optio
             let signature = &signature;
             {
                 let result_type = emitter.pure_result_type(signature)?;
-                let (result, condition, selected) =
-                    emitter.emit_conditional(&args[0], &args[1], &args[2], &result_type, "if")?;
+                // Branches of another dtype are converted to the result dtype
+                // (validate_prim_if_then_else).
+                let mixed = signature.arg_dtypes[1] != signature.result_dtype
+                    || signature.arg_dtypes[2] != signature.result_dtype;
+                let branch_dtype = mixed.then_some(signature.result_dtype.as_str());
+                let (result, condition, selected) = emitter.emit_conditional(
+                    &args[0],
+                    &args[1],
+                    &args[2],
+                    &result_type,
+                    "if",
+                    branch_dtype,
+                )?;
                 emitter.instrument_call(expr, &[&condition, &selected], result)
             }
         })
