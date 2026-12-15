@@ -581,6 +581,74 @@ impl<'a> Emitter<'a> {
         })
     }
 
+    /// TIRx `bool + bool` (and `-`, `*`) keeps dtype bool, and CUDA code
+    /// generation prints it as the C expression `(a + b)`, whose operands the
+    /// usual arithmetic conversions promote to `int` (C11 6.3.1.1, 6.3.1.8):
+    /// `(x >= 0) + (x <= n)` is 0, 1 or 2, not a Boolean. The value is kept
+    /// as that `int` (`i32`); a consumer that needs a Boolean converts it
+    /// explicitly (`Cast(bool, v)`, i.e. `v != 0`), and every other consumer
+    /// either casts it to an integer type or is rejected by its own dtype
+    /// check, so no C conversion is silently skipped.
+    fn emit_promoted_boolean_arithmetic(
+        &mut self,
+        expr: &ObjectRef,
+        kind: &str,
+        a: &ObjectRef,
+        b: &ObjectRef,
+        lhs: &RustValue,
+        rhs: &RustValue,
+    ) -> AResult<Option<RustValue>> {
+        if dtype_of(expr)? != "bool" || dtype_of(a)? != "bool" || dtype_of(b)? != "bool" {
+            return Ok(None);
+        }
+        if !matches!(kind, "Add" | "Sub" | "Mul") {
+            return unsupported(format!("Boolean {kind} is not implemented"));
+        }
+        let lhs_code = self.promoted_boolean_atom(lhs)?;
+        let rhs_code = self.promoted_boolean_atom(rhs)?;
+        let (code, requires_statement) = render_integer_binary(
+            kind,
+            &lhs_code,
+            &rhs_code,
+            "i32",
+            self.nonnegative_floor,
+            self.integer_error_context,
+            self.integer_error_label.as_deref(),
+        )?;
+        if requires_statement {
+            return unsupported(format!("Boolean {kind} lowered to a fallible statement"));
+        }
+        let uniformity = join_uniformity([lhs.uniformity, rhs.uniformity]);
+        Ok(Some(if uniformity == Uniformity::Uniform {
+            RustValue::new(code, "i32", uniformity)
+        } else {
+            self.emit_varying_value(&kind.to_lowercase(), &code, "i32", ControlProvenance::None)
+        }))
+    }
+
+    /// A value bound to a variable: a promoted Boolean-arithmetic int bound
+    /// to a `bool` variable takes C's conversion to bool (`v != 0`), as the
+    /// generated `bool v = (a + b);` declaration does.
+    pub fn as_bound_boolean(&mut self, var: &ObjectRef, value: RustValue) -> AResult<RustValue> {
+        if value.rust_type == "i32" && dtype_of(var)? == "bool" {
+            return self.coerce_dtype(value, "bool", "bound_boolean");
+        }
+        Ok(value)
+    }
+
+    /// One operand of promoted Boolean arithmetic as a C `int` lane value: a
+    /// Boolean is 0 or 1, and an earlier promoted result is already an int.
+    fn promoted_boolean_atom(&mut self, value: &RustValue) -> AResult<String> {
+        match value.rust_type.as_str() {
+            "bool" => Ok(format!("i32::from({})", self.boolean_lane(value)?)),
+            "i32" => {
+                let value = self.materialize(value.clone(), "promoted_boolean")?;
+                Ok(self.at_lane(&value, "lane"))
+            }
+            other => unsupported(format!("Boolean arithmetic operand lowered to {other}")),
+        }
+    }
+
     fn binary_numeric_operands(
         &mut self,
         expr: &ObjectRef,
@@ -786,6 +854,17 @@ impl<'a> Emitter<'a> {
     }
 
     /// `(result, condition, selected)`.
+    /// One branch of a conditional; with `dtype`, converted to it inside the
+    /// branch, as C code generation assigns each branch to a result variable
+    /// of that type.
+    fn emit_branch(&mut self, expr: &ObjectRef, dtype: Option<&str>) -> AResult<RustValue> {
+        let value = self.emit_expr(expr)?;
+        match dtype {
+            Some(dtype) => self.coerce_dtype(value, dtype, "branch"),
+            None => Ok(value),
+        }
+    }
+
     pub fn emit_conditional(
         &mut self,
         condition_expr: &ObjectRef,
@@ -793,6 +872,7 @@ impl<'a> Emitter<'a> {
         false_expr: &ObjectRef,
         result_type: &str,
         prefix: &str,
+        branch_dtype: Option<&str>,
     ) -> AResult<(RustValue, RustValue, RustValue)> {
         if let Some(lane) = self.selected_lane.clone() {
             let condition = self.emit_expr(condition_expr)?;
@@ -803,11 +883,11 @@ impl<'a> Emitter<'a> {
             let result = self.temp(&format!("{prefix}_selected_result"));
             self.emit_line(&format!("let {result}: {result_type};"));
             self.emit_line(&format!("if {} {{", condition.code));
-            let true_value = self.emit_expr(true_expr)?;
+            let true_value = self.emit_branch(true_expr, branch_dtype)?;
             let true_value = self.value_at_lane(true_value, &lane)?;
             self.emit_line(&format!("    {result} = {};", true_value.code));
             self.emit_line("} else {");
-            let false_value = self.emit_expr(false_expr)?;
+            let false_value = self.emit_branch(false_expr, branch_dtype)?;
             let false_value = self.value_at_lane(false_value, &lane)?;
             self.emit_line(&format!("    {result} = {};", false_value.code));
             self.emit_line("}");
@@ -848,10 +928,10 @@ impl<'a> Emitter<'a> {
         let false_value;
         if condition.uniformity == Uniformity::Uniform {
             self.emit_line(&format!("if {} {{", condition.code));
-            true_value = self.emit_expr(true_expr)?;
+            true_value = self.emit_branch(true_expr, branch_dtype)?;
             self.merge_conditional_branch(&result, result_type, true_value.clone(), &parent);
             self.emit_line("} else {");
-            false_value = self.emit_expr(false_expr)?;
+            false_value = self.emit_branch(false_expr, branch_dtype)?;
             self.merge_conditional_branch(&result, result_type, false_value.clone(), &parent);
             self.emit_line("}");
         } else {
@@ -877,7 +957,7 @@ impl<'a> Emitter<'a> {
             } else {
                 self.emit_line(&format!("ctx.set_active_mask({then_mask});"));
             }
-            true_value = self.emit_expr(true_expr)?;
+            true_value = self.emit_branch(true_expr, branch_dtype)?;
             self.merge_conditional_branch(&result, result_type, true_value.clone(), &then_mask);
             if elect_control {
                 self.emit_line(&format!("ctx = {parent_context};"));
@@ -891,7 +971,7 @@ impl<'a> Emitter<'a> {
             } else {
                 self.emit_line(&format!("ctx.set_active_mask({else_mask});"));
             }
-            false_value = self.emit_expr(false_expr)?;
+            false_value = self.emit_branch(false_expr, branch_dtype)?;
             self.merge_conditional_branch(&result, result_type, false_value.clone(), &else_mask);
             if elect_control {
                 self.emit_line(&format!("ctx = {parent_context};"));
@@ -1241,6 +1321,7 @@ impl<'a> Emitter<'a> {
         if let Some(let_expr) = expr.downcast_ref::<LetObj>() {
             let value = self.emit_expr(&oref(let_expr.value.clone()))?;
             let value = self.materialize(value, "let_value")?;
+            let value = self.as_bound_boolean(&oref(let_expr.var.clone()), value)?;
             let binding_name = self.temp("let_binding");
             self.emit_line(&format!("let {binding_name} = ({}).clone();", value.code));
             let binding = RustValue {
@@ -1300,6 +1381,9 @@ impl<'a> Emitter<'a> {
             }
             let lhs = self.observe_pointer_bits(lhs);
             let rhs = self.observe_pointer_bits(rhs);
+            if let Some(result) = self.emit_promoted_boolean_arithmetic(expr, kind, &a, &b, &lhs, &rhs)? {
+                return self.instrument(expr, kind, &[&lhs, &rhs], result);
+            }
             let (lhs_code, rhs_code, rust_type) =
                 self.binary_numeric_operands(expr, &a, &b, &lhs, &rhs)?;
             let uniformity = join_uniformity([lhs.uniformity, rhs.uniformity]);
@@ -1371,7 +1455,13 @@ impl<'a> Emitter<'a> {
             let operand_type = expr_rust_type(self.ctx.schema, &lhs_dtype)?;
             let lhs = self.observe_pointer_bits(lhs);
             let rhs = self.observe_pointer_bits(rhs);
-            let (lhs_code, rhs_code) = if operand_type == "bool" {
+            let (lhs_code, rhs_code) = if operand_type == "bool"
+                && (lhs.rust_type == "i32" || rhs.rust_type == "i32")
+            {
+                // A promoted Boolean-arithmetic operand is a C int, and C
+                // compares it with the other operand promoted to int too.
+                (self.promoted_boolean_atom(&lhs)?, self.promoted_boolean_atom(&rhs)?)
+            } else if operand_type == "bool" {
                 if kind != "EQ" && kind != "NE" {
                     return unsupported(format!("{kind} is not defined for boolean operands"));
                 }
@@ -1434,6 +1524,7 @@ impl<'a> Emitter<'a> {
                 &false_expr,
                 &result_type,
                 "select",
+                None,
             )?;
             return self.instrument(expr, "Select", &[&condition, &selected], result);
         }
