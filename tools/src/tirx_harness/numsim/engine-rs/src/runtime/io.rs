@@ -1204,7 +1204,7 @@ fn read_runtime_bytes_into_impl(
             };
             memory.read_lane_bytes_into(
                 owner,
-                allocation,
+                &allocation,
                 lane,
                 *view_offset,
                 *view_len,
@@ -1383,7 +1383,7 @@ fn write_runtime_bytes_impl(
             };
             memory.write_lane_bytes(
                 owner,
-                allocation,
+                &allocation,
                 lane,
                 *view_offset,
                 *view_len,
@@ -1610,7 +1610,7 @@ pub fn invalidate_runtime_bytes(
                 RuntimeBuffer::Register { .. } => physical.registers(),
                 _ => unreachable!(),
             };
-            let view = memory.lane_view(owner, allocation, lane, *view_offset, *view_len)?;
+            let view = memory.lane_view(owner, &allocation, lane, *view_offset, *view_len)?;
             memory.invalidate(&view, byte_offset, byte_len)?;
         }
         RuntimeBuffer::Tmem { .. } => {
@@ -2418,7 +2418,7 @@ pub(crate) fn load_scalar_warp_at_byte_offsets<T: RuntimeScalar>(
             .ok_or_else(|| EngineError::message("warp-private allocation is missing"))?;
         return memory.read_lane_scalars_batch::<T>(
             WarpId::from_context(*context),
-            allocation,
+            &allocation,
             view_offset,
             view_len,
             byte_offsets,
@@ -2648,7 +2648,7 @@ pub fn load_warp_private_scalar_at_thread<T: RuntimeScalar>(
     let mut bytes = [0_u8; MAX_RUNTIME_SCALAR_BYTES];
     memory.read_lane_bytes_into(
         target,
-        allocation,
+        &allocation,
         lane,
         view_offset,
         view_len,
@@ -2704,7 +2704,7 @@ pub(crate) fn store_scalar_warp_at_byte_offsets<T: RuntimeScalar>(
             .ok_or_else(|| EngineError::message("warp-private allocation is missing"))?;
         memory.write_lane_scalars_batch(
             WarpId::from_context(*context),
-            allocation,
+            &allocation,
             view_offset,
             view_len,
             byte_offsets,
@@ -2823,7 +2823,7 @@ pub fn load_warp_mma_m16n8_fragment<T: RuntimeScalar>(
     let mut encoded = vec![0_u8; WARP_SIZE * row_bytes];
     memory.read_lane_bytes_batch_into(
         WarpId::from_context(*context),
-        allocation,
+        &allocation,
         view_offset,
         view_len,
         &WarpValue::splat(0),
@@ -2923,7 +2923,7 @@ pub fn store_warp_mma_m16n8_f32_fragment(
     }
     memory.write_lane_bytes_batch(
         WarpId::from_context(*context),
-        allocation,
+        &allocation,
         view_offset,
         view_len,
         &WarpValue::splat(0),
