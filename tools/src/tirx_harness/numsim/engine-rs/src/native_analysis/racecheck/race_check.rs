@@ -823,6 +823,9 @@ struct RaceCheckState {
     alias_tracker: AliasTracker,
     accesses: Vec<RaceCheckAccessRecord>,
     incomplete_reasons: Vec<RaceCheckIncompleteReason>,
+    /// The shard's cluster finished and its per-cluster state was dropped
+    /// (`compact_finished_shard`).
+    compacted: bool,
 }
 
 struct StagedAccess {
@@ -2116,6 +2119,7 @@ fn new_race_check_state(
         alias_tracker: AliasTracker::default(),
         accesses: Vec::new(),
         incomplete_reasons: Vec::new(),
+        compacted: false,
     }
 }
 
@@ -2366,6 +2370,94 @@ impl RaceCheckLaunchState {
     pub(crate) fn note_warp_exit(&self, global_warp_id: usize) {
         if let Some(exited) = self.race.exited_warps.get(global_warp_id) {
             exited.store(true, AtomicOrdering::Release);
+        }
+        // An async-group token's clocks are read again only by its issuing
+        // warp's waits. Once that warp has finished, a fully complete token of
+        // it is never read again; one still in flight goes when it completes
+        // (`retire_exited_async_group_token`). A warp that ends with groups it
+        // never waited on otherwise left every such token (three lane clocks
+        // each) to the end of the launch: 4.5 million, 15 GB, on a
+        // 1,024-CTA cp.async attention kernel.
+        let Ok(shard) = self.shard_for_warp(global_warp_id) else {
+            return;
+        };
+        let mut state = shard.state.lock().expect("race-check state poisoned");
+        state.async_group_token_clocks.retain(|token, clocks| {
+            clocks.full.is_none() || token.issue_operation().global_warp_id() != global_warp_id
+        });
+        self.compact_finished_shard(shard, &mut state);
+    }
+
+    /// Once every warp of a shard (one cluster) has finished and none of its
+    /// work is still in flight, nothing reads its shared-memory shadow, lane
+    /// orders or barrier and copy payloads again: no warp is left to access
+    /// the cluster's shared memory or wait on its barriers, and no copy is
+    /// left to land in it. Drop them, keeping everything the result reports
+    /// (findings, advisories, accesses, incomplete reasons, counts). A
+    /// 1,024-CTA launch otherwise kept every finished cluster's shadow to the
+    /// end of the launch.
+    fn compact_finished_shard(&self, shard: &RaceCheckShard, state: &mut RaceCheckState) {
+        let finished = (shard.global_warp_base..shard.global_warp_end).all(|warp| self.warp_exited(warp));
+        let drained = state.pending_direct_segment.is_none()
+            && state.staged_compact_access.is_none()
+            && state.staged_accesses.is_empty()
+            && state.staged_async_payloads.is_empty()
+            && state.staged_async_completions.is_empty()
+            && state.async_token_clocks.is_empty()
+            && state.staged_async_group_issues.is_empty()
+            && state.staged_async_group_completions.is_empty()
+            && state.async_group_token_clocks.is_empty()
+            && state.tcgen_work_tokens.is_empty()
+            && state.staged_arrives.is_empty()
+            && state.arrival_completion_payloads.is_empty()
+            && !state.shadow.has_active_async_actors();
+        if !finished || !drained || state.compacted {
+            return;
+        }
+        let warp_count = shard.global_warp_end - shard.global_warp_base;
+        let fresh = new_race_check_state(
+            state.topology,
+            state.retain_accesses,
+            shard.global_warp_base,
+            warp_count,
+        );
+        let RaceCheckState { shadow, lane_shadow, .. } = fresh;
+        let retired = (
+            std::mem::replace(&mut state.shadow, shadow),
+            std::mem::replace(&mut state.lane_shadow, lane_shadow),
+            std::mem::take(&mut state.cp_async_completed_payloads),
+            std::mem::take(&mut state.reviewed_tcgen_load_tokens),
+            std::mem::take(&mut state.tcgen_pipeline_frontiers),
+            std::mem::take(&mut state.tcgen_fenced_frontiers),
+            std::mem::take(&mut state.tcgen_published_frontiers),
+            std::mem::take(&mut state.tcgen_incoming_frontiers),
+            std::mem::take(&mut state.tcgen_wait_frontiers),
+            std::mem::take(&mut state.tcgen_capture_cache),
+            std::mem::take(&mut state.tcgen_imported_pipeline_cache),
+            std::mem::take(&mut state.tcgen_commit_frontiers),
+        );
+        let payloads = (
+            std::mem::take(&mut state.barrier_payloads),
+            std::mem::take(&mut state.barrier_copy_payloads),
+            std::mem::take(&mut state.barrier_lane_payloads),
+            std::mem::take(&mut state.barrier_tcgen_payloads),
+            std::mem::take(&mut state.named_barrier_payloads),
+            std::mem::take(&mut state.named_barrier_lane_payloads),
+            std::mem::take(&mut state.named_barrier_tcgen_payloads),
+            std::mem::take(&mut state.cluster_barrier_payloads),
+            std::mem::take(&mut state.cluster_barrier_lane_payloads),
+            std::mem::take(&mut state.cluster_barrier_tcgen_payloads),
+        );
+        state.tcgen_imported_completed_cache = None;
+        state.compacted = true;
+        drop((retired, payloads));
+    }
+
+    /// Drop a fully complete async-group token whose issuing warp has already
+    /// finished (see `note_warp_exit`).
+    fn retire_exited_async_group_token(&self, state: &mut RaceCheckState, token: &AsyncTokenId) {
+        if self.warp_exited(token.issue_operation().global_warp_id()) {
+            state.async_group_token_clocks.remove(token);
         }
     }
 
@@ -6815,6 +6907,8 @@ impl RaceCheckLaunchState {
                     .map_err(|error| EngineError::message(error.to_string()))?;
                 if member.domain() == crate::AsyncGroupDomain::Release {
                     state.async_group_token_clocks.remove(&token);
+                } else {
+                    self.retire_exited_async_group_token(&mut state, &token);
                 }
             }
         }

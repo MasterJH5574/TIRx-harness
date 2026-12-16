@@ -7336,6 +7336,11 @@ pub struct RaceShadow {
 }
 
 impl RaceShadow {
+    /// Whether an async actor (an in-flight copy) still has clock state.
+    pub(crate) fn has_active_async_actors(&self) -> bool {
+        !self.active_async_actor_clocks.is_empty()
+    }
+
     pub fn new(warp_count: usize) -> Self {
         Self::for_warp_range(0, warp_count)
     }
