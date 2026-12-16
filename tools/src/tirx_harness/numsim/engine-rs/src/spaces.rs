@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -294,6 +294,9 @@ impl SharedView {
 pub struct SharedMemory {
     topology: LaunchTopology,
     bytes: GlobalMemory,
+    /// The CTA-owned allocations of each cluster, so the cluster's SMEM can be
+    /// dropped once every warp of the cluster has finished (`release_cluster`).
+    owned: Arc<[Mutex<Vec<AllocationId>>]>,
 }
 
 impl SharedMemory {
@@ -301,6 +304,7 @@ impl SharedMemory {
         Self {
             topology,
             bytes: GlobalMemory::new_queued_owner_private(),
+            owned: Self::cluster_slots(topology),
         }
     }
 
@@ -308,7 +312,33 @@ impl SharedMemory {
         Self {
             topology,
             bytes: GlobalMemory::new_queued_owner_private_with_semantic_progress(progress),
+            owned: Self::cluster_slots(topology),
         }
+    }
+
+    fn cluster_slots(topology: LaunchTopology) -> Arc<[Mutex<Vec<AllocationId>>]> {
+        (0..topology.clusters()).map(|_| Mutex::new(Vec::new())).collect()
+    }
+
+    fn record_owned(&self, owner: PhysicalOwner, allocation: AllocationId) {
+        if let PhysicalOwner::Cta(cta) = owner {
+            if let Some(slot) = self.owned.get(cta.cluster_id) {
+                slot.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(allocation);
+            }
+        }
+    }
+
+    /// Drop the bytes of every CTA allocation of `cluster_id`. Called when the
+    /// last warp of the cluster has finished: SMEM is addressable only from
+    /// its own cluster, so nothing reads it again.
+    pub(crate) fn release_cluster(&self, cluster_id: usize) {
+        let Some(slot) = self.owned.get(cluster_id) else {
+            return;
+        };
+        let owned = std::mem::take(&mut *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        self.bytes.release_owner_private(&owned);
     }
 
     fn with_read_policy(mut self, read_policy: UninitializedReadPolicy) -> Self {
@@ -677,6 +707,7 @@ impl SharedMemory {
         byte_len: usize,
     ) -> Result<SharedAllocation, AddressSpaceError> {
         let allocation = self.bytes.allocate_uninitialized(byte_len)?;
+        self.record_owned(owner, allocation);
         Ok(SharedAllocation {
             allocation,
             raw: self.bytes.full_view(allocation)?,
@@ -690,6 +721,7 @@ impl SharedMemory {
         byte_len: usize,
     ) -> Result<SharedAllocation, AddressSpaceError> {
         let allocation = self.bytes.allocate_zeroed(byte_len)?;
+        self.record_owned(owner, allocation);
         Ok(SharedAllocation {
             allocation,
             raw: self.bytes.full_view(allocation)?,
@@ -2239,6 +2271,8 @@ pub struct PhysicalMemory {
     tmem: TmemMemory,
     ordering: Arc<crate::OrderingHub>,
     engine_progress: SemanticProgress,
+    /// Warps of each cluster that have not finished (`release_warp_private`).
+    cluster_live_warps: Arc<[AtomicUsize]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -2326,6 +2360,9 @@ impl PhysicalMemory {
             tmem: TmemMemory::new(topology).with_read_policy(read_policy),
             ordering: Arc::new(crate::OrderingHub::new(topology)),
             engine_progress: SemanticProgress::disabled(),
+            cluster_live_warps: (0..topology.clusters())
+                .map(|_| AtomicUsize::new(topology.warps_per_cluster()))
+                .collect(),
         }
     }
 
@@ -2464,6 +2501,16 @@ impl PhysicalMemory {
     pub(crate) fn release_warp_private(&self, global_warp_id: usize) {
         self.local.release_warp(global_warp_id);
         self.registers.release_warp(global_warp_id);
+        // The last warp of a cluster to finish also drops the cluster's SMEM.
+        let Some(cluster_id) = self.topology.cluster_id_for_warp(global_warp_id) else {
+            return;
+        };
+        let Some(live) = self.cluster_live_warps.get(cluster_id) else {
+            return;
+        };
+        if live.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shared.release_cluster(cluster_id);
+        }
     }
 
     pub const fn tmem(&self) -> &TmemMemory {
