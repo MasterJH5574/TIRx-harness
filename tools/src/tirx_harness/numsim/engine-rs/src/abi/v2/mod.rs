@@ -20,6 +20,7 @@ pub(crate) mod transport;
 pub mod warp;
 
 pub use error::EngineError;
+pub(crate) use error::locate_instruction_error;
 pub use transport::{
     Address, AddressViewAccess, BufferHandle, DescriptorDomain, DirectAddress, ElementMap,
     ElementRef, Engine, ExecCtx, Generic, Global, LaneId, LaneIds, LaneMask, Local, LogicalCoord,

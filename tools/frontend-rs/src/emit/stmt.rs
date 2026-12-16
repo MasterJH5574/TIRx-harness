@@ -393,10 +393,11 @@ impl<'a> Emitter<'a> {
             return Ok(value);
         }
         let mut value = self.as_warp_value(value);
+        let locate = self.locate_operand_error();
         if value.rust_type == "u64" {
             let narrowed = self.control_name("raw_shared_address_u32");
             self.emit_line(&format!(
-                "let {narrowed} = shared_window_addresses_u32(&{}, ({active_mask}))?;",
+                "let {narrowed} = shared_window_addresses_u32(&{}, ({active_mask})){locate}?;",
                 value.code
             ));
             value = RustValue::new(narrowed, "u32", Uniformity::Varying);
@@ -409,10 +410,22 @@ impl<'a> Emitter<'a> {
         let pointer = self.control_name("raw_shared_pointer");
         let candidates = self.raw_shared_candidates()?;
         self.emit_line(&format!(
-            "let {pointer} = physical_ptr_from_shared_addresses_u32({candidates}, &{}, &ctx, ({active_mask}))?;",
+            "let {pointer} = physical_ptr_from_shared_addresses_u32({candidates}, &{}, &ctx, ({active_mask})){locate}?;",
             value.code
         ));
         Ok(RustValue::new(pointer, "PhysicalPtr", Uniformity::Varying))
+    }
+
+    /// A `.map_err` that names the innermost call being emitted as the site of
+    /// an operand-resolution error, so its report carries that call's kernel
+    /// line; empty outside a call.
+    fn locate_operand_error(&self) -> String {
+        match self.call_site_stack.last().copied().flatten() {
+            Some(op_id) => {
+                format!(".map_err(|error| locate_error(&*warp, &ctx, {op_id}_u64, error))")
+            }
+            None => String::new(),
+        }
     }
 
     pub fn emit_raw_generic_pointer(

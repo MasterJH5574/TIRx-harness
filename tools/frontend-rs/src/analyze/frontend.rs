@@ -16,7 +16,7 @@ use tvm_tirx::tvm_ffi::{self, structural_map, Any, ObjectRefCore, String as FfiS
 
 use super::buffers::{call_op_name, BufferBindings};
 use super::expression_bindings::ExpressionBindings;
-use super::memory::{build_memory_plan, MemoryPlan};
+use super::memory::{build_memory_plan, MemoryPlan, MemorySpace};
 use super::topology::{extract_topology, validate_for, validate_region, LaunchTopology};
 use super::util::{
     as_buffer, buffer_dtype, buffer_name, buffer_scope, dtype_of, dtype_text, ffi_text,
@@ -211,8 +211,14 @@ pub fn analyze_primfunc(ctx: &Ctx, func: &Function) -> AResult<KernelPlan> {
             Ok((plan, bindings))
         });
     let (memory_plan, expression_bindings) = facts.supported_analysis(memory)?.unzip();
-    for node in &nodes {
-        facts.record_node(ctx, node)?;
+    let enclosing_spans = crate::post_order_enclosing_spans(&oref(function_body(func)?))?;
+    if enclosing_spans.len() != nodes.len() {
+        return Err(Failure::Ffi(crate::analyze::util::ffi_error(
+            "enclosing source spans do not align with the source nodes",
+        )));
+    }
+    for (node, enclosing_span) in nodes.iter().zip(&enclosing_spans) {
+        facts.record_node(ctx, node, enclosing_span.as_ref())?;
     }
     let tensor_map_facts = crate::emit::raw_tma::scan_tensor_maps(ctx, &nodes, &params)?;
     let uses_raw_tensor_map_registry = tensor_map_facts.uses_registry
@@ -245,8 +251,12 @@ pub fn analyze_primfunc(ctx: &Ctx, func: &Function) -> AResult<KernelPlan> {
         &tensor_map_facts.parameter_indices,
     );
     let supported = unsupported_items.is_empty();
+    let shared_views = match memory_plan.as_ref() {
+        Some(plan) => shared_view_entries(plan, &statements, &nodes)?,
+        None => Vec::new(),
+    };
     // Source identities and call names live together in the source map.
-    let manifest = json_object(vec![
+    let mut manifest_fields = vec![
         ("name", Json::String(name.clone())),
         ("structural_hash", Json::String(hash.to_string())),
         ("topology", topology.json()),
@@ -265,7 +275,11 @@ pub fn analyze_primfunc(ctx: &Ctx, func: &Function) -> AResult<KernelPlan> {
             json_strings(sorted_unique(semantic_requirements)),
         ),
         ("unsupported", json_strings(unsupported_items)),
-    ]);
+    ];
+    if !shared_views.is_empty() {
+        manifest_fields.push(("shared_views", Json::Array(shared_views)));
+    }
+    let manifest = json_object(manifest_fields);
     let mut plan = KernelPlan {
         func: func.clone(),
         manifest,
@@ -308,6 +322,68 @@ pub fn analyze_primfunc(ctx: &Ctx, func: &Function) -> AResult<KernelPlan> {
     Ok(plan)
 }
 
+/// `[name, byte offset, byte length, declaring op id]` of every statically
+/// placed shared-memory view, at the virtual offsets the generated module gives
+/// its shared backings (each aligned to its alignment and at least 16 bytes, in
+/// plan order), so a report can name the view nearest to a stray shared address
+/// and, through the source map, the kernel line that declares it.
+fn shared_view_entries(
+    plan: &MemoryPlan,
+    statements: &[Stmt],
+    nodes: &[ObjectRef],
+) -> AResult<Vec<Json>> {
+    let mut declarations: Vec<(Var, Json)> = Vec::new();
+    for statement in statements {
+        if let Some((tensor, _)) = crate::decode::tensor_decl(statement)? {
+            let op_id = nodes
+                .iter()
+                .position(|node| super::util::same(node, statement))
+                .map_or(Json::Null, Json::from);
+            declarations.push((tensor, op_id));
+        }
+    }
+    let mut bases: Vec<(usize, i64)> = Vec::new();
+    let mut end = 0_i64;
+    for backing in &plan.backings {
+        if backing.space != MemorySpace::Shared {
+            continue;
+        }
+        let alignment = 16.max(backing.byte_alignment.unwrap_or(1));
+        end = (end + alignment - 1) / alignment * alignment;
+        bases.push((backing.index, end));
+        end += backing.byte_len.unwrap_or(0);
+    }
+    Ok(plan
+        .buffers
+        .iter()
+        .filter(|buffer| {
+            buffer.space == MemorySpace::Shared
+                && buffer.dynamic_data_var.is_none()
+                && buffer.layout.dynamic_elem_offset.is_none()
+                && buffer.layout.dynamic_layout_elem_offset.is_none()
+                && buffer.layout.explicit_strides.is_none()
+        })
+        .filter_map(|buffer| {
+            let base = bases
+                .iter()
+                .find(|(index, _)| Some(*index) == buffer.backing_index)?
+                .1;
+            let bytes = buffer.layout.element_count? * buffer.layout.itemsize;
+            let op_id = declarations
+                .iter()
+                .rev()
+                .find(|(tensor, _)| super::util::same(tensor, &buffer.buffer))
+                .map_or(Json::Null, |(_, op_id)| op_id.clone());
+            Some(Json::Array(vec![
+                Json::String(buffer.name.clone()),
+                Json::from(base + buffer.layout.elem_offset * buffer.layout.itemsize),
+                Json::from(bytes),
+                op_id,
+            ]))
+        })
+        .collect())
+}
+
 /// What the walk over one kernel's nodes records.
 #[derive(Default)]
 struct KernelFacts {
@@ -341,7 +417,12 @@ impl KernelFacts {
     }
 
     /// One node's census, source entry and generic shape/type checks.
-    fn record_node(&mut self, ctx: &Ctx, node: &ObjectRef) -> AResult<()> {
+    fn record_node(
+        &mut self,
+        ctx: &Ctx,
+        node: &ObjectRef,
+        enclosing_span: Option<&Json>,
+    ) -> AResult<()> {
         let kind = kind_or_bail(node)?;
         let op_id = self.source_entries.len() as i64;
         if !ctx.schema.runtime_frontend_node_kinds.contains(kind)
@@ -350,8 +431,12 @@ impl KernelFacts {
             self.unsupported_node_kinds
                 .push(format!("op#{op_id}:{kind}"));
         }
-        self.source_entries
-            .push(source_entry(node, &runtime_kind(node)?, op_id)?);
+        self.source_entries.push(source_entry(
+            node,
+            &runtime_kind(node)?,
+            op_id,
+            enclosing_span,
+        )?);
         check_node(ctx, node, kind, op_id, &mut self.semantic_unsupported)
     }
 }
@@ -477,16 +562,28 @@ pub(crate) fn with_node_span(failure: Failure, node: &ObjectRef) -> Failure {
     }
 }
 
+/// Element accesses without a span of their own (written by Python code that
+/// unrolls at trace time) take the span of the nearest enclosing node: the
+/// kernel line that wrote them.
+pub(crate) const ENCLOSING_SPAN_KINDS: [&str; 2] = ["TensorLoad", "TensorStore"];
+
 /// The `source_map` entry of one node.
-fn source_entry(node: &ObjectRef, kind: &str, op_id: i64) -> AResult<Json> {
+fn source_entry(
+    node: &ObjectRef,
+    kind: &str,
+    op_id: i64,
+    enclosing_span: Option<&Json>,
+) -> AResult<Json> {
+    let span = span_json(node_span(node).as_ref()).or_else(|| {
+        enclosing_span
+            .filter(|_| ENCLOSING_SPAN_KINDS.contains(&kind))
+            .cloned()
+    });
     let mut entry = vec![
         ("op_id", Json::from(op_id)),
         ("kind", Json::from(kind)),
         ("text", Json::String(node_text(node)?)),
-        (
-            "span",
-            span_json(node_span(node).as_ref()).unwrap_or(Json::Null),
-        ),
+        ("span", span.unwrap_or(Json::Null)),
     ];
     if let Some(call) = node.downcast_ref::<CallObj>() {
         if let Some(name) = call_op_name(call)? {

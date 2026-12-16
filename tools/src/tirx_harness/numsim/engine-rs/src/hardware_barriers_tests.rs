@@ -1202,6 +1202,27 @@ fn named_barrier_rejects_overlapping_lane_masks_transactionally() {
 }
 
 #[test]
+fn named_barrier_blocked_waiter_names_its_bar_sync() {
+    let hub = Arc::new(NamedBarrierHub::new());
+    let id = NamedBarrierId::new(0, 12);
+    let operation = DynamicOpId::new(0, 3, 5, StaticOpId::new(41), []);
+    let mut wait = Box::pin(
+        hub.register_sync_for_operation(id, 64, 3, WarpMask::FULL, Some(operation.clone()))
+            .unwrap(),
+    );
+    let blocked = hub.blocked_operations();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].operation(), Some(&operation));
+
+    let mut other = Box::pin(hub.register_sync(id, 64, 4, WarpMask::FULL).unwrap());
+    let waker = Waker::from(Arc::new(WakeCounter(AtomicUsize::new(0))));
+    let mut context = Context::from_waker(&waker);
+    assert_eq!(wait.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+    assert_eq!(other.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+    hub.validate_quiescent().unwrap();
+}
+
+#[test]
 fn named_barrier_contract_mismatch_does_not_mutate_registration() {
     let hub = Arc::new(NamedBarrierHub::new());
     let id = NamedBarrierId::new(0, 11);

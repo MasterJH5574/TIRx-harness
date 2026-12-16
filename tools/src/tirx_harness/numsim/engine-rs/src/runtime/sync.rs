@@ -1238,11 +1238,22 @@ impl NamedBarrierSyncPlan {
         self,
         barriers: &Arc<NamedBarrierHub>,
     ) -> Result<NamedBarrierSyncRegistration, EngineError> {
-        let wait = barriers.register_sync(
+        self.register_for_operation(barriers, None)
+    }
+
+    /// [`Self::register`] for the `bar.sync` operation a deadlock report names
+    /// while this contribution waits.
+    pub(crate) fn register_for_operation(
+        self,
+        barriers: &Arc<NamedBarrierHub>,
+        operation: Option<&DynamicOpId>,
+    ) -> Result<NamedBarrierSyncRegistration, EngineError> {
+        let wait = barriers.register_sync_for_operation(
             self.barrier_id,
             self.expected_arrivals,
             self.warp_id,
             self.arrival_mask,
+            operation.cloned(),
         )?;
         let outcome =
             NamedBarrierSyncRegistrationOutcome::new(wait.generation(), wait.completed_now());

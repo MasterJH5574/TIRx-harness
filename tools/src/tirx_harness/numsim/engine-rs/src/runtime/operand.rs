@@ -2163,7 +2163,9 @@ pub fn physical_ptr_from_shared_addresses_u32(
         }
         if !matched {
             return Err(EngineError::out_of_bounds(format!(
-                "raw shared address {address} exceeds allocation or does not name a declared shared-memory view"
+                "raw shared address {address} (lane {lane}) exceeds allocation or does not name a \
+                 declared shared-memory view{}",
+                shared_address_miss(candidates, address)
             )));
         }
     }
@@ -2203,6 +2205,85 @@ pub fn physical_ptr_from_shared_addresses_u32(
     // permissions. The final instruction validates its complete access
     // against the resolved physical backing.
     Ok(PhysicalPtr::new(backing, indices, 1))
+}
+
+/// `n` bytes past `what`, or the first byte past it.
+fn bytes_past(n: usize, what: &str) -> String {
+    if n == 0 {
+        format!("the first byte past {what}")
+    } else {
+        format!("{n} bytes past {what}")
+    }
+}
+
+/// Where a shared address that no declared view names lies: past the end of
+/// the CTA's shared memory or in a gap between views, and the declared view
+/// nearest to it (the smallest one on a tie, so a sub-view wins over the pool
+/// that contains it).
+pub(crate) fn shared_address_miss<'a>(
+    candidates: impl IntoIterator<Item = &'a RuntimeBuffer>,
+    address: usize,
+) -> String {
+    let mut shared_end: Option<usize> = None;
+    let mut nearest: Option<(usize, usize, usize)> = None;
+    for candidate in candidates {
+        let RuntimeBuffer::Shared {
+            byte_offset,
+            byte_len,
+            backing_byte_len,
+            virtual_base,
+            ..
+        } = runtime_buffer_base(candidate)
+        else {
+            continue;
+        };
+        if let Some(backing_base) = virtual_base.checked_sub(*byte_offset) {
+            let end = backing_base.saturating_add(*backing_byte_len);
+            shared_end = Some(shared_end.map_or(end, |known| known.max(end)));
+        }
+        if *byte_len == 0 {
+            continue;
+        }
+        let (start, end) = (*virtual_base, virtual_base.saturating_add(*byte_len));
+        let distance = if address < start {
+            start - address
+        } else {
+            address.saturating_sub(end)
+        };
+        let closer = nearest.is_none_or(|(best, best_start, best_end)| {
+            distance < best || (distance == best && end - start < best_end - best_start)
+        });
+        if closer {
+            nearest = Some((distance, start, end));
+        }
+    }
+    let mut text = String::new();
+    if let Some(end) = shared_end {
+        if address >= end {
+            text.push_str(&format!(
+                ": the CTA's shared memory is bytes [0, {end}) and the address is {}",
+                bytes_past(address - end, "its end")
+            ));
+        } else {
+            text.push_str(&format!(
+                ": the address is inside the CTA's shared memory (bytes [0, {end})) but in no \
+                 declared view"
+            ));
+        }
+    }
+    if let Some((_, start, end)) = nearest {
+        let relation = if address < start {
+            format!("{} bytes before its start", start - address)
+        } else {
+            bytes_past(address - end, "its end")
+        };
+        text.push_str(&format!(
+            "; the nearest declared view is bytes [{start}, {end}), {} bytes long, and the \
+             address is {relation}",
+            end - start
+        ));
+    }
+    text
 }
 
 /// Resolve ordinary CUDA generic address values against the runtime memory

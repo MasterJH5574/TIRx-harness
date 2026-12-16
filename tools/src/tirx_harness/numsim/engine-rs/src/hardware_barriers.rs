@@ -2834,6 +2834,9 @@ struct NamedBarrierEntry {
     // remains an error.
     contributors: BTreeMap<(usize, bool), WarpMask>,
     waiters: BTreeMap<(u64, usize, u32), Option<Waker>>,
+    /// The `bar.sync` operation of each waiter that has one, for deadlock
+    /// reports; keyed and removed like `waiters`.
+    waiter_operations: BTreeMap<(u64, usize, u32), DynamicOpId>,
 }
 
 impl NamedBarrierHub {
@@ -2925,7 +2928,7 @@ impl NamedBarrierHub {
             .lock()
             .expect("named barrier publication gate poisoned");
         let (outcome, wakers) = self
-            .register_contribution(id, expected_arrivals, warp_id, arrival_mask, false)
+            .register_contribution(id, expected_arrivals, warp_id, arrival_mask, false, None)
             .map_err(NamedBarrierCommitError::Barrier)?;
         publish_before_wake(&outcome).map_err(NamedBarrierCommitError::Publication)?;
         wake_all(wakers);
@@ -2944,13 +2947,33 @@ impl NamedBarrierHub {
         warp_id: usize,
         arrival_mask: WarpMask,
     ) -> Result<NamedBarrierWait, SynchronizationError> {
-        self.register_sync_with_outcome(id, expected_arrivals, warp_id, arrival_mask, |_| Ok(()))
-            .map_err(|error| match error {
-                NamedBarrierCommitError::Barrier(error) => error,
-                NamedBarrierCommitError::Publication(error) => {
-                    unreachable!("empty named-barrier publication failed: {error}")
-                }
-            })
+        self.register_sync_for_operation(id, expected_arrivals, warp_id, arrival_mask, None)
+    }
+
+    /// [`Self::register_sync`] for the `bar.sync` operation `operation`, which
+    /// a deadlock report names for this waiter.
+    pub(crate) fn register_sync_for_operation(
+        self: &Arc<Self>,
+        id: NamedBarrierId,
+        expected_arrivals: u64,
+        warp_id: usize,
+        arrival_mask: WarpMask,
+        operation: Option<DynamicOpId>,
+    ) -> Result<NamedBarrierWait, SynchronizationError> {
+        self.register_waiting_contribution(
+            id,
+            expected_arrivals,
+            warp_id,
+            arrival_mask,
+            operation,
+            |_| Ok(()),
+        )
+        .map_err(|error| match error {
+            NamedBarrierCommitError::Barrier(error) => error,
+            NamedBarrierCommitError::Publication(error) => {
+                unreachable!("empty named-barrier publication failed: {error}")
+            }
+        })
     }
 
     /// Register one blocking contribution, publish its mode-visible release,
@@ -2963,12 +2986,31 @@ impl NamedBarrierHub {
         arrival_mask: WarpMask,
         publish_before_wake: impl FnOnce(&NamedBarrierArrivalOutcome) -> Result<(), EngineError>,
     ) -> Result<NamedBarrierWait, NamedBarrierCommitError> {
+        self.register_waiting_contribution(
+            id,
+            expected_arrivals,
+            warp_id,
+            arrival_mask,
+            None,
+            publish_before_wake,
+        )
+    }
+
+    fn register_waiting_contribution(
+        self: &Arc<Self>,
+        id: NamedBarrierId,
+        expected_arrivals: u64,
+        warp_id: usize,
+        arrival_mask: WarpMask,
+        operation: Option<DynamicOpId>,
+        publish_before_wake: impl FnOnce(&NamedBarrierArrivalOutcome) -> Result<(), EngineError>,
+    ) -> Result<NamedBarrierWait, NamedBarrierCommitError> {
         let _publication = self
             .publication_gate
             .lock()
             .expect("named barrier publication gate poisoned");
         let (outcome, wakers) = self
-            .register_contribution(id, expected_arrivals, warp_id, arrival_mask, true)
+            .register_contribution(id, expected_arrivals, warp_id, arrival_mask, true, operation)
             .map_err(NamedBarrierCommitError::Barrier)?;
         publish_before_wake(&outcome).map_err(NamedBarrierCommitError::Publication)?;
         wake_all(wakers);
@@ -2991,6 +3033,7 @@ impl NamedBarrierHub {
         warp_id: usize,
         arrival_mask: WarpMask,
         register_waiter: bool,
+        waiter_operation: Option<DynamicOpId>,
     ) -> Result<(NamedBarrierArrivalOutcome, Vec<Waker>), SynchronizationError> {
         let key = id.occurrence_key(0);
         if expected_arrivals == 0 {
@@ -3015,6 +3058,7 @@ impl NamedBarrierHub {
                     phase: CountedPhase::default(),
                     contributors: BTreeMap::new(),
                     waiters: BTreeMap::new(),
+                    waiter_operations: BTreeMap::new(),
                 });
             if entry.phase.complete {
                 entry.completed_through = Some(entry.generation);
@@ -3031,6 +3075,7 @@ impl NamedBarrierHub {
                 entry.phase = CountedPhase::default();
                 entry.contributors.clear();
                 entry.waiters.clear();
+                entry.waiter_operations.clear();
             } else if entry.expected_arrivals != expected_arrivals {
                 return Err(SynchronizationError::ContractMismatch {
                     key: id.occurrence_key(entry.generation),
@@ -3085,6 +3130,9 @@ impl NamedBarrierHub {
                         phase: Some(generation),
                         warp_id,
                     });
+                }
+                if let Some(operation) = waiter_operation {
+                    entry.waiter_operations.insert(waiter_key, operation);
                 }
             }
             let completed_now = completed == entry.expected_arrivals;
@@ -3147,20 +3195,23 @@ impl CompletionSource for NamedBarrierHub {
         let state = self.state.lock().expect("named barrier mutex poisoned");
         let mut blocked = Vec::new();
         for (id, entry) in &*state {
-            for &(generation, warp_id, _) in entry.waiters.keys() {
-                blocked.push(BlockedOperation::new(
-                    warp_id,
-                    crate::AwaitedOperation::NamedBarrierSync,
-                    id.occurrence_key(generation),
-                    None,
-                    ParticipantState::counted(
-                        entry.phase.arrived_warps.iter().copied(),
-                        entry.expected_arrivals,
-                        entry.phase.arrival_count,
+            for waiter_key @ &(generation, warp_id, _) in entry.waiters.keys() {
+                blocked.push(
+                    BlockedOperation::new(
+                        warp_id,
+                        crate::AwaitedOperation::NamedBarrierSync,
+                        id.occurrence_key(generation),
                         None,
-                        None,
-                    ),
-                ));
+                        ParticipantState::counted(
+                            entry.phase.arrived_warps.iter().copied(),
+                            entry.expected_arrivals,
+                            entry.phase.arrival_count,
+                            None,
+                            None,
+                        ),
+                    )
+                    .with_operation(entry.waiter_operations.get(waiter_key).cloned()),
+                );
             }
         }
         blocked
@@ -3266,9 +3317,9 @@ impl Future for NamedBarrierWait {
                     .completed_through
                     .is_some_and(|through| generation <= through);
             if completed {
-                entry
-                    .waiters
-                    .remove(&(generation, this.warp_id, this.arrival_mask.bits()));
+                let waiter_key = (generation, this.warp_id, this.arrival_mask.bits());
+                entry.waiters.remove(&waiter_key);
+                entry.waiter_operations.remove(&waiter_key);
                 this.registered = false;
                 this.finished = true;
                 Poll::Ready(Ok(()))
@@ -3302,9 +3353,9 @@ impl Drop for NamedBarrierWait {
         }
         let mut state = self.hub.state.lock().expect("named barrier mutex poisoned");
         if let Some(entry) = state.get_mut(&self.id) {
-            entry
-                .waiters
-                .remove(&(self.generation, self.warp_id, self.arrival_mask.bits()));
+            let waiter_key = (self.generation, self.warp_id, self.arrival_mask.bits());
+            entry.waiters.remove(&waiter_key);
+            entry.waiter_operations.remove(&waiter_key);
         }
     }
 }

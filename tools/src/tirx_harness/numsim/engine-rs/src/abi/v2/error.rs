@@ -34,3 +34,32 @@ impl fmt::Display for EngineError {
 }
 
 impl std::error::Error for EngineError {}
+
+/// Name the instruction at `site` on an error it raised before opening its
+/// operation, so the report carries that instruction's kernel line. The kind
+/// and message are unchanged, and an error that already names an operation,
+/// or reports a gap in analysis coverage, passes through as it is.
+#[cold]
+#[inline(never)]
+pub(crate) fn locate_instruction_error(
+    engine: &super::Engine,
+    context: super::ExecCtx,
+    site: super::SiteId,
+    error: EngineError,
+) -> EngineError {
+    let error = error.0;
+    if error.operation_context().is_some()
+        || matches!(
+            crate::executor::engine_error_kind(&error),
+            "analysis_incomplete" | "poll_limit" | "native_loop_iteration_limit"
+        )
+    {
+        return EngineError(error);
+    }
+    let operation = engine.located_operation_context(
+        context.into_inner(),
+        site.get(),
+        crate::OperationKind::Control,
+    );
+    EngineError(error.with_located_operation(&operation))
+}

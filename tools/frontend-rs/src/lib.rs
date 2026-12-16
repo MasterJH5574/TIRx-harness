@@ -135,6 +135,65 @@ pub(crate) fn post_order_nodes(node: ObjectRef) -> Result<Array<ObjectRef>> {
     Ok(Array::from_vec(visitor.nodes))
 }
 
+/// The source span of every node in `post_order_nodes` order: the node's own
+/// span, or else the span of its nearest enclosing node that has one.
+#[derive(Default)]
+struct EnclosingSpanVisitor {
+    spans: Vec<Option<Json>>,
+    seen: HashSet<ObjectIdentity>,
+    enclosing: Vec<Option<Json>>,
+}
+
+#[tvm_ffi::dispatch(
+    visit,
+    (AnyView<'_>, &mut StructuralVisitorView<'_, Self>),
+    Result<Option<VisitInterrupt>>
+)]
+impl EnclosingSpanVisitor {
+    fn visit_any(
+        &mut self,
+        value: AnyView<'_>,
+        visitor: &mut StructuralVisitorView<'_, Self>,
+    ) -> Result<Option<VisitInterrupt>> {
+        if value.downcast_ref::<Expr>().is_none() && value.downcast_ref::<Stmt>().is_none() {
+            return visitor.default_visit(self, value);
+        }
+        let node = value
+            .downcast_ref::<ObjectRef>()
+            .cloned()
+            .ok_or_else(|| Error::new(VALUE_ERROR, "source node is not an object"))?;
+        // The same pruning as `post_order_nodes`, so the two stay aligned.
+        if !self.seen.insert(ObjectIdentity::of(&node)) {
+            return Ok(None);
+        }
+        let span = analyze::util::span_json(analyze::util::node_span(&node).as_ref())
+            .or_else(|| self.enclosing.last().cloned().flatten());
+        self.enclosing.push(span.clone());
+        let interrupt = visitor.default_visit(self, value);
+        self.enclosing.pop();
+        if let Some(interrupt) = interrupt? {
+            return Ok(Some(interrupt));
+        }
+        self.spans.push(span);
+        Ok(None)
+    }
+}
+
+pub(crate) fn post_order_enclosing_spans(node: &ObjectRef) -> Result<Vec<Option<Json>>> {
+    let mut visitor = EnclosingSpanVisitor::default();
+    structural_visit(node, &mut visitor)?;
+    Ok(visitor.spans)
+}
+
+/// `post_order_enclosing_spans` as a JSON list of serialized spans and nulls.
+fn post_order_enclosing_spans_json(node: ObjectRef) -> Result<String> {
+    let spans = post_order_enclosing_spans(&node)?
+        .into_iter()
+        .map(|span| span.unwrap_or(Json::Null))
+        .collect::<Vec<_>>();
+    Ok(Json::Array(spans).to_string().into())
+}
+
 pub(crate) fn substitute(node: ObjectRef, replacements: Map<Var, Expr>) -> Result<ObjectRef> {
     // Replace each Var occurrence once without revisiting the replacement.
     structural_map(
@@ -183,6 +242,10 @@ fn ptx_call_parts(call: Call, modifier_count: i64) -> Result<Array<Any>> {
 
 tvm_ffi_dll_export_typed_func!(numsim_layout_linear_offsets, layout_linear_offsets);
 tvm_ffi_dll_export_typed_func!(numsim_post_order_nodes, post_order_nodes);
+tvm_ffi_dll_export_typed_func!(
+    numsim_post_order_enclosing_spans,
+    post_order_enclosing_spans_json
+);
 tvm_ffi_dll_export_typed_func!(
     numsim_normalize_host_tensor_maps,
     normalize_host_tensor_maps

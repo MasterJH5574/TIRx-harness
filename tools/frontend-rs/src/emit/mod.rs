@@ -316,6 +316,9 @@ pub struct Emitter<'a> {
     pub nested_load_site: Option<NestedLoadSite>,
     pub nonnegative_floor: bool,
     pub call_expr_stack: Vec<ObjectRef>,
+    /// Source op ids of the calls being emitted, innermost last: the site an
+    /// operand-resolution error names.
+    pub call_site_stack: Vec<Option<i64>>,
     pub integer_error_context: &'static str,
     pub integer_error_label: Option<String>,
     /// Ordinary numerical artifacts call typed `frontend_expr` and local-memory helpers.
@@ -607,6 +610,7 @@ impl<'a> Emitter<'a> {
             nested_load_site: None,
             nonnegative_floor: false,
             call_expr_stack: Vec::new(),
+            call_site_stack: Vec::new(),
             integer_error_context: "engine",
             integer_error_label: None,
             use_typed_helpers: !options.analysis_capable,
