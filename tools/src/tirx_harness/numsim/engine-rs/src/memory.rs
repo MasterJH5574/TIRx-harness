@@ -2993,6 +2993,38 @@ impl GlobalMemory {
             .map_err(|_| MemoryError::AllocationIdExhausted)
     }
 
+    /// Reserve `count` consecutive allocation ids, as `count` allocations
+    /// in a row would take; returns the first.
+    pub(crate) fn reserve_allocation_ids(&self, count: usize) -> Result<u64, MemoryError> {
+        let count = u64::try_from(count).map_err(|_| MemoryError::AllocationIdExhausted)?;
+        self.inner
+            .next_allocation_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(count)
+            })
+            .map_err(|_| MemoryError::AllocationIdExhausted)
+    }
+
+    /// `allocate_owner_private_filled` at an id from `reserve_allocation_ids`.
+    pub(crate) fn insert_owner_private_filled(&self, allocation: AllocationId, byte_len: usize, valid: bool) {
+        debug_assert_ne!(self.inner.mode, MemoryMode::Shared);
+        let allocation_ref = Arc::new(Allocation::new_owner_private_filled(
+            self.inner.mode,
+            byte_len,
+            valid,
+        ));
+        self.insert_allocation(allocation, allocation_ref);
+    }
+
+    /// Forget allocations nothing addresses again. Views already taken keep
+    /// their allocation alive; a lookup of the id fails as for an unknown one.
+    pub(crate) fn remove_allocations(&self, allocations: &[AllocationId]) {
+        let mut map = write_rwlock(&self.inner.allocations);
+        for allocation in allocations {
+            map.remove(allocation);
+        }
+    }
+
     /// The owner-private form of `allocate(vec![0; n], vec![valid; n], false)`:
     /// the same identity and contents, without materializing them up front.
     fn allocate_owner_private_filled(
