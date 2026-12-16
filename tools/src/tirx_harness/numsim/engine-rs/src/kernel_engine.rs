@@ -980,6 +980,33 @@ impl<M: EngineMode> WarpEngine<M> {
         .with_control_provenance(context.control_provenance()))
     }
 
+    /// The identity of the operation `source_op_id` would open next, for an
+    /// error raised before that operation opens. It takes no sequence number
+    /// and does not reach the analysis, so execution is unchanged.
+    pub(crate) fn located_operation_context(
+        &self,
+        context: WarpContext,
+        source_op_id: u64,
+        kind: OperationKind,
+    ) -> OperationContext {
+        let loop_frames = match self.loop_frames_snapshot.as_ref() {
+            Some(snapshot) => Arc::clone(snapshot),
+            None => Arc::<[LoopFrame]>::from(self.loop_frames.as_slice()),
+        };
+        OperationContext::new(
+            DynamicOpId::new_shared(
+                self.kernel.kernel_index(),
+                context.global_warp_id(),
+                self.next_operation_sequence,
+                StaticOpId::new(source_op_id),
+                loop_frames,
+            ),
+            kind,
+            context.active_mask(),
+        )
+        .with_control_provenance(context.control_provenance())
+    }
+
     pub(crate) fn next_operation_context(
         &mut self,
         context: WarpContext,
@@ -4135,7 +4162,10 @@ impl<M: EngineMode> WarpEngine<M> {
             outcome: None,
         };
         self.before_effect(operation, staged)?;
-        let registration = plan.register(&self.kernel.services().named_barriers())?;
+        let registration = plan.register_for_operation(
+            &self.kernel.services().named_barriers(),
+            operation.map(OperationContext::id),
+        )?;
         let accumulated_arrival_mask = registration.accumulated_arrival_mask()?;
         // `bar.sync` has no frontend-only "warpgroup" bit. Infer the
         // setmaxnreg synchronization while every participant registers: the

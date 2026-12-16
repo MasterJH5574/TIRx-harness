@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
@@ -456,6 +457,7 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
 
     for _, details in diagnostic_records:
         visit(details)
+        _name_nearest_shared_view(details, module.spec.kernels, _payload_phase_index(payload))
 
     anchors = {
         kernel_index: _kernel_source_anchor(kernel_index, kernel)
@@ -476,6 +478,53 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
             raise NumSimExecutionError(
                 f"native {field} diagnostic {kind!r} has no structured source line"
             )
+
+
+_NEAREST_SHARED_VIEW = re.compile(r"the nearest declared view is bytes \[(\d+), (\d+)\)")
+
+
+def _name_nearest_shared_view(details: dict[str, Any], kernels: Any, default_index: int) -> None:
+    """Name the shared-memory view a stray shared address is nearest to.
+
+    The engine knows a view only by its byte range; the kernel's manifest lists
+    the declared views by name at the same offsets.
+    """
+
+    message = details.get("message")
+    if not isinstance(message, str) or (match := _NEAREST_SHARED_VIEW.search(message)) is None:
+        return
+    kernel_index = _first_kernel_index(details)
+    if kernel_index is None:
+        kernel_index = default_index
+    if not 0 <= kernel_index < len(kernels):
+        return
+    start, end = int(match[1]), int(match[2])
+    kernel = kernels[kernel_index]
+    views = [
+        (name, op_id)
+        for name, offset, length, op_id in getattr(kernel, "shared_views", ())
+        if offset == start and length == end - start
+    ]
+    if not views:
+        return
+    named = []
+    for name, op_id in views:
+        declaration = (
+            kernel.source_map[op_id]
+            if isinstance(op_id, int) and 0 <= op_id < len(kernel.source_map)
+            else None
+        )
+        leaves = flatten_source_span(declaration.span if declaration is not None else None)
+        where = (
+            f" (declared at {leaves[0].source_name.rsplit('/', 1)[-1]}:{leaves[0].line})"
+            if leaves
+            else ""
+        )
+        named.append(f"`{name}`{where}")
+    details["message"] = (
+        f"{message[: match.start()]}the nearest declared view is "
+        f"{' or '.join(dict.fromkeys(named))} at bytes [{start}, {end}){message[match.end():]}"
+    )
 
 
 def _serialized_source_span_has_line(value: Any) -> bool:

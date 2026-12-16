@@ -863,6 +863,19 @@ impl EngineError {
         })
     }
 
+    /// Attach the operation an error was raised for without changing its
+    /// message; the report names the operation's source site instead.
+    pub(crate) fn with_located_operation(self, operation: &OperationContext) -> Self {
+        if self.operation_context().is_some() {
+            return self;
+        }
+        Self::from_kind(EngineErrorKind::Context {
+            context: String::new(),
+            operation: Some(operation.clone()),
+            source: Box::new(self),
+        })
+    }
+
     pub(crate) const fn operation_context(&self) -> Option<&OperationContext> {
         match self.kind() {
             EngineErrorKind::Context {

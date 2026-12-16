@@ -61,6 +61,7 @@ macro_rules! sync_instruction {
             #[cfg(feature = "profile")]
             $crate::instruction_profile::record(context, site, std::any::type_name::<V>());
             <V as $spec::sealed::Execute>::execute(engine, context, site, args)
+                .map_err(|error| $crate::abi::v2::locate_instruction_error(engine, context, site, error))
         }
     };
 }
@@ -190,6 +191,7 @@ macro_rules! sync_instruction_generic_args {
             $spec::sealed::Argument::<V, $crate::abi::v2::Engine>::execute(
                 args, warp, context, site,
             )
+            .map_err(|error| $crate::abi::v2::locate_instruction_error(warp, context, site, error))
         }
     };
 }
@@ -253,7 +255,9 @@ macro_rules! async_instruction {
         {
             #[cfg(feature = "profile")]
             $crate::instruction_profile::record(context, site, std::any::type_name::<V>());
-            <V as $spec::sealed::Execute>::execute(engine, context, site, $($operand,)?).await
+            <V as $spec::sealed::Execute>::execute(engine, context, site, $($operand,)?)
+                .await
+                .map_err(|error| $crate::abi::v2::locate_instruction_error(engine, context, site, error))
         }
     };
 }
@@ -337,6 +341,7 @@ macro_rules! mapped_instruction {
                 $($view,)+
                 $($operand,)?
             )
+            .map_err(|error| $crate::abi::v2::locate_instruction_error(warp, context, site, error))
         }
     };
 }
@@ -424,6 +429,7 @@ macro_rules! async_mapped_instruction {
                 $($operand,)?
             )
             .await
+            .map_err(|error| $crate::abi::v2::locate_instruction_error(warp, context, site, error))
         }
     };
 }

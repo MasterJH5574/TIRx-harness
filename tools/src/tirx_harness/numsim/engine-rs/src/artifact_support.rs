@@ -239,6 +239,22 @@ pub fn artifact_warp_context<M: crate::engine_mode::EngineMode>(
     warp.context()
 }
 
+/// Attach the source operation `source_op_id` to an error its operand
+/// resolution raised before the operation opened, so the report names that
+/// operation's kernel line. The error's kind and message are unchanged.
+#[doc(hidden)]
+#[cold]
+pub fn locate_error<M: crate::engine_mode::EngineMode>(
+    warp: &WarpEngine<M>,
+    ctx: &WarpContext,
+    source_op_id: u64,
+    error: EngineError,
+) -> EngineError {
+    let operation =
+        warp.located_operation_context(*ctx, source_op_id, crate::OperationKind::Control);
+    error.with_located_operation(&operation)
+}
+
 /// Materialize a frontend-owned index list without unrolling every buffer clone.
 #[inline(never)]
 pub fn select_runtime_buffers(buffers: &[RuntimeBuffer], indices: &[usize]) -> Vec<RuntimeBuffer> {

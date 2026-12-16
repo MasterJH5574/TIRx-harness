@@ -37,7 +37,10 @@ impl<'a> Emitter<'a> {
         if self.diagnostics.enabled {
             self.diagnostics.visited_calls.add(node.clone());
         }
-        match self.emit_call_inner(node) {
+        self.call_site_stack.push(self.op_ids.get(node).copied());
+        let result = self.emit_call_inner(node);
+        self.call_site_stack.pop();
+        match result {
             Err(crate::analyze::util::Failure::Unsupported { message, .. })
                 if self.diagnostics.enabled =>
             {

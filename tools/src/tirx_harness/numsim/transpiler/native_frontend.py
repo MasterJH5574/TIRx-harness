@@ -83,6 +83,11 @@ def post_order_nodes(node: Any) -> Any:
     return _library()["numsim_post_order_nodes"](node)
 
 
+def post_order_enclosing_spans(node: Any) -> list[Any]:
+    """Each ``post_order_nodes`` node's serialized span, or its nearest enclosing one."""
+    return json.loads(str(_library()["numsim_post_order_enclosing_spans"](node)))
+
+
 def normalize_host_tensor_maps(func: Any) -> Any:
     import tvm_tirx
 

@@ -127,9 +127,13 @@ class PrimFuncSpec:
     uses_dynamic_tmem_lifecycle: bool
     semantic_requirements: tuple[str, ...]
     unsupported: tuple[str, ...]
+    # (name, byte offset, byte length, declaring op id or None) of each
+    # statically placed shared-memory view, so a report can name the view
+    # nearest to a stray shared address and the line that declares it.
+    shared_views: tuple[tuple[str, int, int, int | None], ...] = ()
 
     def to_manifest(self, *, include_source_spans: bool = True) -> dict[str, Any]:
-        return {
+        manifest = {
             "name": self.name,
             "structural_hash": self.structural_hash,
             "topology": asdict(self.topology),
@@ -145,6 +149,9 @@ class PrimFuncSpec:
             "semantic_requirements": list(self.semantic_requirements),
             "unsupported": list(self.unsupported),
         }
+        if self.shared_views:
+            manifest["shared_views"] = [list(view) for view in self.shared_views]
+        return manifest
 
 
 @dataclass(frozen=True)
@@ -233,6 +240,10 @@ def _primfunc_spec_from_manifest(kernel: dict[str, Any]) -> PrimFuncSpec:
         uses_dynamic_tmem_lifecycle=kernel["uses_dynamic_tmem_lifecycle"],
         semantic_requirements=tuple(kernel["semantic_requirements"]),
         unsupported=tuple(kernel["unsupported"]),
+        shared_views=tuple(
+            (str(name), int(offset), int(length), None if op_id is None else int(op_id))
+            for name, offset, length, op_id in kernel.get("shared_views", ())
+        ),
         **_derived_manifest_fields(source_map),
     )
 
@@ -270,6 +281,11 @@ def _substituted_source(spec: ModuleSpec, kernels: tuple[PrimFuncSpec, ...]) -> 
     return substituted
 
 
+# Node kinds that take their nearest enclosing span when they have none, as in
+# the native frontend's `ENCLOSING_SPAN_KINDS`.
+_ENCLOSING_SPAN_KINDS = frozenset({"TensorLoad", "TensorStore"})
+
+
 def attach_source_nodes(
     spec: ModuleSpec,
     source: Any,
@@ -304,13 +320,23 @@ def attach_source_nodes(
         if len(nodes) != len(kernel.source_map):
             raise ValueError("cached module spec does not match the source operation count")
         source_map = []
+        enclosing_spans = None
         for index, (entry, node) in enumerate(zip(kernel.source_map, nodes, strict=True)):
             if type(node).__name__ != entry.kind:
                 raise ValueError(
                     "cached module spec source kind does not match the source operation "
                     f"at entry {index}: expected {entry.kind}, found {type(node).__name__}"
                 )
-            source_map.append(replace(entry, span=source_span_from_node(node), node=node))
+            span = source_span_from_node(node)
+            if span is None and entry.kind in _ENCLOSING_SPAN_KINDS:
+                # As the native frontend does: an element access traced without
+                # its own span takes the kernel line that wrote it.
+                if enclosing_spans is None:
+                    enclosing_spans = native_frontend.post_order_enclosing_spans(func.body)
+                    if len(enclosing_spans) != len(nodes):
+                        raise ValueError("enclosing source spans do not match the source nodes")
+                span = deserialize_source_span(enclosing_spans[index])
+            source_map.append(replace(entry, span=span, node=node))
         rebound_source_map = tuple(source_map)
         kernels.append(
             replace(
