@@ -23,6 +23,7 @@ mod instruction_codec;
 #[cfg(feature = "profile")]
 mod instruction_profile;
 mod kernel_engine;
+mod lazy_lanes;
 mod mask;
 mod memory;
 mod mode_completions;

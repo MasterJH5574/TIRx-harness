@@ -639,6 +639,14 @@ struct DomainState {
     committed_groups: VecDeque<CommittedGroup>,
 }
 
+impl DomainState {
+    const EMPTY: Self = Self {
+        next_group_ordinal: 0,
+        open_issues: Vec::new(),
+        committed_groups: VecDeque::new(),
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GroupCompletion {
     Pending,
@@ -1041,15 +1049,20 @@ impl LaneState {
 }
 
 #[derive(Debug)]
+#[derive(Default)]
 struct WarpState {
-    lanes: [LaneState; WARP_SIZE],
+    lanes: crate::lazy_lanes::LazyLanes<LaneState>,
 }
 
-impl Default for WarpState {
-    fn default() -> Self {
-        Self {
-            lanes: std::array::from_fn(|_| LaneState::default()),
-        }
+static EMPTY_LANE: LaneState = LaneState {
+    cp_async: DomainState::EMPTY,
+    bulk: DomainState::EMPTY,
+    release: DomainState::EMPTY,
+};
+
+impl crate::lazy_lanes::EmptyLane for LaneState {
+    fn empty() -> &'static Self {
+        &EMPTY_LANE
     }
 }
 

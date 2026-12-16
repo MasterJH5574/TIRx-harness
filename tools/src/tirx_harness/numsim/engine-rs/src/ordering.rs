@@ -103,7 +103,20 @@ struct WarpOrderingState {
     prepared_atomic_access: Option<PreparedAtomicAccess>,
     pending_atomic_access: Option<PendingAtomicAccess>,
     setmaxnreg_next_occurrence: u64,
-    tcgen_threads: [ThreadTcgenState; WARP_SIZE],
+    tcgen_threads: crate::lazy_lanes::LazyLanes<ThreadTcgenState>,
+}
+
+static EMPTY_TCGEN_THREAD: ThreadTcgenState = ThreadTcgenState {
+    commit_by_cta_group: BTreeMap::new(),
+    mma_shared_a_by_cta_group: BTreeMap::new(),
+    loads: Vec::new(),
+    stores: Vec::new(),
+};
+
+impl crate::lazy_lanes::EmptyLane for ThreadTcgenState {
+    fn empty() -> &'static Self {
+        &EMPTY_TCGEN_THREAD
+    }
 }
 
 impl Default for WarpOrderingState {
@@ -112,7 +125,7 @@ impl Default for WarpOrderingState {
             prepared_atomic_access: None,
             pending_atomic_access: None,
             setmaxnreg_next_occurrence: 0,
-            tcgen_threads: std::array::from_fn(|_| ThreadTcgenState::default()),
+            tcgen_threads: Default::default(),
         }
     }
 }
