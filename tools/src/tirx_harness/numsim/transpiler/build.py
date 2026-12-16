@@ -54,6 +54,13 @@ _ANALYSIS_GENERATED_CODEGEN_UNITS = 32
 _RACECHECK_GENERATED_CODEGEN_UNITS = 6
 _ANALYSIS_GENERATED_RUSTC_THREADS = 8
 _GENERATED_ARTIFACT_O0_CODEGEN_UNITS = 32
+# Generated sources of at least this many bytes build with one rustc thread and many codegen units,
+# which bounds rustc's resident memory (an 80 MiB source: 23.6 GB at 8 threads and 6-32 units,
+# 11.9 GB at 1 thread and 256 units, 488 s instead of 440 s). The source is fixed by the artifact's
+# cache key, so the choice is too; it changes how rustc compiles, never what the artifact computes.
+_LARGE_GENERATED_SOURCE_BYTES = 64 * 1024**2
+_LARGE_GENERATED_RUSTC_THREADS = 1
+_LARGE_GENERATED_CODEGEN_UNITS = 256
 # Generated kernels call precompiled semantic engine boundaries instead of
 # depending on cross-crate inlining. Spell this explicitly for every artifact,
 # including Racecheck: ThinLTO would ingest and re-optimize the engine bitcode
@@ -1299,6 +1306,18 @@ def _compile_generated_artifact(
     )
 
 
+def _source_sized_profile(generated_profile: Mapping[str, Any], source: str) -> dict[str, Any]:
+    """The rustc profile for a generated source: `generated_profile`, with one thread and
+    _LARGE_GENERATED_CODEGEN_UNITS units for a source of _LARGE_GENERATED_SOURCE_BYTES or more."""
+    profile = dict(generated_profile)
+    if len(source.encode()) >= _LARGE_GENERATED_SOURCE_BYTES:
+        profile["rustc_threads"] = _LARGE_GENERATED_RUSTC_THREADS
+        profile["codegen_units"] = max(
+            int(profile["codegen_units"]), _LARGE_GENERATED_CODEGEN_UNITS
+        )
+    return profile
+
+
 def _exit_description(tool: str, returncode: int) -> str:
     """How a build tool ended: its exit status, or the signal that killed it.
 
@@ -1462,6 +1481,7 @@ def build_artifact(
                         )
                         (build_dir / "src").mkdir()
                         (build_dir / "src" / "lib.rs").write_text(source)
+                        rustc_profile = _source_sized_profile(generated_profile, source)
                         with ThreadPoolExecutor(max_workers=1) as compiler:
                             compilation = compiler.submit(
                                 _compile_generated_artifact,
@@ -1469,7 +1489,7 @@ def build_artifact(
                                 build_dir / "module.so",
                                 lib_target=lib_target,
                                 dependencies=dependencies,
-                                generated_profile=generated_profile,
+                                generated_profile=rustc_profile,
                                 rustc_path=rustc_path,
                                 env=_build_environment(
                                     target_dir,
@@ -1516,6 +1536,7 @@ def build_artifact(
                             "generated_backend": _GENERATED_BACKEND,
                             "rustc": rustc_identity,
                             "rustc_path": rustc_path,
+                            "rustc_profile": rustc_profile,
                             "rust_target": rust_target,
                             "cache_kind": cache_kind,
                             "codegen_fingerprint": codegen_fingerprint,
