@@ -479,10 +479,30 @@ impl PreparedLaunch {
         MakeWarp: FnMut(WarpContext, KernelRuntimeServices) -> WarpFuture,
         WarpFuture: Future<Output = Result<(), EngineError>> + Send + 'static,
     {
-        let tasks = self.tasks(|context, services| make_warp(context, services));
+        // Each cluster's warp futures are created just before a worker claims
+        // it (Executor::run_lazy_clusters_report), not all before the launch.
+        let mut clusters = Vec::<(usize, Vec<usize>)>::new();
+        let mut cluster_contexts = Vec::<std::ops::Range<usize>>::new();
+        for (index, context) in self.contexts().iter().enumerate() {
+            match clusters.last_mut() {
+                Some((cluster_id, warps)) if *cluster_id == context.cluster_id() => {
+                    warps.push(context.global_warp_id());
+                    cluster_contexts.last_mut().expect("one range per cluster").end = index + 1;
+                }
+                _ => {
+                    clusters.push((context.cluster_id(), vec![context.global_warp_id()]));
+                    cluster_contexts.push(index..index + 1);
+                }
+            }
+        }
         let completions = mode_completions.as_ref().unwrap_or(self.completions());
         let mut report = Executor::with_max_workers_and_poll_limit(max_workers, poll_limit)
-            .run_with_topology_and_completions_report(tasks, self.topology(), completions);
+            .run_lazy_clusters_report(
+                clusters,
+                |index| self.cluster_tasks(cluster_contexts[index].clone(), &mut make_warp),
+                self.topology(),
+                completions,
+            );
         if report.is_success() {
             if let Some((blocked_warps, blocked_operations)) =
                 self.services.rendezvous().participation_deadlock()
@@ -527,12 +547,16 @@ impl PreparedLaunch {
         report
     }
 
-    fn tasks<MakeWarp, WarpFuture>(&self, mut make_warp: MakeWarp) -> Vec<WarpTask>
+    fn cluster_tasks<MakeWarp, WarpFuture>(
+        &self,
+        contexts: std::ops::Range<usize>,
+        make_warp: &mut MakeWarp,
+    ) -> Vec<WarpTask>
     where
         MakeWarp: FnMut(WarpContext, KernelRuntimeServices) -> WarpFuture,
         WarpFuture: Future<Output = Result<(), EngineError>> + Send + 'static,
     {
-        self.contexts()
+        self.contexts()[contexts]
             .iter()
             .copied()
             .map(|context| {
