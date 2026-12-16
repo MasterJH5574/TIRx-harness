@@ -10,7 +10,7 @@ use crate::{
     EngineError, EngineMode, ExecutionReport, ExecutionStats, Executor, KernelEngine,
     LaunchTopology, MbarrierInitFenceTracker, NamedBarrierHub, OrderingHub, PhysicalBarrierHub,
     PhysicalMemory, RendezvousHub, SetmaxnregHub, SharedAllocation, TcgenLifecycleHub,
-    TmemAllocation, WarpContext, WarpEngine, WarpId, WarpPrivateAllocation, WarpPrivateMemory,
+    TmemAllocation, WarpContext, WarpEngine, WarpId, WarpPrivateFamily, WarpPrivateMemory,
     WarpTask,
 };
 
@@ -798,13 +798,13 @@ pub fn allocate_warp_private(
     memory: &WarpPrivateMemory,
     topology: LaunchTopology,
     bytes_per_lane: usize,
-) -> Result<Vec<WarpPrivateAllocation>, EngineError> {
-    let mut allocations = Vec::with_capacity(topology.warp_count());
-    for context in topology.warp_contexts() {
-        allocations
-            .push(memory.allocate_uninitialized(WarpId::from_context(context), bytes_per_lane)?);
+) -> Result<WarpPrivateFamily, EngineError> {
+    if memory.topology() != topology {
+        return Err(EngineError::message(
+            "warp-private backing topology differs from its memory's",
+        ));
     }
-    Ok(allocations)
+    Ok(memory.allocate_family(bytes_per_lane)?)
 }
 
 // Backings and allocation lifetimes are CTA-local. Physical SM placement and

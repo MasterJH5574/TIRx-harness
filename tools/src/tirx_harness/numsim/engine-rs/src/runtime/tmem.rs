@@ -130,7 +130,7 @@ fn write_fast_tmem_f32_rows(
             .ok_or_else(|| EngineError::message("warp-private allocation is missing"))?;
         memory.write_lane_bytes_batch(
             WarpId::from_context(*context),
-            allocation,
+            &allocation,
             view_offset,
             view_len,
             &WarpValue::splat(0),
@@ -215,7 +215,7 @@ pub(crate) fn copy_register_32x32b_to_tmem_warp<T: RuntimeScalar>(
     let mut payload = vec![0_u8; payload_len];
     source_memory.read_lane_bytes_batch_into(
         WarpId::from_context(*context),
-        source_allocation,
+        &source_allocation,
         source_offset,
         source_len,
         &WarpValue::splat(0),
@@ -378,7 +378,7 @@ pub(crate) fn copy_tmem_32x32b_to_register_warp<T: RuntimeScalar>(
         .ok_or_else(|| EngineError::message("warp-private allocation is missing"))?;
     destination_memory.write_lane_bytes_batch(
         WarpId::from_context(*context),
-        destination_allocation,
+        &destination_allocation,
         destination_offset,
         destination_len,
         &WarpValue::splat(0),
