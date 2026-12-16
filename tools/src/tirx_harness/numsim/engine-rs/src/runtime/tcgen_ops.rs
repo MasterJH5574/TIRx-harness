@@ -586,10 +586,7 @@ pub(crate) fn raw_tcgen05_ldst_location(
     } else if (warp_lane_base..warp_lane_base + 32).contains(&base_row) {
         base_row
     } else {
-        return Err(EngineError::message(format!(
-            "raw TCGEN base row {base_row} is outside warp {warp_in_group}'s accessible TMEM lanes {warp_lane_base}..{}",
-            warp_lane_base + 32
-        )));
+        return Err(tmem_lane_restriction(base_row, warp_in_group));
     };
     let row = normalized_base_row
         .checked_add(row_delta)
@@ -613,19 +610,26 @@ pub(crate) fn raw_tcgen05_ldst_location(
         .checked_add(physical_col_delta)
         .and_then(|column| column.checked_add(half_offset))
         .ok_or_else(|| EngineError::message("raw TCGEN column overflow"))?;
-    if row >= 128 {
-        return Err(EngineError::message(format!(
-            "raw TCGEN row {row} is outside 128 TMEM lanes"
-        )));
-    }
-    let accessible_start = warp_lane_base;
-    let accessible_end = accessible_start + 32;
-    if !(accessible_start..accessible_end).contains(&row) {
-        return Err(EngineError::message(format!(
-            "raw TCGEN row {row} is outside warp {warp_in_group}'s accessible TMEM lanes {accessible_start}..{accessible_end}"
-        )));
+    // Lanes past 127 do not exist and are outside every warp's chunk too.
+    if !(warp_lane_base..warp_lane_base + 32).contains(&row) {
+        return Err(tmem_lane_restriction(row, warp_in_group));
     }
     Ok((row, column))
+}
+
+/// PTX ISA 9.7.18.8.1 (access restrictions): `tcgen05.ld` and `tcgen05.st`
+/// let warp `w` of a warpgroup access only TMEM lanes `32*w..32*w+31`; a lane
+/// of the Tensor Memory can be accessed by a single warp of the warpgroup.
+fn tmem_lane_restriction(lane: usize, warp_in_group: usize) -> EngineError {
+    let start = warp_in_group * 32;
+    let end = start + 32;
+    EngineError::ptx_contract_violation(format!(
+        "tcgen05.ld/tcgen05.st of warp {warp_in_group} of its warpgroup reaches TMEM lane \
+         {lane}, outside its accessible TMEM lanes {start}..{end}: warp {warp_in_group} of a \
+         warpgroup may access only TMEM lanes {start} to {}, and each TMEM lane belongs to \
+         one warp of the warpgroup (PTX ISA 9.7.18.8.1, access restrictions)",
+        end - 1
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -888,9 +892,10 @@ fn decode_raw_tcgen_matrix_descriptor_for_layout(
     // address beyond the block's shared memory, which the access checks reject.
     let field_bits = 15;
     if ((descriptor >> 46) & 0x3) != 1 {
-        return Err(EngineError::message(
-            "tcgen05 shared-memory matrix descriptor has an invalid version field",
-        ));
+        return Err(EngineError::ptx_contract_violation(format!(
+            "tcgen05 shared-memory matrix descriptor 0x{descriptor:016x} has an invalid version \
+             field: bits 46-48 must hold the fixed constant 0b001 (PTX ISA 9.7.18.4.1, Table 49)"
+        )));
     }
     let field_mask = (1_u64 << field_bits) - 1;
     let start_reserved_mask = 0xffff_u64 & !field_mask;
@@ -899,6 +904,29 @@ fn decode_raw_tcgen_matrix_descriptor_for_layout(
         || descriptor & ldo_reserved_mask != 0
         || descriptor & (((1_u64 << 13) - 1) << 48) != 0
     {
+        // The base offset (49-51), the leading-dimension mode (52) and the
+        // lut::b segment bit (53) are valid PTX the engine does not model;
+        // the other bits break Table 49 itself.
+        let mut breaches = Vec::new();
+        for (bit, mask) in [(15, start_reserved_mask), (31, ldo_reserved_mask)] {
+            if descriptor & mask != 0 {
+                breaches.push(format!("bit {bit} is reserved and must be 0"));
+            }
+        }
+        if descriptor & (1_u64 << 48) != 0 {
+            breaches.push("bits 46-48 must hold the fixed constant 0b001".to_owned());
+        }
+        if descriptor & (0x7f_u64 << 54) != 0 {
+            breaches.push("bits 54-60 must hold the fixed constant 0".to_owned());
+        }
+        if !breaches.is_empty() {
+            return Err(EngineError::ptx_contract_violation(format!(
+                "tcgen05 shared-memory matrix descriptor uses unsupported reserved/base/LBO-mode \
+                 bits: descriptor 0x{descriptor:016x} breaks its layout, where {} (PTX ISA \
+                 9.7.18.4.1, Table 49)",
+                breaches.join(", and ")
+            )));
+        }
         return Err(EngineError::message(
             "tcgen05 shared-memory matrix descriptor uses unsupported reserved/base/LBO-mode bits",
         ));
@@ -912,8 +940,10 @@ fn decode_raw_tcgen_matrix_descriptor_for_layout(
         2 => (3, 16, 3),
         1 => (2, 32, 2),
         _ => {
-            return Err(EngineError::message(format!(
-                "tcgen05 shared-memory matrix descriptor has invalid layout type {layout_type}"
+            return Err(EngineError::ptx_contract_violation(format!(
+                "tcgen05 shared-memory matrix descriptor has invalid layout type {layout_type}: \
+                 its swizzling mode (bits 61-63) must be 0, 1, 2, 4 or 6 (PTX ISA 9.7.18.4.1, \
+                 Table 49)"
             )));
         }
     };
@@ -1013,8 +1043,11 @@ fn raw_tcgen05_shared_source(
         }
     }
     let Some((allocations, virtual_base, byte_len)) = root else {
-        return Err(EngineError::message(format!(
-            "raw TCGEN descriptor address {start_address} does not name physical shared memory"
+        // The descriptor must locate its matrix in the CTA's shared memory
+        // (PTX ISA 9.7.18.4.1); no declared view holds this address.
+        return Err(EngineError::out_of_bounds(format!(
+            "raw TCGEN descriptor address {start_address} does not name physical shared memory{}",
+            super::operand::shared_address_miss(candidates.iter().copied(), start_address)
         )));
     };
     if !readable {
@@ -1270,8 +1303,13 @@ fn raw_tcgen05_finish_shared_byte_offset(
         .checked_add(access_bytes)
         .ok_or_else(|| EngineError::message("raw TCGEN source end overflow"))?;
     if access_end > *backing_byte_len {
-        return Err(EngineError::message(format!(
-            "raw TCGEN source range [{swizzled_relative}, {access_end}) exceeds shared backing {backing_byte_len}"
+        // The matrix runs past the CTA's shared memory, where the descriptor
+        // must locate it (PTX ISA 9.7.18.4.1): an out-of-bounds shared read.
+        return Err(EngineError::out_of_bounds(format!(
+            "raw TCGEN source range [{swizzled_relative}, {access_end}) exceeds shared backing \
+             {backing_byte_len}: the matrix the shared-memory descriptor names reaches {} \
+             bytes past the end of the CTA's {backing_byte_len} bytes of shared memory",
+            access_end - backing_byte_len
         )));
     }
     let view_end = view_offset
@@ -6656,7 +6694,22 @@ fn decode_raw_tcgen_mxf8f6f4_instruction_descriptor(
     };
     // PTX MMA shape table permits CTA2 M=128 only for dense K=32.
     let valid_m = m == expected_m || (cta_group == 2 && m == 128 && k == 32 && descriptor & 4 == 0);
-    if !valid_m || !(n_granularity..=256).contains(&n) || n % n_granularity != 0 {
+    // PTX ISA Table 48, .kind::mxf8f6f4: M=128 with N = 8..256 by 8 for
+    // cta_group::1; M=256 (or M=128 dense, K=32) with N = 16..256 by 16 for
+    // cta_group::2. A shape outside it is no valid instruction; the engine's
+    // stricter N granularity for a transposed B is not part of that table.
+    let table_n = 8 * cta_group;
+    if !valid_m || !(table_n..=256).contains(&n) || n % table_n != 0 {
+        let sparse = if descriptor & 4 != 0 { "sparse" } else { "dense" };
+        return Err(EngineError::ptx_contract_violation(format!(
+            "tcgen05.mma.cta_group::{cta_group}.kind::mxf8f6f4.block_scale ({sparse}, K={k}) \
+             instruction descriptor encodes M={m}, N={n}, which is not a valid shape: this \
+             instruction requires M={expected_m}{} and N = {table_n}..256 in steps of \
+             {table_n} (PTX ISA Table 48)",
+            if cta_group == 2 { " (or M=128 when dense with K=32)" } else { "" }
+        )));
+    }
+    if !(n_granularity..=256).contains(&n) || n % n_granularity != 0 {
         return Err(EngineError::message(format!(
             "raw mxf8f6f4 cta_group={cta_group} requires M={expected_m} (also M=128 for dense CTA2 K=32) and N in {n_granularity}..=256 by {n_granularity}, got M={m}, N={n}"
         )));
@@ -8101,6 +8154,7 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("requires M=128"));
+        assert_eq!(crate::executor::engine_error_kind(&error), "ptx_contract_violation");
     }
 
     #[test]
@@ -8882,6 +8936,31 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("accessible TMEM lanes 64..96"));
+        assert_eq!(crate::executor::engine_error_kind(&error), "ptx_contract_violation");
+    }
+
+    #[test]
+    fn shared_memory_descriptor_layout_breaches_are_contract_violations() {
+        // Version 0b001 at bits 46-48 and 128B swizzle; only the named bits differ.
+        let valid = (1_u64 << 46) | (2_u64 << 61);
+        assert!(decode_raw_tcgen_matrix_descriptor(valid).is_ok());
+        for (bits, rule) in [
+            (1_u64 << 31, "bit 31 is reserved"),
+            (1_u64 << 15, "bit 15 is reserved"),
+            (1_u64 << 48, "bits 46-48"),
+            (1_u64 << 57, "bits 54-60"),
+        ] {
+            let error = decode_raw_tcgen_matrix_descriptor(valid | bits)
+                .err()
+                .expect("a layout breach is rejected");
+            assert_eq!(crate::executor::engine_error_kind(&error), "ptx_contract_violation");
+            assert!(error.to_string().contains(rule), "{error}");
+        }
+        // A base offset is valid PTX the engine does not model.
+        let error = decode_raw_tcgen_matrix_descriptor(valid | (1_u64 << 49))
+            .err()
+            .expect("a base offset is rejected");
+        assert_eq!(crate::executor::engine_error_kind(&error), "engine_error");
     }
 
     #[test]
