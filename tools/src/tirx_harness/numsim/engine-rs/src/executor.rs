@@ -30,6 +30,26 @@ use crate::{
 // RUST_MIN_STACK because Builder::stack_size would otherwise override it.
 const MIN_NATIVE_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOCAL_POLLS_BEFORE_PENDING_CLUSTER_CLAIM: usize = 128;
+// The periodic claim above has a cadence of its interval only while a worker
+// holds fewer unfinished clusters than this; past it, each further unfinished
+// cluster doubles the polls between periodic claims, from 64 intervals. A
+// cluster that needs more polls to finish than the interval would otherwise
+// let a worker start every pending cluster long before the first ones finish:
+// a 65,536-CTA launch then held every warp's state at once (tens of GB), where
+// a few clusters at a time need megabytes. A worker still claims at once when
+// none of its clusters is runnable or one is re-checking a polled predicate
+// (PollRecheck), and the backoff is finite, so a cluster that waits on a
+// pending one is still never starved.
+const MAX_UNFINISHED_CLUSTERS_FOR_PERIODIC_CLAIM: usize = 4;
+const PERIODIC_CLAIM_BACKOFF_FIRST_SHIFT: usize = 6;
+
+fn periodic_claim_interval(interval: usize, unfinished_clusters: usize) -> usize {
+    match unfinished_clusters.checked_sub(MAX_UNFINISHED_CLUSTERS_FOR_PERIODIC_CLAIM) {
+        None => interval,
+        Some(excess) => interval
+            .saturating_mul(1_usize << PERIODIC_CLAIM_BACKOFF_FIRST_SHIFT.saturating_add(excess).min(40)),
+    }
+}
 
 fn native_worker_stack_bytes(configured: Option<&str>) -> usize {
     configured
@@ -411,17 +431,87 @@ impl Executor {
         self.run_internal_report(tasks, Some(topology), completions)
     }
 
+    /// Run a topology launch whose warp futures are created one cluster at a
+    /// time, on the calling thread, shortly before a worker claims the cluster.
+    ///
+    /// `clusters` names every cluster in launch order with its warp IDs;
+    /// `make_cluster(i)` creates the tasks of `clusters[i]`. Clusters start in
+    /// the same order, and a claim that finds no created cluster waits for the
+    /// next one rather than seeing none, so completion and deadlock detection
+    /// are those of `run_with_topology_and_completions_report` over the same
+    /// tasks. Only the futures' lifetime changes: a future holds its warp
+    /// body's whole state from creation, so creating every warp's up front held
+    /// all of them at once (about 200 KB per warp of an unrolled attention
+    /// kernel, over 100 GB for a 65,536-CTA launch). Clusters not yet created
+    /// are reported by their warp IDs exactly as unclaimed ones are.
+    pub(crate) fn run_lazy_clusters_report(
+        &mut self,
+        clusters: Vec<(usize, Vec<usize>)>,
+        mut make_cluster: impl FnMut(usize) -> Vec<WarpTask>,
+        topology: LaunchTopology,
+        completions: &CompletionRegistry,
+    ) -> ExecutionReport {
+        // Enter the launch's profile before any warp runtime is created: a
+        // runtime captures the profile current at its creation.
+        #[cfg(feature = "profile")]
+        let _instructions = crate::instruction_profile::InstructionProfile::enter(Some(
+            crate::instruction_profile::InstructionProfile::default(),
+        ));
+        let mut seen = BTreeSet::new();
+        let mut task_count = 0;
+        for (cluster_id, warps) in &clusters {
+            for &warp_id in warps {
+                if !seen.insert(warp_id) {
+                    return ExecutionReport::failure(
+                        ExecutionStats::default(),
+                        EngineError::duplicate_warp_id(warp_id),
+                    );
+                }
+                if topology.cluster_id_for_warp(warp_id) != Some(*cluster_id) {
+                    return ExecutionReport::failure(
+                        ExecutionStats::default(),
+                        EngineError::warp_outside_topology(warp_id, topology.warp_count()),
+                    );
+                }
+                task_count += 1;
+            }
+        }
+        let scheduling_domain_count = clusters.len();
+        let worker_count = self.max_workers.min(scheduling_domain_count);
+        let stats = ExecutionStats {
+            task_count,
+            worker_count,
+            scheduling_domain_count,
+            ..ExecutionStats::default()
+        };
+        if task_count == 0 {
+            return ExecutionReport::success(stats);
+        }
+        let mut make = |index: usize| ClusterRuntime::new(clusters[index].0, make_cluster(index));
+        let initial_clusters = (0..worker_count).map(&mut make).collect::<Vec<_>>();
+        let pending_clusters = Arc::new(PendingClusterQueue::lazy(
+            clusters[worker_count..].iter().map(|(_, warps)| warps.clone()),
+        ));
+        self.run_clusters_report(
+            stats,
+            initial_clusters,
+            pending_clusters,
+            Some(Box::new(move |index| make(worker_count + index))),
+            completions,
+        )
+    }
+
     fn run_internal_report(
         &mut self,
         tasks: impl IntoIterator<Item = WarpTask>,
         topology: Option<LaunchTopology>,
         completions: &CompletionRegistry,
     ) -> ExecutionReport {
-        #[cfg(feature = "profile")]
-        let instruction_profile = crate::instruction_profile::InstructionProfile::default();
+        // Enter the launch's profile before any warp runtime is created: a
+        // runtime captures the profile current at its creation.
         #[cfg(feature = "profile")]
         let _instructions = crate::instruction_profile::InstructionProfile::enter(Some(
-            instruction_profile.clone(),
+            crate::instruction_profile::InstructionProfile::default(),
         ));
         let mut task_ids = BTreeSet::new();
         let mut domains = BTreeMap::<usize, Vec<WarpTask>>::new();
@@ -451,7 +541,7 @@ impl Executor {
 
         let scheduling_domain_count = domains.len();
         let worker_count = self.max_workers.min(scheduling_domain_count);
-        let mut stats = ExecutionStats {
+        let stats = ExecutionStats {
             task_count: task_ids.len(),
             worker_count,
             scheduling_domain_count,
@@ -460,13 +550,29 @@ impl Executor {
         if task_ids.is_empty() {
             return ExecutionReport::success(stats);
         }
-        let max_clusters_per_worker = scheduling_domain_count.div_ceil(worker_count);
-
         let mut clusters = domains
             .into_iter()
             .map(|(cluster_id, domain_tasks)| ClusterRuntime::new(cluster_id, domain_tasks));
         let initial_clusters = clusters.by_ref().take(worker_count).collect::<Vec<_>>();
         let pending_clusters = Arc::new(PendingClusterQueue::new(clusters));
+        self.run_clusters_report(stats, initial_clusters, pending_clusters, None, completions)
+    }
+
+    /// The shared body of the eager and lazy runs: `feed` (lazy runs only)
+    /// creates pending cluster `i` on this thread while the workers run.
+    /// Callers enter the launch's instruction profile before creating any
+    /// cluster; this reports the profile current on the calling thread.
+    fn run_clusters_report(
+        &mut self,
+        mut stats: ExecutionStats,
+        initial_clusters: Vec<ClusterRuntime>,
+        pending_clusters: Arc<PendingClusterQueue>,
+        feed: Option<Box<dyn FnMut(usize) -> ClusterRuntime + '_>>,
+        completions: &CompletionRegistry,
+    ) -> ExecutionReport {
+        let worker_count = stats.worker_count;
+        let scheduling_domain_count = stats.scheduling_domain_count;
+        let max_clusters_per_worker = scheduling_domain_count.div_ceil(worker_count);
         let completion_sources = completions.sources().to_vec();
         let control = Arc::new(RunControl::new(
             worker_count,
@@ -488,8 +594,16 @@ impl Executor {
                 max_clusters_per_worker,
                 affinity.as_ref().map(WorkerAffinityGuard::release),
             ) {
-                Ok(pool) => pool.join(),
-                Err(error) => return ExecutionReport::failure(stats, error),
+                Ok(pool) => {
+                    if let Some(feed) = feed {
+                        pending_clusters.feed(feed, worker_count, &control);
+                    }
+                    pool.join()
+                }
+                Err(error) => {
+                    pending_clusters.close();
+                    return ExecutionReport::failure(stats, error);
+                }
             }
         };
         let unclaimed_pending_warps = pending_clusters.pending_warps();
@@ -540,7 +654,10 @@ impl Executor {
 
         #[cfg(feature = "profile")]
         {
-            stats.executed_instruction_variants = instruction_profile.snapshot();
+            stats.executed_instruction_variants =
+                crate::instruction_profile::InstructionProfile::current()
+                    .map(|profile| profile.snapshot())
+                    .unwrap_or_default();
         }
         ExecutionReport { stats, terminal }
     }
@@ -1626,30 +1743,117 @@ impl ClusterRuntime {
 }
 
 struct PendingClusterQueue {
-    clusters: Mutex<VecDeque<ClusterRuntime>>,
+    state: Mutex<PendingClusters>,
+    changed: Condvar,
+}
+
+struct PendingClusters {
+    /// Created clusters no worker has claimed yet.
+    clusters: VecDeque<ClusterRuntime>,
+    /// The warp IDs of clusters a lazy run has not created yet, in order.
+    uncreated: VecDeque<Vec<usize>>,
+    /// A lazy run's feeder may still add clusters.
+    open: bool,
 }
 
 impl PendingClusterQueue {
     fn new(clusters: impl IntoIterator<Item = ClusterRuntime>) -> Self {
         Self {
-            clusters: Mutex::new(clusters.into_iter().collect()),
+            state: Mutex::new(PendingClusters {
+                clusters: clusters.into_iter().collect(),
+                uncreated: VecDeque::new(),
+                open: false,
+            }),
+            changed: Condvar::new(),
         }
     }
 
+    /// A queue that `feed` fills: one entry of warp IDs per cluster to create.
+    fn lazy(uncreated: impl IntoIterator<Item = Vec<usize>>) -> Self {
+        let uncreated = uncreated.into_iter().collect::<VecDeque<_>>();
+        Self {
+            state: Mutex::new(PendingClusters {
+                clusters: VecDeque::new(),
+                open: !uncreated.is_empty(),
+                uncreated,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingClusters> {
+        self.state.lock().expect("pending cluster queue poisoned")
+    }
+
+    /// The next pending cluster. While a lazy run's feeder is still creating
+    /// clusters this waits for the next one, so "none pending" keeps meaning
+    /// that every cluster of the launch has been claimed, as in an eager run.
     fn claim(&self) -> Option<ClusterRuntime> {
-        self.clusters
-            .lock()
-            .expect("pending cluster queue poisoned")
-            .pop_front()
+        let mut state = self.lock();
+        loop {
+            if let Some(cluster) = state.clusters.pop_front() {
+                self.changed.notify_all();
+                return Some(cluster);
+            }
+            if !state.open {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .expect("pending cluster queue poisoned");
+        }
+    }
+
+    /// Create the uncreated clusters in order with `make` (on the calling
+    /// thread), keeping up to `ahead` created clusters waiting to be claimed,
+    /// until all exist or the run stops; then close the queue.
+    fn feed(
+        &self,
+        mut make: Box<dyn FnMut(usize) -> ClusterRuntime + '_>,
+        ahead: usize,
+        control: &RunControl,
+    ) {
+        let mut index = 0;
+        loop {
+            {
+                let mut state = self.lock();
+                while state.clusters.len() >= ahead.max(1) && !control.is_stopped() {
+                    state = self
+                        .changed
+                        .wait_timeout(state, std::time::Duration::from_millis(20))
+                        .expect("pending cluster queue poisoned")
+                        .0;
+                }
+                if control.is_stopped() || state.uncreated.is_empty() {
+                    break;
+                }
+            }
+            let cluster = make(index);
+            index += 1;
+            let mut state = self.lock();
+            state.uncreated.pop_front();
+            state.clusters.push_back(cluster);
+            self.changed.notify_all();
+        }
+        let mut state = self.lock();
+        state.open = false;
+        self.changed.notify_all();
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.open = false;
+        self.changed.notify_all();
     }
 
     fn pending_warps(&self) -> Vec<usize> {
-        let mut pending = self
+        let state = self.lock();
+        let mut pending = state
             .clusters
-            .lock()
-            .expect("pending cluster queue poisoned")
             .iter()
             .flat_map(ClusterRuntime::pending_warps)
+            .chain(state.uncreated.iter().flatten().copied())
             .collect::<Vec<_>>();
         pending.sort_unstable();
         pending
@@ -1836,6 +2040,7 @@ fn worker_main(
     ));
     let mut remaining_clusters = clusters.len();
     let mut poll_count = 0_usize;
+    let mut last_periodic_claim = 0_usize;
     let mut normal_poll_count = 0;
     let mut poll_recheck_poll_count = 0;
     let mut completion_pump_count = 0;
@@ -1929,9 +2134,12 @@ fn worker_main(
                     break;
                 }
             }
-            if outcome.priority == WakePriority::PollRecheck
-                || poll_count.is_multiple_of(pending_claim_poll_interval)
-            {
+            let periodic = poll_count - last_periodic_claim
+                >= periodic_claim_interval(pending_claim_poll_interval, remaining_clusters);
+            if periodic {
+                last_periodic_claim = poll_count;
+            }
+            if outcome.priority == WakePriority::PollRecheck || periodic {
                 claim_pending_cluster(
                     &mut clusters,
                     &runnable_clusters,
@@ -2101,6 +2309,20 @@ mod tests {
             pending_cluster_claim_poll_interval(64),
             MAX_LOCAL_POLLS_BEFORE_PENDING_CLUSTER_CLAIM
         );
+    }
+
+    #[test]
+    fn periodic_claims_back_off_once_a_worker_holds_enough_unfinished_clusters() {
+        for unfinished in 0..MAX_UNFINISHED_CLUSTERS_FOR_PERIODIC_CLAIM {
+            assert_eq!(periodic_claim_interval(128, unfinished), 128);
+        }
+        let first = MAX_UNFINISHED_CLUSTERS_FOR_PERIODIC_CLAIM;
+        assert_eq!(periodic_claim_interval(128, first), 128 << 6);
+        assert_eq!(periodic_claim_interval(128, first + 1), 128 << 7);
+        assert_eq!(periodic_claim_interval(1, first + 3), 1 << 9);
+        // Finite however many clusters a worker holds.
+        assert_eq!(periodic_claim_interval(128, 1000), 128 << 40);
+        assert_eq!(periodic_claim_interval(128, usize::MAX), 128 << 40);
     }
 
     #[test]
@@ -3092,6 +3314,64 @@ mod tests {
         assert_eq!(stats.task_count, 3);
         assert_eq!(stats.completed_task_count, 3);
         assert_eq!(stats.poll_order, vec![0, 1, 2, 0, 1]);
+    }
+
+    #[test]
+    fn lazy_clusters_create_warp_futures_only_shortly_before_they_run() {
+        struct Live(Arc<AtomicUsize>);
+        impl Drop for Live {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let topology = LaunchTopology::new(64, 1, 2).unwrap();
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let clusters = (0..64).map(|cluster| (cluster, vec![2 * cluster, 2 * cluster + 1])).collect();
+        let report = Executor::with_max_workers(2).run_lazy_clusters_report(
+            clusters,
+            |index| {
+                (2 * index..2 * index + 2)
+                    .map(|warp_id| {
+                        let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        let guard = Live(Arc::clone(&live));
+                        WarpTask::new(warp_id, async move {
+                            let _guard = guard;
+                            for _ in 0..300 {
+                                reschedule().await;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect()
+            },
+            topology,
+            &CompletionRegistry::new(),
+        );
+        assert!(report.is_success(), "{:?}", report.terminal);
+        assert_eq!(report.stats.task_count, 128);
+        assert_eq!(report.stats.completed_task_count, 128);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        // Two workers, each with its bounded unfinished clusters, plus the
+        // clusters created ahead of a claim: never the launch's 128 warps.
+        let bound = 2 * (2 * (MAX_UNFINISHED_CLUSTERS_FOR_PERIODIC_CLAIM + 2) + 2);
+        assert!(peak.load(Ordering::SeqCst) <= bound, "peak {}", peak.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn lazy_clusters_report_uncreated_warps_in_a_deadlock() {
+        let topology = LaunchTopology::new(3, 1, 1).unwrap();
+        let error = Executor::with_max_workers(1)
+            .run_lazy_clusters_report(
+                (0..3).map(|cluster| (cluster, vec![cluster])).collect(),
+                |index| vec![WarpTask::new(index, NeverReady)],
+                topology,
+                &CompletionRegistry::new(),
+            )
+            .into_result()
+            .unwrap_err();
+        assert_eq!(error, EngineError::deadlock(vec![0, 1, 2], vec![], 3));
     }
 
     #[test]
