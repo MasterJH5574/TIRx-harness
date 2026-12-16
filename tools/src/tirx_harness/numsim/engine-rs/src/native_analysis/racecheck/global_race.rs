@@ -3024,16 +3024,17 @@ impl GlobalActorStates {
         }
     }
 
-    /// A table for the warps `[base_warp, base_warp + warp_count)` only.
+    /// A table for the warps `[base_warp, base_warp + warp_count)` only. Its
+    /// slots grow as lanes first get state (`get_or_insert_default`): a
+    /// launch builds one table per cluster before it runs, and 256 empty
+    /// slots of eight warps were 27 KB per cluster.
     fn with_warp_range(
         base_warp: usize,
-        warp_count: usize,
+        _warp_count: usize,
         async_registry: Arc<AsyncClockRegistry>,
     ) -> Self {
         Self {
-            slots: std::iter::repeat_with(|| None)
-                .take(warp_count * crate::WARP_SIZE)
-                .collect(),
+            slots: Vec::new(),
             base_slot: base_warp * crate::WARP_SIZE,
             len: 0,
             async_registry,

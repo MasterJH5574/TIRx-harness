@@ -569,13 +569,93 @@ struct RaceCheckShard {
     global_warp_end: usize,
     uncontrolled_access_count: AtomicUsize,
     compact_global_read_caches: Box<[Mutex<CompactGlobalReadCache>]>,
-    state: Mutex<RaceCheckState>,
+    state: LazyShardState,
     /// This shard's actor-side global-memory model (clocks, staged batches,
     /// async tokens, barrier tables); the byte state lives in
     /// `RaceObserverState::global_shared`. Shared with the clock-node
     /// collector thread, which takes every shard's lock for the switch of
     /// the mark bitmaps.
     global: Arc<Mutex<GlobalRaceState>>,
+}
+
+/// A shard's `RaceCheckState`, built when one of its warps first reaches
+/// Racecheck. Building every shard's state (its warps' clocks and lane orders)
+/// before the launch cost about 72 KB per eight-warp cluster: 75 GB for the
+/// 1,048,576 clusters of one grouped_fp8_gemm launch. A shard nothing reached
+/// has the empty state, which reports no findings, accesses or counts.
+struct LazyShardState {
+    state: Mutex<Option<Box<RaceCheckState>>>,
+    topology: Option<LaunchTopology>,
+    retain_accesses: bool,
+    global_warp_base: usize,
+    warp_count: usize,
+}
+
+struct ShardStateGuard<'a>(MutexGuard<'a, Option<Box<RaceCheckState>>>);
+
+impl std::ops::Deref for ShardStateGuard<'_> {
+    type Target = RaceCheckState;
+
+    fn deref(&self) -> &RaceCheckState {
+        self.0.as_deref().expect("a locked shard state is built")
+    }
+}
+
+impl std::ops::DerefMut for ShardStateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut RaceCheckState {
+        self.0.as_deref_mut().expect("a locked shard state is built")
+    }
+}
+
+impl LazyShardState {
+    fn new(
+        topology: Option<LaunchTopology>,
+        retain_accesses: bool,
+        global_warp_base: usize,
+        warp_count: usize,
+    ) -> Self {
+        Self {
+            state: Mutex::new(None),
+            topology,
+            retain_accesses,
+            global_warp_base,
+            warp_count,
+        }
+    }
+
+    /// The shard's state, built on first use.
+    fn lock(&self) -> Result<ShardStateGuard<'_>, std::sync::PoisonError<()>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| std::sync::PoisonError::new(()))?;
+        match state.as_deref_mut() {
+            None => {
+                *state = Some(Box::new(self.fresh_state(self.warp_count)));
+            }
+            // A finished, compacted shard tracks no warp. Nothing in a launch
+            // reaches it again; anything that does gets fresh shadows, as
+            // a shard no warp had reached would.
+            Some(built) if built.compacted => {
+                let fresh = self.fresh_state(self.warp_count);
+                built.shadow = fresh.shadow;
+                built.lane_shadow = fresh.lane_shadow;
+                built.compacted = false;
+            }
+            Some(_) => {}
+        }
+        Ok(ShardStateGuard(state))
+    }
+
+    fn fresh_state(&self, warp_count: usize) -> RaceCheckState {
+        new_race_check_state(self.topology, self.retain_accesses, self.global_warp_base, warp_count)
+    }
+
+    /// The shard's state if any of its warps reached Racecheck.
+    fn lock_if_built(&self) -> Option<ShardStateGuard<'_>> {
+        let state = self.state.lock().expect("race-check state poisoned");
+        state.is_some().then(|| ShardStateGuard(state))
+    }
 }
 
 #[derive(Default)]
@@ -2318,12 +2398,12 @@ impl RaceCheckLaunchState {
                     compact_global_read_caches: (0..shard_warp_count)
                         .map(|_| Mutex::new(CompactGlobalReadCache::default()))
                         .collect(),
-                    state: Mutex::new(new_race_check_state(
+                    state: LazyShardState::new(
                         topology,
                         retain_accesses,
                         global_warp_base,
                         shard_warp_count,
-                    )),
+                    ),
                     global: Arc::new(Mutex::new(GlobalRaceState::for_warp_range(
                         topology,
                         global_warp_base,
@@ -2414,13 +2494,8 @@ impl RaceCheckLaunchState {
         if !finished || !drained || state.compacted {
             return;
         }
-        let warp_count = shard.global_warp_end - shard.global_warp_base;
-        let fresh = new_race_check_state(
-            state.topology,
-            state.retain_accesses,
-            shard.global_warp_base,
-            warp_count,
-        );
+        // No warp of the shard runs again: the replacement shadows track none.
+        let fresh = new_race_check_state(state.topology, state.retain_accesses, shard.global_warp_base, 0);
         let RaceCheckState { shadow, lane_shadow, .. } = fresh;
         let retired = (
             std::mem::replace(&mut state.shadow, shadow),
@@ -2514,7 +2589,7 @@ impl RaceCheckLaunchState {
     fn race_for_warp(
         &self,
         global_warp_id: usize,
-    ) -> Result<MutexGuard<'_, RaceCheckState>, EngineError> {
+    ) -> Result<ShardStateGuard<'_>, EngineError> {
         let shard = self.shard_for_warp(global_warp_id)?;
         Ok(shard.state.lock().expect("race-check state poisoned"))
     }
@@ -2982,7 +3057,7 @@ impl RaceCheckLaunchState {
     fn race_for_operation(
         &self,
         operation: &OperationContext,
-    ) -> Result<MutexGuard<'_, RaceCheckState>, EngineError> {
+    ) -> Result<ShardStateGuard<'_>, EngineError> {
         self.race_for_warp(operation.id().global_warp_id())
     }
 
@@ -3021,14 +3096,14 @@ impl RaceCheckLaunchState {
     fn race_for_token(
         &self,
         token: &AsyncTokenId,
-    ) -> Result<MutexGuard<'_, RaceCheckState>, EngineError> {
+    ) -> Result<ShardStateGuard<'_>, EngineError> {
         self.race_for_warp(token.issue_operation().global_warp_id())
     }
 
     fn race_for_async_group_action(
         &self,
         action: &crate::AsyncGroupCompletionAction,
-    ) -> Result<MutexGuard<'_, RaceCheckState>, EngineError> {
+    ) -> Result<ShardStateGuard<'_>, EngineError> {
         let member = action.members().first().ok_or_else(|| {
             EngineError::message(format!(
                 "racecheck async-group action {} has no members",
@@ -3041,7 +3116,7 @@ impl RaceCheckLaunchState {
     fn race_for_arrival_completion(
         &self,
         action: crate::PhysicalCompletionAction,
-    ) -> Result<MutexGuard<'_, RaceCheckState>, EngineError> {
+    ) -> Result<ShardStateGuard<'_>, EngineError> {
         let PhysicalCompletionKind::Arrival { warp_id, .. } = action.kind() else {
             return Err(EngineError::message(format!(
                 "racecheck action {} is not an arrival completion",
@@ -3066,10 +3141,8 @@ impl RaceCheckLaunchState {
             .map(|shard| {
                 shard
                     .state
-                    .lock()
-                    .expect("race-check state poisoned")
-                    .async_group_token_clocks
-                    .len()
+                    .lock_if_built()
+                    .map_or(0, |state| state.async_group_token_clocks.len())
             })
             .sum()
     }
@@ -3169,8 +3242,9 @@ impl RaceCheckLaunchState {
 
     fn flush_all_pending_direct(&self) {
         for shard in &self.race.race_shards {
-            let mut state = shard.state.lock().expect("race-check state poisoned");
-            Self::commit_pending_direct_segment(&mut state);
+            if let Some(mut state) = shard.state.lock_if_built() {
+                Self::commit_pending_direct_segment(&mut state);
+            }
         }
     }
 
@@ -3747,13 +3821,12 @@ impl RaceCheckLaunchState {
             .any(|finding| !finding.requires_unwaited_tmem_load_review());
         let has_error_finding = has_global_error_finding
             || self.race.race_shards.iter().any(|shard| {
-                shard
-                    .state
-                    .lock()
-                    .expect("race-check state poisoned")
-                    .findings
-                    .iter()
-                    .any(|finding| !finding.requires_unwaited_tmem_load_review())
+                shard.state.lock_if_built().is_some_and(|state| {
+                    state
+                        .findings
+                        .iter()
+                        .any(|finding| !finding.requires_unwaited_tmem_load_review())
+                })
             });
         let sync = if !participant_exits.is_empty() && !has_error_finding {
             self.sync
@@ -3781,7 +3854,10 @@ impl RaceCheckLaunchState {
                     .uncontrolled_access_count
                     .load(AtomicOrdering::Relaxed),
             );
-            let state = shard.state.lock().expect("race-check state poisoned");
+            let Some(state) = shard.state.lock_if_built() else {
+                accesses_complete &= shard.state.retain_accesses;
+                continue;
+            };
             append_report_findings(&mut findings, state.findings.iter().cloned());
             append_report_advisories(&mut advisories, state.alias_tracker.advisories());
             accesses.extend(state.accesses.iter().cloned());
