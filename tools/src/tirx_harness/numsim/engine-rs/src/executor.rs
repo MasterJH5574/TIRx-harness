@@ -2154,7 +2154,12 @@ fn worker_main(
             if periodic {
                 last_periodic_claim = poll_count;
             }
-            if outcome.priority == WakePriority::PollRecheck || periodic {
+            // A poll re-check (a warp spinning on memory another cluster may
+            // write) claims at once while the worker holds few unfinished
+            // clusters, and past that at the periodic backoff's cadence.
+            let poll_recheck = outcome.priority == WakePriority::PollRecheck
+                && remaining_clusters < MAX_UNFINISHED_CLUSTERS_FOR_PERIODIC_CLAIM;
+            if poll_recheck || periodic {
                 claim_pending_cluster(
                     &mut clusters,
                     &runnable_clusters,
@@ -2164,6 +2169,31 @@ fn worker_main(
                 );
             }
             continue;
+        }
+
+        // None of this worker's clusters is runnable. Once it holds enough
+        // unfinished ones, first let pending completions (a cp.async or bulk
+        // copy landing, an mbarrier phase) wake them before starting another:
+        // a kernel whose warps keep waiting on their copies otherwise started
+        // a new cluster at nearly every wait, until every cluster of the
+        // launch was in flight at once.
+        if remaining_clusters >= MAX_UNFINISHED_CLUSTERS_FOR_PERIODIC_CLAIM {
+            match control
+                .pump_completions(&mut completion_pump_count, &mut completion_operation_count)
+            {
+                Ok(CompletionPumpAttempt::Pumped(true)) => continue,
+                Ok(CompletionPumpAttempt::Pumped(false)) => {}
+                Ok(CompletionPumpAttempt::Contended { generation }) => {
+                    if !control.wait_for_completion_pump(worker_id, generation) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    control.fail_worker(worker_id, error);
+                    break;
+                }
+            }
         }
 
         if claim_pending_cluster(
