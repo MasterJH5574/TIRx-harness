@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::{
     BufferView, EngineError, PhysicalAccessSpace, PhysicalBarrierId, PhysicalMemory,
-    SharedAllocation, TmemAllocation, WarpContext, WarpMask, WarpPrivateAllocation, WarpValue,
+    SharedAllocation, TmemAllocation, WarpContext, WarpMask, WarpPrivateAllocation, WarpPrivateFamily, WarpValue,
 };
 
 #[derive(Clone)]
@@ -35,12 +35,12 @@ pub enum RuntimeBuffer {
         virtual_base: usize,
     },
     Local {
-        allocations: Arc<Vec<WarpPrivateAllocation>>,
+        allocations: Arc<WarpPrivateFamily>,
         byte_offset: usize,
         byte_len: usize,
     },
     Register {
-        allocations: Arc<Vec<WarpPrivateAllocation>>,
+        allocations: Arc<WarpPrivateFamily>,
         byte_offset: usize,
         byte_len: usize,
     },
@@ -415,7 +415,7 @@ impl PhysicalPtr {
         // ordinary comparisons and arithmetic must not invent a backing.
         let mut pointer = Self::new(
             RuntimeBuffer::Local {
-                allocations: Arc::new(Vec::new()),
+                allocations: Arc::new(WarpPrivateFamily::empty()),
                 byte_offset: 0,
                 byte_len: 0,
             },
@@ -2378,11 +2378,7 @@ fn canonicalize_pointer_buffer(
             let start = *byte_offset as i128;
             let end = start + *byte_len as i128;
             *byte_offset = 0;
-            *byte_len = allocations
-                .iter()
-                .map(|allocation| allocation.bytes_per_lane())
-                .min()
-                .unwrap_or(*byte_len);
+            *byte_len = allocations.bytes_per_lane().unwrap_or(*byte_len);
             (WarpValue::splat(start), WarpValue::splat(end))
         }
         RuntimeBuffer::Tmem { .. } => {

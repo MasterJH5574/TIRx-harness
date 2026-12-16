@@ -199,7 +199,7 @@ pub(crate) use spaces::{
     AddressSpaceError, CtaId, LocalMemory, PhysicalMemory, PhysicalOwner,
     PhysicalUninitializedReadReview, RegisterMemory, SharedAllocation, SharedMemory, SharedView,
     TmemAllocation, TmemMemory, TmemRegion, TmemView, WarpId, WarpPrivateAllocation,
-    WarpPrivateMemory, WarpPrivateView, TMEM_CELL_BYTES,
+    WarpPrivateFamily, WarpPrivateMemory, WarpPrivateView, TMEM_CELL_BYTES,
 };
 pub(crate) use strict_cluster_barrier::{
     StrictClusterBarrierError, StrictClusterBarrierOutcome, StrictClusterBarrierProtocol,

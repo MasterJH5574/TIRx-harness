@@ -53,7 +53,9 @@ pub use crate::scalar::{
     fp8x4_e4m3_from_float4, make_float2, pack_bf16x2, prim_erf_f32, ptx_exp2_approx_ftz_f32,
     ptx_lg2_approx_ftz_f32, ptx_tanh_approx_f32, unpack_bf16x2, F32x4, U64x2,
 };
-pub use crate::spaces::{PhysicalMemory, SharedAllocation, TmemAllocation, WarpPrivateAllocation};
+pub use crate::spaces::{
+    PhysicalMemory, SharedAllocation, TmemAllocation, WarpPrivateAllocation, WarpPrivateFamily,
+};
 pub use crate::topology::LaunchTopology;
 pub use crate::warp_value::WarpValue;
 
@@ -284,7 +286,7 @@ pub fn runtime_buffer_shared(
 }
 
 pub fn runtime_buffer_local(
-    allocations: Arc<Vec<WarpPrivateAllocation>>,
+    allocations: Arc<WarpPrivateFamily>,
     byte_offset: usize,
     byte_len: usize,
 ) -> RuntimeBuffer {
@@ -296,7 +298,7 @@ pub fn runtime_buffer_local(
 }
 
 pub fn runtime_buffer_register(
-    allocations: Arc<Vec<WarpPrivateAllocation>>,
+    allocations: Arc<WarpPrivateFamily>,
     byte_offset: usize,
     byte_len: usize,
 ) -> RuntimeBuffer {

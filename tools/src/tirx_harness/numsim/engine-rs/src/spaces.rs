@@ -3,7 +3,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use crate::memory::{
@@ -798,6 +798,68 @@ pub struct WarpPrivateMemory {
     /// The allocations each warp owns, by global warp id, released together
     /// when the warp finishes (`release_warp`).
     owned: Arc<[Mutex<Vec<AllocationId>>]>,
+    /// Per-warp backings allocated for every warp at once
+    /// (`allocate_family`): each family reserves one allocation id per warp
+    /// up front, and a warp's allocations of every family are created when it
+    /// first addresses one and dropped when it finishes (`release_warp`).
+    families: Arc<RwLock<Vec<WarpPrivateFamilySpec>>>,
+    family_tables: Arc<[Mutex<Option<Arc<[WarpPrivateAllocation]>>>]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WarpPrivateFamilySpec {
+    base: u64,
+    bytes_per_lane: usize,
+}
+
+/// One per-warp backing of every warp of a launch: a LOCAL or REG buffer of a
+/// generated kernel. `get(global_warp_id)` is that warp's allocation, with the
+/// id it would have had had every warp's been allocated before the launch.
+#[derive(Clone)]
+pub struct WarpPrivateFamily {
+    /// None: the family of no warp (a pointer that carries no allocation).
+    memory: Option<WarpPrivateMemory>,
+    index: usize,
+    bytes_per_lane: usize,
+}
+
+impl WarpPrivateFamily {
+    pub const fn empty() -> Self {
+        Self {
+            memory: None,
+            index: 0,
+            bytes_per_lane: 0,
+        }
+    }
+
+    pub fn get(&self, global_warp_id: usize) -> Option<WarpPrivateAllocation> {
+        self.memory
+            .as_ref()?
+            .family_allocation(self.index, global_warp_id)
+    }
+
+    /// Every allocation's bytes per lane; None for the empty family.
+    pub fn bytes_per_lane(&self) -> Option<usize> {
+        self.memory.as_ref().map(|_| self.bytes_per_lane)
+    }
+
+    pub fn len(&self) -> usize {
+        self.memory
+            .as_ref()
+            .map_or(0, |memory| memory.topology.warp_count())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl fmt::Debug for WarpPrivateFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WarpPrivateFamily")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
 }
 
 struct WarpPrivateSemanticProgress {
@@ -862,7 +924,82 @@ impl WarpPrivateMemory {
             owned: (0..topology.warp_count())
                 .map(|_| Mutex::new(Vec::new()))
                 .collect(),
+            families: Arc::new(RwLock::new(Vec::new())),
+            family_tables: (0..topology.warp_count()).map(|_| Mutex::new(None)).collect(),
         }
+    }
+
+    /// Reserve one uninitialized `bytes_per_lane` backing for every warp; each
+    /// is created when its warp first addresses it (`WarpPrivateFamily::get`).
+    pub fn allocate_family(&self, bytes_per_lane: usize) -> Result<WarpPrivateFamily, AddressSpaceError> {
+        bytes_per_lane
+            .checked_mul(WARP_SIZE)
+            .ok_or(AddressSpaceError::SizeOverflow)?;
+        let base = self.bytes.reserve_allocation_ids(self.topology.warp_count())?;
+        let mut families = self
+            .families
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        families.push(WarpPrivateFamilySpec { base, bytes_per_lane });
+        Ok(WarpPrivateFamily {
+            memory: Some(self.clone()),
+            index: families.len() - 1,
+            bytes_per_lane,
+        })
+    }
+
+    fn family_allocation(&self, index: usize, global_warp_id: usize) -> Option<WarpPrivateAllocation> {
+        thread_local! {
+            // (family tables, warp) of this thread's last lookup and its table:
+            // a warp runs on one worker thread, so lookups mostly repeat.
+            static LAST: std::cell::RefCell<(usize, usize, Option<Arc<[WarpPrivateAllocation]>>)> =
+                const { std::cell::RefCell::new((0, 0, None)) };
+        }
+        let identity = Arc::as_ptr(&self.family_tables) as *const () as usize;
+        let cached = LAST.with(|last| {
+            let last = last.borrow();
+            (last.0 == identity && last.1 == global_warp_id)
+                .then(|| last.2.as_ref().and_then(|table| table.get(index).cloned()))
+                .flatten()
+        });
+        if cached.is_some() {
+            return cached;
+        }
+        let table = self.family_table(global_warp_id)?;
+        let allocation = table.get(index).cloned();
+        LAST.with(|last| *last.borrow_mut() = (identity, global_warp_id, Some(table)));
+        allocation
+    }
+
+    /// The warp's allocations of every family, created at the reserved ids on
+    /// first use.
+    fn family_table(&self, global_warp_id: usize) -> Option<Arc<[WarpPrivateAllocation]>> {
+        let slot = self.family_tables.get(global_warp_id)?;
+        let families = self
+            .families
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(table) = slot.as_ref().filter(|table| table.len() == families.len()) {
+            return Some(Arc::clone(table));
+        }
+        let owner = WarpId::from_context(WarpContext::from_topology(self.topology, global_warp_id));
+        let mut table = slot.as_ref().map(|table| table.to_vec()).unwrap_or_default();
+        for spec in &families[table.len()..] {
+            let allocation = AllocationId::from_u64(spec.base + global_warp_id as u64);
+            let byte_len = spec.bytes_per_lane * WARP_SIZE;
+            self.bytes.insert_owner_private_filled(allocation, byte_len, false);
+            table.push(WarpPrivateAllocation {
+                allocation,
+                raw: self.bytes.full_view(allocation).ok()?,
+                owner,
+                bytes_per_lane: spec.bytes_per_lane,
+            });
+        }
+        let table: Arc<[WarpPrivateAllocation]> = table.into();
+        *slot = Some(Arc::clone(&table));
+        Some(table)
     }
 
     fn record_owned(&self, owner: WarpId, allocation: AllocationId) -> Result<(), AddressSpaceError> {
@@ -887,6 +1024,18 @@ impl WarpPrivateMemory {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         self.bytes.release_owner_private(&owned);
+        // A finished warp's family allocations go entirely, records included:
+        // nothing addresses them again, and a launch of many warps with many
+        // register backings cannot hold a record per warp and backing.
+        let table = self
+            .family_tables
+            .get(global_warp_id)
+            .and_then(|slot| slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take());
+        if let Some(table) = table {
+            let ids = table.iter().map(WarpPrivateAllocation::allocation).collect::<Vec<_>>();
+            self.bytes.release_owner_private(&ids);
+            self.bytes.remove_allocations(&ids);
+        }
     }
 
     fn with_read_policy(mut self, read_policy: UninitializedReadPolicy) -> Self {
@@ -2688,6 +2837,30 @@ mod tests {
 
     fn warp(cluster: usize, rank: usize, warp: usize) -> WarpId {
         WarpId::new(topology(), cta(cluster, rank), warp).unwrap()
+    }
+
+    #[test]
+    fn warp_private_families_create_and_drop_each_warp_backing_lazily() {
+        let memory = WarpPrivateMemory::new(topology());
+        let warps = topology().warp_count();
+        let first = memory.allocate_family(4).unwrap();
+        let second = memory.allocate_family(16).unwrap();
+        assert_eq!((first.len(), first.bytes_per_lane(), second.bytes_per_lane()), (warps, Some(4), Some(16)));
+        // Ids are those of every warp's backing allocated family by family.
+        let a = first.get(3).unwrap();
+        let b = second.get(3).unwrap();
+        assert_eq!(b.allocation().as_u64() - a.allocation().as_u64(), warps as u64);
+        assert_eq!(first.get(0).unwrap().allocation().as_u64() + 3, a.allocation().as_u64());
+        assert_eq!((a.bytes_per_lane(), b.bytes_per_lane()), (4, 16));
+        assert!(first.get(warps).is_none());
+        // Only warps that addressed a backing hold records; a finished warp's go.
+        assert!(memory.bytes.allocation_len(a.allocation()).is_ok());
+        assert!(memory.bytes.allocation_len(AllocationId::from_u64(a.allocation().as_u64() + 1)).is_err());
+        memory.release_warp(3);
+        assert!(memory.bytes.allocation_len(a.allocation()).is_err());
+        assert!(memory.bytes.allocation_len(b.allocation()).is_err());
+        assert!(WarpPrivateFamily::empty().get(0).is_none());
+        assert_eq!(WarpPrivateFamily::empty().bytes_per_lane(), None);
     }
 
     #[test]
