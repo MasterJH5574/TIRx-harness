@@ -968,3 +968,15 @@ def test_generated_build_failure_names_how_rustc_ended(
             cache_dir=tmp_path / "local",
             prepared=prepared,
         )
+
+
+def test_large_generated_source_builds_with_one_rustc_thread(monkeypatch):
+    monkeypatch.setattr(build, "_LARGE_GENERATED_SOURCE_BYTES", 100)
+    profile = build._generated_profile("")
+    assert build._source_sized_profile(profile, "x" * 99) == profile
+    large = build._source_sized_profile(profile, "x" * 100)
+    assert large["rustc_threads"] == 1
+    assert large["codegen_units"] == build._LARGE_GENERATED_CODEGEN_UNITS
+    assert {k: v for k, v in large.items() if k not in {"rustc_threads", "codegen_units"}} == {
+        k: v for k, v in profile.items() if k not in {"rustc_threads", "codegen_units"}
+    }
