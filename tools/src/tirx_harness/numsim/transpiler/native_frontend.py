@@ -230,12 +230,14 @@ def launch_topology(func: Any, environment: dict[Any, Any]) -> dict[str, int]:
 
 def compile_module(
     funcs: Any, flags: dict[str, Any]
-) -> tuple[dict[str, Any], list[list[Any]], dict[str, Any], str | None, dict[str, Any] | None]:
+) -> tuple[Any, ...]:
     """Analyze and emit a kernel sequence in one native call.
 
     Returns the manifest, each kernel's post-order nodes, the module host ABI,
     the module template (``None`` when a kernel is unsupported or emission
-    failed) and the emission failure payload for :func:`raise_failure`.
+    failed) and the emission failure payload for :func:`raise_failure`. With a
+    ``sibling_checker`` flag, a sixth item is that analysis checker's template
+    rendered from the same emission (``None`` when there is none).
     """
 
     import tvm_ffi
@@ -248,10 +250,14 @@ def compile_module(
     )
     template = None if payload[3] is None else str(payload[3])
     failure = None if payload[4] is None else _failure_data(payload[4])
-    return (
+    result = (
         json.loads(str(payload[0])),
         [list(nodes) for nodes in payload[1]],
         json.loads(str(payload[2])),
         template,
         failure,
     )
+    if flags.get("sibling_checker"):
+        sibling = payload[5] if len(payload) > 5 else None
+        return (*result, None if sibling is None else str(sibling))
+    return result

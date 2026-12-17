@@ -5,7 +5,7 @@ use super::super::analyze::cuda_arch::cuda_arch;
 use super::super::analyze::frontend::KernelPlan;
 use super::super::analyze::memory::MemorySpace;
 use super::super::analyze::shapes::Scalar;
-use super::super::analyze::util::{as_var, ident, oref, same, unsupported, AResult};
+use super::super::analyze::util::{as_var, ffi_error, ident, oref, same, unsupported, AResult, Failure};
 use super::super::analyze::Ctx;
 use super::module_template::MODULE_TEMPLATE;
 use super::tcgen_descriptor::tcgen_descriptor_layout_for_arch;
@@ -298,6 +298,7 @@ pub fn assemble_split_modules(container: &str, modules: &[SplitModule], body: &s
     )
 }
 
+#[derive(Clone)]
 struct KernelItem {
     index: usize,
     tmem_columns: i64,
@@ -398,6 +399,68 @@ impl<'a> Emitter<'a> {
     }
 }
 
+/// The warp engine type a request's generated functions take.
+fn warp_engine_type(request: &ModuleRequest) -> &'static str {
+    if request.analysis_checker.as_deref() == Some("racecheck") {
+        "RaceCheckWarpEngine"
+    } else if request.analysis_capable {
+        "SyncCheckWarpEngine"
+    } else {
+        "NumSimWarpEngine"
+    }
+}
+
+/// The split helper modules and warp body of one kernel for `warp_engine_type`.
+fn render_splits(
+    split_helpers: &[SplitHelper],
+    body: &str,
+    index: usize,
+    analysis_capable: bool,
+    warp_engine_type: &str,
+) -> AResult<(String, String)> {
+    let (split_helpers, body) = if !analysis_capable {
+        super::shared_blocks::render_shared_splits(split_helpers, body, warp_engine_type)?
+    } else {
+        let modules: Vec<SplitModule> = split_helpers
+            .iter()
+            .map(|helper| helper.render_module(warp_engine_type, None, None, None, true))
+            .collect();
+        (modules, render_split_future_calls(body))
+    };
+    let split_helpers =
+        assemble_split_modules(&format!("numsim_split_kernel_{index}"), &split_helpers, &body);
+    Ok((split_helpers, body))
+}
+
+/// One kernel rendered for its request, with the emitted split helpers and warp body kept so that
+/// [`KernelParts::for_checker`] can render them for the other analysis checker.
+struct KernelParts {
+    item: KernelItem,
+    split_helpers: Vec<SplitHelper>,
+    body: String,
+}
+
+impl KernelParts {
+    /// The kernel item `request` (the other analysis checker) would render from this emission. Only
+    /// the warp engine type, which the split helpers and the warp function take, differs.
+    fn for_checker(&self, request: &ModuleRequest) -> AResult<KernelItem> {
+        let warp_engine_type = warp_engine_type(request);
+        let (split_helpers, body) = render_splits(
+            &self.split_helpers,
+            &self.body,
+            self.item.index,
+            request.analysis_capable,
+            warp_engine_type,
+        )?;
+        Ok(KernelItem {
+            body,
+            warp_engine_type: warp_engine_type.to_owned(),
+            split_helpers,
+            ..self.item.clone()
+        })
+    }
+}
+
 /// Render one kernel of the generated module from its finished emitter.
 fn render_kernel(
     emitter: &mut Emitter<'_>,
@@ -405,16 +468,10 @@ fn render_kernel(
     count: usize,
     body: String,
     request: &ModuleRequest,
-) -> AResult<KernelItem> {
+) -> AResult<KernelParts> {
     let plan = emitter.plan;
     let topology = &plan.topology;
-    let warp_engine_type = if request.analysis_checker.as_deref() == Some("racecheck") {
-        "RaceCheckWarpEngine"
-    } else if request.analysis_capable {
-        "SyncCheckWarpEngine"
-    } else {
-        "NumSimWarpEngine"
-    };
+    let warp_engine_type = warp_engine_type(request);
     let mut setup: Vec<String> = Vec::new();
     parameter_setup(emitter, &mut setup);
     let host_integer_variables = host_integer_variables(emitter);
@@ -454,18 +511,13 @@ fn render_kernel(
     } else {
         format!("kernel_{index}_warp_main")
     };
-    let (split_helpers, body) = if !request.analysis_capable {
-        super::shared_blocks::render_shared_splits(&emitter.split_helpers, &body, warp_engine_type)?
-    } else {
-        let modules: Vec<SplitModule> = emitter
-            .split_helpers
-            .iter()
-            .map(|helper| helper.render_module(warp_engine_type, None, None, None, true))
-            .collect();
-        (modules, render_split_future_calls(&body))
-    };
-    let split_helpers =
-        assemble_split_modules(&format!("numsim_split_kernel_{index}"), &split_helpers, &body);
+    let (split_helpers, rendered_body) = render_splits(
+        &emitter.split_helpers,
+        &body,
+        index,
+        request.analysis_capable,
+        warp_engine_type,
+    )?;
     let struct_fields = buffer_struct_fields(emitter);
     let mut shared_handle_fields: Vec<String> = Vec::new();
     if backings.shared_virtual_end != 0 {
@@ -514,7 +566,7 @@ fn render_kernel(
             }
         }
     };
-    Ok(KernelItem {
+    let item = KernelItem {
         racecheck_write_seed,
         index,
         tmem_columns,
@@ -531,7 +583,7 @@ fn render_kernel(
             format!("execute_kernel_{index}")
         },
         prepare_function: format!("prepare_kernel_{index}_buffers"),
-        body,
+        body: rendered_body,
         warp_engine_type: warp_engine_type.to_owned(),
         split_helpers,
         private_metadata_declarations: private_metadata_declarations.join("\n"),
@@ -556,6 +608,11 @@ fn render_kernel(
             .calling_initial_count(&emitter.plan.topology)?,
         fixed_trace_statically_eligible: true,
         global_memory_model_enabled: true,
+    };
+    Ok(KernelParts {
+        item,
+        split_helpers: emitter.split_helpers.clone(),
+        body,
     })
 }
 
@@ -1534,23 +1591,63 @@ fn module_exports(request: &ModuleRequest) -> String {
         .join("\n")
 }
 
-pub fn emit_rust_module(
+/// The module of `request` and, for an analysis checker given as `sibling`, the module the same
+/// request for that checker would produce, rendered from the same emission.
+///
+/// Emission never reads the analysis checker: it only names the warp engine type of the generated
+/// functions and selects the module's checker entry point, both chosen in rendering. So rendering
+/// one emission for both checkers yields exactly the two modules two separate calls would. The
+/// sibling is `None` when its rendering fails; the request's own module never depends on it.
+pub fn emit_rust_modules(
     ctx: &Ctx,
     plans: &[KernelPlan],
     request: &ModuleRequest,
-) -> AResult<String> {
+    sibling: Option<&str>,
+) -> AResult<(String, Option<String>)> {
+    let sibling_request = match sibling {
+        Some(checker) => {
+            if !request.analysis_capable || !matches!(checker, "synccheck" | "racecheck") {
+                // A caller error, never a kernel's unsupported construct.
+                return Err(Failure::Ffi(ffi_error(
+                    "a sibling module needs an analysis request and checker",
+                )));
+            }
+            Some(ModuleRequest {
+                analysis_capable: request.analysis_capable,
+                analysis_checker: Some(checker.to_owned()),
+                abi_version: request.abi_version,
+                split_thresholds: request.split_thresholds.clone(),
+            })
+        }
+        None => None,
+    };
     let options = EmitOptions {
         collect_errors: false,
         analysis_capable: request.analysis_capable,
         split_thresholds: request.split_thresholds.clone(),
     };
     let count = plans.len();
-    let mut emitted: Vec<KernelItem> = Vec::new();
+    let mut parts: Vec<KernelParts> = Vec::new();
     for (index, plan) in plans.iter().enumerate() {
         let mut emitter = Emitter::new(ctx, plan, index as i64, count as i64, &options)?;
         let body = emitter.emit()?;
-        emitted.push(render_kernel(&mut emitter, index, count, body, request)?);
+        parts.push(render_kernel(&mut emitter, index, count, body, request)?);
     }
+    let sibling = sibling_request.and_then(|sibling_request| {
+        parts
+            .iter()
+            .map(|kernel| kernel.for_checker(&sibling_request))
+            .collect::<AResult<Vec<_>>>()
+            .and_then(|items| render_rust_module(items, &sibling_request))
+            .ok()
+    });
+    let items: Vec<KernelItem> = parts.into_iter().map(|kernel| kernel.item).collect();
+    Ok((render_rust_module(items, request)?, sibling))
+}
+
+/// The generated module of `request` from its rendered kernels.
+fn render_rust_module(emitted: Vec<KernelItem>, request: &ModuleRequest) -> AResult<String> {
+    let count = emitted.len();
 
     let kernel_structs: Vec<String> = emitted
         .iter()
