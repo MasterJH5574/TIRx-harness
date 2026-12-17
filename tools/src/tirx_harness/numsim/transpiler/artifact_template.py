@@ -22,23 +22,34 @@ def compile_native_module(
     *,
     analysis_capable: bool,
     analysis_checker: str | None,
-) -> tuple[dict[str, Any], list[list[Any]], str, dict[str, Any], str | None, dict[str, Any] | None]:
-    """Analyze and emit normalized kernels in one native call."""
+    sibling_checker: str | None = None,
+) -> tuple[Any, ...]:
+    """Analyze and emit normalized kernels in one native call.
 
-    return native_frontend.compile_module(
-        funcs,
-        {
-            "analysis_capable": analysis_capable,
-            "analysis_checker": "" if analysis_checker is None else analysis_checker,
-            "numsim_abi_version": NUMSIM_ABI_VERSION,
-        },
-    )
+    With ``sibling_checker`` (the other analysis checker), a sixth item is the
+    template a call for that checker would return, rendered from the same
+    emission, or ``None``.
+    """
+
+    flags = {
+        "analysis_capable": analysis_capable,
+        "analysis_checker": "" if analysis_checker is None else analysis_checker,
+        "numsim_abi_version": NUMSIM_ABI_VERSION,
+    }
+    if sibling_checker is not None:
+        if analysis_checker not in {"synccheck", "racecheck"} or sibling_checker not in {
+            "synccheck",
+            "racecheck",
+        }:
+            raise ValueError("a sibling module pairs the two native analysis checkers")
+        flags["sibling_checker"] = sibling_checker
+    return native_frontend.compile_module(funcs, flags)
 
 
 def render_native_module(compiled: Any, spec: ModuleSpec) -> str:
     """The generated module of ``spec``: host ABI errors precede emission errors."""
 
-    _manifest, _nodes, host_abi, template, failure = compiled
+    _manifest, _nodes, host_abi, template, failure = compiled[:5]
     if "error" in host_abi:
         raise UnsupportedTIRxError(f"NumSim module has an invalid host ABI: {host_abi['error']}")
     if failure is not None:

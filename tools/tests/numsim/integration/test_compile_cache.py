@@ -165,9 +165,76 @@ def test_each_emission_mode_has_its_own_entry(monkeypatch, tmp_path):
     sources = [compile_cache.compile_module_cached(lane_add, **mode)[1] for mode in modes]
     repeated = [compile_cache.compile_module_cached(lane_add, **mode)[1] for mode in modes]
 
-    assert len(compiles) == len(modes)
+    # One emission serves both analysis checkers' entries.
+    assert compiles == [_PLAIN, {**modes[1], "sibling_checker": "racecheck"}]
     assert repeated == sources
     assert len(set(sources)) == len(modes)
+    assert len(list((tmp_path / "compile" / "entries").iterdir())) == len(modes)
+
+
+_ANALYSIS_PAIRS = (("synccheck", "racecheck"), ("racecheck", "synccheck"))
+
+
+@pytest.mark.parametrize(("checker", "sibling"), _ANALYSIS_PAIRS)
+def test_an_analysis_miss_stores_the_sibling_checker_entry(monkeypatch, tmp_path, checker, sibling):
+    compiles = _isolated_cache(monkeypatch, tmp_path)
+
+    spec, source = compile_cache.compile_module_cached(
+        lane_add, analysis_capable=True, analysis_checker=checker
+    )
+    sibling_spec, sibling_source = compile_cache.compile_module_cached(
+        lane_add, analysis_capable=True, analysis_checker=sibling
+    )
+
+    assert compiles == [
+        {"analysis_capable": True, "analysis_checker": checker, "sibling_checker": sibling}
+    ]
+    # Each entry is exactly what a compile for its own checker produces.
+    assert source == emit_rust_module(spec, lane_add, analysis_capable=True, analysis_checker=checker)
+    assert sibling_source == emit_rust_module(
+        sibling_spec, lane_add, analysis_capable=True, analysis_checker=sibling
+    )
+    assert sibling_source != source
+    assert sibling_spec.to_manifest() == spec.to_manifest()
+
+
+def test_a_stored_sibling_entry_is_not_rewritten(monkeypatch, tmp_path):
+    compiles = _isolated_cache(monkeypatch, tmp_path)
+    analysis = {"analysis_capable": True}
+
+    compile_cache.compile_module_cached(lane_add, **analysis, analysis_checker="racecheck")
+    modules = list((tmp_path / "compile" / "entries").glob("*/module.rs"))
+    race = next(path for path in modules if "RaceCheckWarpEngine" in path.read_text())
+    sync = next(path for path in modules if path != race)
+    race_written = race.stat().st_mtime_ns
+    # A miss for synccheck alone (its entry removed) finds racecheck's entry stored.
+    compile_cache._remove_cache_entry(sync.parent)
+    compile_cache.compile_module_cached(lane_add, **analysis, analysis_checker="synccheck")
+
+    assert len(compiles) == 2
+    assert sync.exists()
+    assert race.stat().st_mtime_ns == race_written
+
+
+def test_a_busy_sibling_lock_skips_the_sibling_entry(monkeypatch, tmp_path):
+    compiles = _isolated_cache(monkeypatch, tmp_path)
+    identity = compile_cache._compile_identity(
+        generated_source_identity(lane_add), kind="racecheck"
+    )
+    key = compile_cache._cache_key(identity)
+    (tmp_path / "compile" / "locks").mkdir(parents=True)
+    with (tmp_path / "compile" / "locks" / f"{key}.lock").open("a+") as held:
+        compile_cache.fcntl.flock(held.fileno(), compile_cache.fcntl.LOCK_EX)
+        compile_cache.compile_module_cached(
+            lane_add, analysis_capable=True, analysis_checker="synccheck"
+        )
+    assert not (tmp_path / "compile" / "entries" / key).exists()
+
+    _, source = compile_cache.compile_module_cached(
+        lane_add, analysis_capable=True, analysis_checker="racecheck"
+    )
+    assert len(compiles) == 2
+    assert "RaceCheckWarpEngine" in source
 
 
 def test_split_configuration_and_abi_version_have_their_own_entries(monkeypatch, tmp_path):

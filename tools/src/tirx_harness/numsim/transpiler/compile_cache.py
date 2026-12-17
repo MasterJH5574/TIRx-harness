@@ -223,6 +223,49 @@ def _write_cached(
         shutil.rmtree(write_dir, ignore_errors=True)
 
 
+# The analysis checker whose module one native emission also renders: the two
+# checkers' modules differ only in rendering (the warp engine type and the
+# checker entry point), so a miss for either stores both entries.
+_SIBLING_CHECKER = {"synccheck": "racecheck", "racecheck": "synccheck"}
+
+
+def _write_sibling_cached(
+    root: Path,
+    source_identity: str,
+    checker: str,
+    payload: str,
+    source: str,
+) -> None:
+    """Store the sibling checker's entry unless it is stored or being written.
+
+    The entry is exactly what a compile for ``checker`` would store: the same
+    identity, key, spec payload and generated module.  Its lock is only tried,
+    never waited for; a holder is writing the same entry.
+    """
+
+    identity = _compile_identity(
+        source_identity, kind=artifact_kind(analysis_capable=True, analysis_checker=checker)
+    )
+    key = _cache_key(identity)
+    directory = root / "entries" / key
+    with (root / "locks" / f"{key}.lock").open("a+") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        try:
+            manifest = json.loads((directory / "manifest.json").read_text())
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            manifest = None
+        if (
+            isinstance(manifest, dict)
+            and manifest.get("cache_key") == key
+            and manifest.get("identity") == identity
+        ):
+            return
+        _write_cached(root, directory, key, identity, payload, source)
+
+
 def compile_module_cached(
     source: Any,
     *,
@@ -234,12 +277,14 @@ def compile_module_cached(
     A stored entry is written only after the spec verified and the module
     rendered, so a hit serves a spec that already passed both.  On a miss
     `verify` precedes emission, whose own host-ABI check precedes the native
-    frontend's emission failure.
+    frontend's emission failure.  A miss for an analysis checker also stores
+    the other checker's entry, rendered from the same emission.
     """
 
     funcs = source_kernels(source)
+    source_identity = generated_source_identity(funcs)
     identity = _compile_identity(
-        generated_source_identity(funcs),
+        source_identity,
         kind=artifact_kind(analysis_capable=analysis_capable, analysis_checker=analysis_checker),
     )
     key = _cache_key(identity)
@@ -258,20 +303,18 @@ def compile_module_cached(
         if cached is not None:
             return cached
 
+        sibling = _SIBLING_CHECKER.get(analysis_checker) if analysis_capable else None
         compiled = compile_native_module(
             funcs,
             analysis_capable=analysis_capable,
             analysis_checker=analysis_checker,
+            **({} if sibling is None else {"sibling_checker": sibling}),
         )
         spec = native_module_spec(funcs, compiled[0], compiled[1], compiled[2], render_script=False)
         verify(spec)
         generated = render_native_module(compiled, spec)
-        _write_cached(
-            root,
-            directory,
-            key,
-            identity,
-            json.dumps(spec.to_manifest(), sort_keys=True, separators=(",", ":")),
-            generated,
-        )
+        payload = json.dumps(spec.to_manifest(), sort_keys=True, separators=(",", ":"))
+        _write_cached(root, directory, key, identity, payload, generated)
+        if sibling is not None and compiled[5] is not None:
+            _write_sibling_cached(root, source_identity, sibling, payload, compiled[5])
     return spec, generated

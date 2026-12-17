@@ -465,6 +465,10 @@ fn compile_module(
         return Err(Error::new(VALUE_ERROR, "missing split_thresholds flag").into());
     };
     let split_thresholds = emit::scaffold::SplitThresholds::parse(split_thresholds.try_into()?)?;
+    // The other analysis checker, whose module is rendered from the same emission.
+    let sibling_checker = flag_str("sibling_checker")?
+        .map(|value| value.as_str().to_owned())
+        .filter(|value| !value.is_empty());
     let request = emit::module::ModuleRequest {
         analysis_capable: flag_bool("analysis_capable")?,
         analysis_checker,
@@ -475,10 +479,19 @@ fn compile_module(
     let context = analyze::Ctx::new(&schema)?;
     let plans = analyze_kernels(&context, &funcs)?;
     let mut emitted: Option<std::string::String> = None;
+    let mut sibling: Option<std::string::String> = None;
     let mut failure: Option<Any> = None;
     if plans.iter().all(|plan| plan.supported) {
-        match emit::module::emit_rust_module(&context, &plans, &request) {
-            Ok(source) => emitted = Some(source),
+        match emit::module::emit_rust_modules(
+            &context,
+            &plans,
+            &request,
+            sibling_checker.as_deref(),
+        ) {
+            Ok((source, sibling_source)) => {
+                emitted = Some(source);
+                sibling = sibling_source;
+            }
             Err(error) => failure = Some(payload_value(failure_payload(error)?)),
         }
     }
@@ -487,6 +500,9 @@ fn compile_module(
     result.push(String::from(host_abi::facts_json(&contract).as_str()).into());
     result.push(template.into());
     result.push(failure.unwrap_or_else(|| Option::<String>::None.into()));
+    if sibling_checker.is_some() {
+        result.push(sibling.map(|source| String::from(source.as_str())).into());
+    }
     Ok(Array::from_vec(result))
 }
 
