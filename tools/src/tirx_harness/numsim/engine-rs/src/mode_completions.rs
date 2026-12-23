@@ -137,37 +137,54 @@ impl<M: EngineMode> ModeCompletionSource<M> {
 
     /// Apply the published deferred actions, sequentially per cluster and —
     /// when the launch runs several workers — concurrently across clusters.
-    /// Different clusters' completions only meet in the mode state through
-    /// its own per-cluster and per-allocation locks, so they are independent.
     fn pump_deferred_actions(
         &self,
         actions: Vec<MbarrierCompletionAction>,
     ) -> Result<CompletionProgress, SynchronizationError> {
+        self.pump_by_cluster(
+            actions,
+            |action| self.deferred_action_is_published(action),
+            |action| self.deferred_action_cluster(action),
+            |action| self.apply_deferred_action(action),
+        )
+    }
+
+    /// Apply the published actions in discovery order within each cluster and,
+    /// when the launch runs several workers, concurrently across clusters.
+    /// Different clusters' completions only meet in the mode state through
+    /// its own per-cluster and per-allocation locks, so they are independent.
+    fn pump_by_cluster<A: Sync>(
+        &self,
+        actions: Vec<A>,
+        is_published: impl Fn(&A) -> bool,
+        cluster_of: impl Fn(&A) -> usize,
+        apply: impl Fn(&A) -> Result<CompletionProgress, SynchronizationError> + Sync,
+    ) -> Result<CompletionProgress, SynchronizationError> {
         let mut progress = CompletionProgress::default();
         if self.parallelism <= 1 || actions.len() <= 1 {
             for action in &actions {
-                if !self.deferred_action_is_published(action) {
+                if !is_published(action) {
                     continue;
                 }
-                add_progress(&mut progress, self.apply_deferred_action(action)?);
+                add_progress(&mut progress, apply(action)?);
             }
             return Ok(progress);
         }
-        let mut partitions: std::collections::BTreeMap<usize, Vec<MbarrierCompletionAction>> =
+        let mut partitions: std::collections::BTreeMap<usize, Vec<A>> =
             std::collections::BTreeMap::new();
         for action in actions {
-            if !self.deferred_action_is_published(&action) {
+            if !is_published(&action) {
                 continue;
             }
             partitions
-                .entry(self.deferred_action_cluster(&action))
+                .entry(cluster_of(&action))
                 .or_default()
                 .push(action);
         }
         if partitions.len() <= 1 {
             for actions in partitions.into_values() {
                 for action in &actions {
-                    add_progress(&mut progress, self.apply_deferred_action(action)?);
+                    add_progress(&mut progress, apply(action)?);
                 }
             }
             return Ok(progress);
@@ -184,10 +201,11 @@ impl<M: EngineMode> ModeCompletionSource<M> {
         let results: Vec<Result<CompletionProgress, SynchronizationError>> =
             std::thread::scope(|scope| {
                 let handles = (0..thread_count)
-                    .map(|_| {
+                    .map(|thread_id| {
                         let partitions = &partitions;
                         let next_partition = &next_partition;
-                        scope.spawn(move || {
+                        let apply = &apply;
+                        let work = move || {
                             let mut progress = CompletionProgress::default();
                             loop {
                                 let index = next_partition
@@ -196,14 +214,14 @@ impl<M: EngineMode> ModeCompletionSource<M> {
                                     break;
                                 };
                                 for action in actions {
-                                    add_progress(
-                                        &mut progress,
-                                        self.apply_deferred_action(action)?,
-                                    );
+                                    add_progress(&mut progress, apply(action)?);
                                 }
                             }
                             Ok(progress)
-                        })
+                        };
+                        crate::executor::native_worker_builder(format!("completion-{thread_id}"))
+                            .spawn_scoped(scope, work)
+                            .expect("failed to spawn a completion thread")
                     })
                     .collect::<Vec<_>>();
                 handles
@@ -232,74 +250,87 @@ impl<M: EngineMode> ModeCompletionSource<M> {
         }
     }
 
+    /// Apply the published async-group milestones. A milestone changes its
+    /// issuing warp's group queue, that warp's cluster in the mode state and,
+    /// under the transaction stripes, global memory; the milestones of one
+    /// group share a warp and so keep their order.
     fn pump_async_groups(&self) -> Result<CompletionProgress, SynchronizationError> {
         let actions = {
             let _profile = ProfileTimer::new(ProfileKind::CompletionAsyncDiscovery);
             self.async_groups.pending_completion_actions()
         };
+        self.pump_by_cluster(
+            actions,
+            |action| self.publications.async_group_is_published(action.id()),
+            |action| {
+                self.topology
+                    .cluster_id_for_warp(action.group_id().global_warp_id())
+                    .unwrap_or(0)
+            },
+            |action| self.apply_async_group_action(action),
+        )
+    }
+
+    fn apply_async_group_action(
+        &self,
+        action: &crate::AsyncGroupCompletionAction,
+    ) -> Result<CompletionProgress, SynchronizationError> {
         let group_error =
             |error: EngineError| SynchronizationError::CompletionSourceOperationFailed {
                 source_name: self.async_groups.source_name(),
                 details: error.to_string(),
             };
-        let mut progress = CompletionProgress::default();
-        for action in actions {
-            if !self.publications.async_group_is_published(action.id()) {
-                continue;
-            }
-            let accesses = || {
-                action
-                    .members()
+        let accesses = || {
+            action
+                .members()
+                .iter()
+                .flat_map(|member| match action.milestone() {
+                    crate::AsyncGroupMilestone::SourceReadComplete => member.source_accesses(),
+                    crate::AsyncGroupMilestone::FullComplete => member.destination_accesses(),
+                })
+        };
+        let participates = M::USES_GLOBAL_MEMORY_TRANSACTION
+            && accesses().any(|batch| batch.descriptor().space().has_read_from_versions());
+        let _profile =
+            participates.then(|| ProfileTimer::new(ProfileKind::RaceGlobalTransactionCompletion));
+        let spans = if participates {
+            crate::physical_access::global_batch_spans(accesses())
+        } else {
+            Vec::new()
+        };
+        let _transaction = begin_global_memory_transaction::<M>(
+            self.mode_state.as_ref(),
+            participates,
+            crate::physical_access::global_transaction_exclusive(accesses()),
+            &spans,
+        )
+        .map_err(group_error)?;
+        M::before_completion(
+            self.mode_state.as_ref(),
+            CompletionActionEffect::AsyncGroup(action),
+        )
+        .map_err(group_error)?;
+        let outcome = {
+            let _profile = ProfileTimer::new(ProfileKind::CompletionAsyncApply);
+            self.async_groups
+                .apply_completion_action_detailed_with_outcome(action, |outcome| {
+                    M::after_completion(
+                        self.mode_state.as_ref(),
+                        CompletionEffect::AsyncGroup(outcome),
+                    )
+                })
+                .map_err(group_error)?
+        };
+        if outcome.action().milestone() == crate::AsyncGroupMilestone::FullComplete {
+            self.publications.publish_physical(
+                outcome
+                    .action()
+                    .physical_actions()
                     .iter()
-                    .flat_map(|member| match action.milestone() {
-                        crate::AsyncGroupMilestone::SourceReadComplete => member.source_accesses(),
-                        crate::AsyncGroupMilestone::FullComplete => member.destination_accesses(),
-                    })
-            };
-            let participates = M::USES_GLOBAL_MEMORY_TRANSACTION
-                && accesses().any(|batch| batch.descriptor().space().has_read_from_versions());
-            let _profile = participates
-                .then(|| ProfileTimer::new(ProfileKind::RaceGlobalTransactionCompletion));
-            let spans = if participates {
-                crate::physical_access::global_batch_spans(accesses())
-            } else {
-                Vec::new()
-            };
-            let _transaction = begin_global_memory_transaction::<M>(
-                self.mode_state.as_ref(),
-                participates,
-                crate::physical_access::global_transaction_exclusive(accesses()),
-                &spans,
-            )
-            .map_err(group_error)?;
-            M::before_completion(
-                self.mode_state.as_ref(),
-                CompletionActionEffect::AsyncGroup(&action),
-            )
-            .map_err(group_error)?;
-            let outcome = {
-                let _profile = ProfileTimer::new(ProfileKind::CompletionAsyncApply);
-                self.async_groups
-                    .apply_completion_action_detailed_with_outcome(&action, |outcome| {
-                        M::after_completion(
-                            self.mode_state.as_ref(),
-                            CompletionEffect::AsyncGroup(outcome),
-                        )
-                    })
-                    .map_err(group_error)?
-            };
-            if outcome.action().milestone() == crate::AsyncGroupMilestone::FullComplete {
-                self.publications.publish_physical(
-                    outcome
-                        .action()
-                        .physical_actions()
-                        .iter()
-                        .map(|action| action.id()),
-                );
-            }
-            add_progress(&mut progress, outcome.progress());
+                    .map(|action| action.id()),
+            );
         }
-        Ok(progress)
+        Ok(outcome.progress())
     }
 }
 
@@ -405,8 +436,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        AsyncGroupHub, LaunchTopology, NumSimMode, PhysicalBarrierHub, PhysicalBarrierId,
-        SetmaxnregHub,
+        AsyncGroupDomain, AsyncGroupHub, LaunchTopology, NumSimMode, PhysicalBarrierHub,
+        PhysicalBarrierId, SetmaxnregHub,
     };
 
     #[test]
@@ -443,5 +474,49 @@ mod tests {
 
         assert!(source.pump().unwrap().made_progress());
         assert_eq!(watch.as_mut().poll(&mut context), Poll::Ready(()));
+    }
+
+    #[test]
+    fn async_groups_complete_alike_on_one_thread_and_across_clusters() {
+        let topology = LaunchTopology::new(5, 2, 2).unwrap();
+        let completed = [1, 4].map(|parallelism| {
+            let physical = PhysicalMemory::new(topology);
+            let groups = Arc::new(AsyncGroupHub::new(topology));
+            let publications = Arc::new(CompletionPublicationRegistry::default());
+            for context in topology.warp_contexts() {
+                let mask = context.active_mask();
+                for _ in 0..3 {
+                    for domain in [AsyncGroupDomain::CpAsync, AsyncGroupDomain::Bulk] {
+                        groups.issue(&context, domain, mask).unwrap();
+                        groups.commit(&context, domain, mask).unwrap();
+                    }
+                }
+            }
+            let source = ModeCompletionSource::<NumSimMode>::new(
+                Arc::new(DeferredPayloadHub::new(Arc::new(PhysicalBarrierHub::new()))),
+                Arc::clone(&groups),
+                Arc::new(SetmaxnregHub::new(topology)),
+                Arc::clone(&publications),
+                physical,
+                Arc::new(()),
+                topology,
+                parallelism,
+            );
+            // Nothing is published yet, so nothing may complete.
+            assert!(!source.pump().unwrap().made_progress());
+            let mut completed = 0;
+            loop {
+                publications.publish_async_groups(groups.pending_completion_action_ids());
+                let progress = source.pump().unwrap();
+                if !progress.made_progress() {
+                    break;
+                }
+                completed += progress.completed_operations;
+            }
+            source.validate_quiescent().unwrap();
+            completed
+        });
+        assert_ne!(completed[0], 0);
+        assert_eq!(completed[0], completed[1]);
     }
 }
