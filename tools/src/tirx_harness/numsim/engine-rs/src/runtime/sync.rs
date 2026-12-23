@@ -1650,6 +1650,17 @@ fn validate_mbarrier_arrive_address_space(
     Ok(())
 }
 
+/// The phase that a `phaseParity` operand of `mbarrier.{test,try}_wait` names.
+///
+/// PTX ISA: "the 32-bit unsigned integer operand phaseParity, whose integer
+/// parity denotes either the current phase or the immediately preceding phase".
+/// Only bit 0 counts, so a running phase number is as valid as 0 or 1, and a
+/// negative source value stands for its 32-bit pattern. Every wait resolves its
+/// operand here; the barrier models behind it only ever see 0 or 1.
+const fn mbarrier_phase_parity(phase: i64) -> u64 {
+    (phase & 1) as u64
+}
+
 pub fn plan_physical_mbarrier_wait(
     context: &WarpContext,
     pointer: &PhysicalPtr,
@@ -1660,8 +1671,7 @@ pub fn plan_physical_mbarrier_wait(
         return Ok(None);
     }
     let barrier_id = pointer.resolve_shared_barrier_read(context, mask, None)?;
-    let requested_phase =
-        u64::try_from(phase).map_err(|_| EngineError::message("negative mbarrier phase"))?;
+    let requested_phase = mbarrier_phase_parity(phase);
     Ok(Some(PhysicalMbarrierWaitPlan {
         barrier_id,
         warp_id: context.global_warp_id(),
@@ -1681,8 +1691,7 @@ pub fn plan_physical_mbarrier_wait_lanes(
     let mut lane_varying_requests = None::<BTreeMap<(PhysicalBarrierId, u64), WarpMask>>;
     for lane in mask {
         let barrier_id = pointer.resolve_shared_barrier_read(context, one_lane(lane), None)?;
-        let requested_phase = u64::try_from(phases[lane])
-            .map_err(|_| EngineError::message("negative mbarrier phase"))?;
+        let requested_phase = mbarrier_phase_parity(phases[lane]);
         let request = (barrier_id, requested_phase);
         if let Some(requests) = lane_varying_requests.as_mut() {
             let wait_mask = requests.entry(request).or_insert(WarpMask::EMPTY);
@@ -1915,9 +1924,7 @@ async fn wait_physical_mbarrier_impl(
     let mut requests = BTreeSet::new();
     for lane in mask {
         let barrier = pointer.resolve_shared_barrier_read(context, one_lane(lane), None)?;
-        let phase = u64::try_from(phases[lane])
-            .map_err(|_| EngineError::message("negative mbarrier phase"))?;
-        requests.insert((barrier, phase));
+        requests.insert((barrier, mbarrier_phase_parity(phases[lane])));
     }
 
     let requests = requests.into_iter().collect::<Vec<_>>();
@@ -2033,6 +2040,37 @@ mod tests {
         plan.apply(&hub).unwrap();
         hub.arrive(plan.barrier_ids()[0], 0, 2).unwrap();
         hub.arrive(plan.barrier_ids()[1], 0, 2).unwrap();
+    }
+
+    #[test]
+    fn mbarrier_wait_phase_operand_counts_by_its_parity() {
+        let (_physical, context, pointer) = shared_pointer(WarpValue::splat(0_i64));
+        let mask = WarpMask::from_lanes([0, 1]).unwrap();
+        for (phase, parity) in [
+            (0, 0),
+            (1, 1),
+            (2, 0),
+            (3, 1),
+            (-1, 1),
+            (-2, 0),
+            (i64::from(u32::MAX), 1),
+            (i64::from(u32::MAX) - 1, 0),
+            (i64::MAX, 1),
+            (i64::MIN, 0),
+        ] {
+            let plan = plan_physical_mbarrier_wait(&context, &pointer, mask, phase)
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.requested_phase(), parity, "operand {phase}");
+            // Lanes that name one phase with different operands wait together.
+            let phases = WarpValue::from_fn(|lane| if lane == 0 { phase } else { parity as i64 });
+            let plans =
+                plan_physical_mbarrier_wait_lanes(&context, &pointer, mask, &phases).unwrap();
+            let plans = plans.as_slice();
+            assert_eq!(plans.len(), 1, "operand {phase}");
+            assert_eq!(plans[0].plan(), plan);
+            assert_eq!(plans[0].wait_mask(), mask);
+        }
     }
 
     #[test]
