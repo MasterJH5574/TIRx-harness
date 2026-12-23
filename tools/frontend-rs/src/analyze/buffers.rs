@@ -22,6 +22,8 @@ pub struct BufferBindings {
     /// `(buffer, data)` in declaration order.
     pub declarations: Vec<(Var, Expr)>,
     storage_keys: RefCell<IdMap<ObjectRef>>,
+    /// The last declaration of each buffer.
+    last: IdMap<usize>,
 }
 
 impl BufferBindings {
@@ -35,7 +37,12 @@ impl BufferBindings {
                 declarations.push((tensor, data));
             }
         }
+        let mut last = IdMap::default();
+        for (at, (tensor, _)) in declarations.iter().enumerate() {
+            last.set(buffer_ref(tensor), at);
+        }
         Ok(Self {
+            last,
             declarations,
             storage_keys: RefCell::new(IdMap::default()),
         })
@@ -43,11 +50,9 @@ impl BufferBindings {
 
     /// The last declaration wins.
     pub fn declared_data(&self, buffer: &Var) -> Option<Expr> {
-        self.declarations
-            .iter()
-            .rev()
-            .find(|(candidate, _)| same(candidate, buffer))
-            .map(|(_, data)| data.clone())
+        self.last
+            .get(&buffer_ref(buffer))
+            .map(|at| self.declarations[*at].1.clone())
     }
 
     /// Typed allocation root (a buffer `Var`) or external pointer expression.

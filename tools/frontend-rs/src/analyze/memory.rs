@@ -13,7 +13,7 @@ use super::buffers::{BufferBindings};
 use super::topology::{is_launch_entry, launch_values};
 use super::layout::{expr_any, int_any, op_binary, Extent, LayoutInfo};
 use super::shapes::{map_from_pairs, structural_equal, Scalar, ShapeExpressionContext};
-use super::util::{as_buffer, buffer_name, buffer_ref, buffer_scope, int_imm, oref, prim_expr, same, scalar_bind, tensor_var, unsupported, AResult, IdSet, TensorVarExt};
+use super::util::{as_buffer, buffer_name, buffer_ref, buffer_scope, int_imm, oref, prim_expr, same, scalar_bind, tensor_var, unsupported, AResult, IdMap, IdSet, TensorVarExt};
 use super::Ctx;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -87,14 +87,14 @@ impl BufferPlan {
 pub struct MemoryPlan {
     pub backings: Vec<BackingPlan>,
     pub buffers: Vec<BufferPlan>,
+    /// The first plan of each buffer.
+    index: IdMap<usize>,
 }
 
 impl MemoryPlan {
     pub fn resolve(&self, buffer: &Var) -> AResult<&BufferPlan> {
-        for candidate in &self.buffers {
-            if same(&candidate.buffer, buffer) {
-                return Ok(candidate);
-            }
+        if let Some(at) = self.index.get(&buffer_ref(buffer)) {
+            return Ok(&self.buffers[*at]);
         }
         unsupported(format!(
             "buffer:{}:has no declared physical view",
@@ -290,6 +290,10 @@ pub(in crate::analyze) fn build_memory_plan(
             }
         }
     }
+    let mut builder_index: IdMap<usize> = IdMap::default();
+    for (at, builder) in builders.iter().enumerate() {
+        builder_index.insert(builder.key.clone(), at);
+    }
     for statement in statements {
         let Some((buffer, decl)) = tensor_decl(statement)? else {
             continue;
@@ -319,9 +323,10 @@ pub(in crate::analyze) fn build_memory_plan(
             }
         }
         let key = buffer_bindings.storage_key(&buffer)?;
-        let position = match builders.iter().position(|item| same(&item.key, &key)) {
+        let position = match builder_index.get(&key).copied() {
             Some(position) => position,
             None => {
+                builder_index.insert(key.clone(), builders.len());
                 builders.push(BackingBuilder {
                     key,
                     parameter: None,
@@ -600,8 +605,13 @@ pub(in crate::analyze) fn build_memory_plan(
         });
     }
 
+    let mut index = IdMap::default();
+    for (at, plan) in buffer_plans.iter().enumerate() {
+        index.insert(buffer_ref(&plan.buffer), at);
+    }
     Ok(MemoryPlan {
         backings: backing_plans,
         buffers: buffer_plans,
+        index,
     })
 }
