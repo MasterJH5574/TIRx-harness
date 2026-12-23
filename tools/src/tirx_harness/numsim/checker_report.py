@@ -216,6 +216,15 @@ class RaceReport(NativeCheckerReport):
     checker_name = "racecheck"
     valid_verdicts = frozenset({"clean", "review", "incomplete", "error"})
 
+    @property
+    def same_value_writes(self) -> list[dict[str, Any]]:
+        """Unordered writes that stored equal bytes on these inputs.
+
+        They are no part of the verdict. They say something about other inputs
+        only as far as these can tell the written values apart.
+        """
+        return list(self.native_payload.get("same_value_writes", ()))
+
     def _collect_findings(self) -> list[Finding]:
         if self._findings_cache is not None:
             return list(self._findings_cache)
@@ -334,6 +343,7 @@ class RaceReport(NativeCheckerReport):
                 scope += "; global accesses execute but are not race-classified"
             lines.append(scope)
         lines.append(f"native phase {phase_label}: {access_count} semantic memory access(es)")
+        lines.extend(f"[NOTE] {write['message']}" for write in self.same_value_writes)
         return "\n".join(lines).rstrip()
 
 

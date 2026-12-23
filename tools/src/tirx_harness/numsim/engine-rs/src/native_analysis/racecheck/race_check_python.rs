@@ -1,5 +1,6 @@
 //! Checker-owned Python payload serialization for native Racecheck.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,34 +31,67 @@ use pyo3::types::{PyDict, PyList};
 
 const SAME_THREAD_REGISTER_DEPENDENCY_PTX_URL: &str = "https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-memory-consistency-model-canonical-sync-patterns-reg-dependency-same-thread";
 
-/// Verify a source-derived seed, rebuilding invocation memory before a retry.
-/// The closure's true arm must include every bound global allocation.
+thread_local! {
+    // The generated entrypoint hands its closure straight to
+    // `run_native_race_check_phase` on this thread.
+    static KEEP_SUPERSEDED_READS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run a phase until its answer is complete, rebuilding invocation memory
+/// before each retry: once more when the source-derived seed missed a written
+/// allocation, and once more when unordered writes of the same value were let
+/// past where a read may have been dropped, now keeping every read (see
+/// `same_value`). The closure's true arm must include every bound global
+/// allocation.
 pub fn with_complete_global_write_seed(
     py: Python<'_>,
     mut run: impl FnMut(bool) -> PyResult<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let first = run(false)?;
-    let mut missed = false;
-    for reason in first.bind(py).get_item("incomplete")?.try_iter()? {
+    let mut result = run(false)?;
+    let mut full_seed = false;
+    for reason in result.bind(py).get_item("incomplete")?.try_iter()? {
         if reason?.get_item("reason")?.extract::<String>()? == "global_write_seed_incomplete" {
-            missed = true;
+            full_seed = true;
             break;
         }
     }
-    if !missed {
-        return Ok(first);
+    if full_seed {
+        // Exactly one retry: an incomplete full seed remains an incomplete result.
+        let retried = run(true)?;
+        add_timing(py, &retried, &result)?;
+        retried.bind(py).get_item("stats")?.set_item("global_write_seed_replays", 1_u32)?;
+        result = retried;
     }
-    // Exactly one retry: an incomplete full seed remains an incomplete result.
-    let result = run(true)?;
+    let payload = result.bind(py);
+    let mut dropped_read = false;
+    for write in payload.get_item("same_value_writes")?.try_iter()? {
+        dropped_read |= write?.get_item("dropped_read")?.extract::<bool>()?;
+    }
+    if !dropped_read || payload.get_item("verdict")?.extract::<String>()? == "error" {
+        return Ok(result);
+    }
+    KEEP_SUPERSEDED_READS.set(true);
+    let confirmed = run(full_seed);
+    KEEP_SUPERSEDED_READS.set(false);
+    let confirmed = confirmed?;
+    add_timing(py, &confirmed, &result)?;
+    let stats = confirmed.bind(py).get_item("stats")?;
+    stats.set_item("same_value_replays", 1_u32)?;
+    if full_seed {
+        stats.set_item("global_write_seed_replays", 1_u32)?;
+    }
+    Ok(confirmed)
+}
+
+fn add_timing(py: Python<'_>, result: &Py<PyAny>, earlier: &Py<PyAny>) -> PyResult<()> {
     let timing = result.bind(py).get_item("timing")?.cast_into::<PyDict>()?;
-    for (key, value) in first.bind(py).get_item("timing")?.cast_into::<PyDict>()?.iter() {
+    for (key, value) in earlier.bind(py).get_item("timing")?.cast_into::<PyDict>()?.iter() {
         let total = value.extract::<u64>()?.saturating_add(
             timing.get_item(&key)?.expect("same timing schema").extract::<u64>()?,
         );
         timing.set_item(key, total)?;
     }
-    result.bind(py).get_item("stats")?.set_item("global_write_seed_replays", 1_u32)?;
-    Ok(result)
+    Ok(())
 }
 
 /// Execute and serialize one direct online-vector-clock Racecheck phase.
@@ -96,6 +130,7 @@ where
         )
     };
     mode_state.set_global_memory_model_enabled(global_memory_model_enabled);
+    mode_state.set_keep_superseded_reads(KEEP_SUPERSEDED_READS.get());
     mode_state.set_launch_warps(selection.selected_warp_ids(topology));
     let mode_state = Arc::new(mode_state);
     // Keep one arena reference past the launch so the generated caller's own
@@ -249,6 +284,7 @@ pub fn build_native_race_check_phase_result(
         .filter(|_| !partial_domain_setmaxnreg_deadlock);
     output.set_item("findings", findings_to_py(py, &result)?)?;
     output.set_item("advisories", advisories_to_py(py, &result)?)?;
+    output.set_item("same_value_writes", same_value_writes_to_py(py, &result)?)?;
     output.set_item(
         "sync",
         sync_result_to_py(
@@ -341,6 +377,33 @@ fn findings_to_py<'py>(py: Python<'py>, result: &RaceCheckResult) -> PyResult<Bo
         findings.append(declared_word_bypass_to_py(py, diagnostic)?)?;
     }
     Ok(findings)
+}
+
+/// Unordered writes of equal bytes, one entry per pair of source instructions.
+fn same_value_writes_to_py<'py>(
+    py: Python<'py>,
+    result: &RaceCheckResult,
+) -> PyResult<Bound<'py, PyList>> {
+    let writes = PyList::empty(py);
+    for write in result.same_value_writes() {
+        let example = write.example();
+        let value = PyDict::new(py);
+        value.set_item("comparisons", write.comparisons())?;
+        value.set_item("dropped_read", write.dropped_read())?;
+        value.set_item(
+            "ordering_failure",
+            physical_race_ordering_failure_name(example.ordering_failure()),
+        )?;
+        value.set_item("prior", witness_to_py(py, example.prior())?)?;
+        value.set_item("current", witness_to_py(py, example.current())?)?;
+        value.set_item("overlap", span_to_py(py, example.overlap())?)?;
+        value.set_item(
+            "message",
+            format!("{example}; the two writes store the same value"),
+        )?;
+        writes.append(value)?;
+    }
+    Ok(writes)
 }
 
 fn declared_word_bypass_to_py<'py>(
@@ -512,6 +575,9 @@ fn finding_to_py<'py>(
             physical_race_proxy_domain_name(current_domain),
         )?;
         value.set_item("proxy_bridge", details)?;
+    }
+    if finding.values_differ() {
+        value.set_item("written_values", "different")?;
     }
     value.set_item("prior", witness_to_py(py, finding.prior())?)?;
     value.set_item("current", witness_to_py(py, finding.current())?)?;

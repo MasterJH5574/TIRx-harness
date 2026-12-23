@@ -1024,7 +1024,7 @@ where
     let operation =
         warp.begin_optional_pointer_operation(context, site.get(), OperationKind::Store, &pointer)?;
     let physical = warp.kernel().physical();
-    warp.physical_pointer_access(
+    warp.physical_pointer_access_storing(
         operation.as_ref(),
         OperationKind::Store,
         &pointer,
@@ -1034,6 +1034,7 @@ where
         false,
         false,
         semantics,
+        Some(&|lane: usize, bytes: &mut [u8]| encoded.inner()[lane].encode_le_into(bytes)),
         || {
             raw_store_physical_ptr_warp::<T::Storage>(
                 physical,
@@ -1593,13 +1594,13 @@ where
     let operation =
         warp.begin_optional_operation(context, site.get(), OperationKind::Store, false)?;
     let physical = warp.kernel().physical().clone();
+    let encoded = values
+        .iter()
+        .cloned()
+        .map(T::encode_warp)
+        .collect::<Vec<_>>();
+    let encoded = encoded.iter().map(R::inner).collect::<Vec<_>>();
     let numeric_effect = || {
-        let encoded = values
-            .iter()
-            .cloned()
-            .map(T::encode_warp)
-            .collect::<Vec<_>>();
-        let encoded = encoded.iter().map(R::inner).collect::<Vec<_>>();
         raw_store_vector_physical_ptr_warp::<T::Storage>(
             &physical,
             &context,
@@ -1611,7 +1612,7 @@ where
         )
     };
     if SINKS == 0 && !semantics.order().is_strong() {
-        warp.physical_pointer_access(
+        warp.physical_pointer_access_storing(
             operation.as_ref(),
             OperationKind::Store,
             &pointer,
@@ -1621,6 +1622,11 @@ where
             false,
             false,
             semantics,
+            Some(&|lane: usize, bytes: &mut [u8]| {
+                for (value, bytes) in encoded.iter().zip(bytes.chunks_exact_mut(T::Storage::BYTE_LEN)) {
+                    value[lane].encode_le_into(bytes);
+                }
+            }),
             numeric_effect,
         )?;
     } else {

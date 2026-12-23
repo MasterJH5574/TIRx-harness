@@ -1995,6 +1995,36 @@ impl GlobalMemory {
         .bytes)
     }
 
+    /// Copy a bounded region for analysis when every byte of it is
+    /// initialized; `false` otherwise. Records no uninitialized read.
+    pub(crate) fn peek_initialized_bytes_into(
+        &self,
+        view: &BufferView,
+        byte_offset: usize,
+        target: &mut [u8],
+    ) -> Result<bool, MemoryError> {
+        let allocation = self.allocation_for_view(view)?;
+        let absolute = resolve_access(view, allocation.byte_len(), byte_offset, target.len())?;
+        if allocation.is_owner_private() {
+            return allocation.with_private(view.allocation, |data| {
+                let initialized = private_range_fully_valid(data, absolute, target.len());
+                if initialized {
+                    target.copy_from_slice(&data.bytes[absolute..absolute + target.len()]);
+                }
+                initialized
+            });
+        }
+        Ok(stable_snapshot_into(
+            allocation
+                .shared()
+                .expect("non-private allocation has shared backing"),
+            absolute,
+            target,
+            SnapshotValidity::RequireInitialized,
+        )
+        .is_none())
+    }
+
     /// Read a bounded region into caller-owned storage, replacing invalid
     /// bytes with zero without changing their initialization state.
     pub fn read_bytes_zero_filled_into(

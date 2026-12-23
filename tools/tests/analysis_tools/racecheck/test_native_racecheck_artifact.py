@@ -183,7 +183,7 @@ def native_racecheck_cross_cluster_global_waw(output: T.Tensor((1,), "int32")):
     T.device_entry(launch=T.cuda.LaunchConfig(grid=2, block=32))
     lane = T.cuda.lane_id()
     if lane == 0:
-        output[0] = 1
+        output[0] = T.cuda.block_idx("x") + 1
 
 
 @T.function
@@ -191,7 +191,7 @@ def native_racecheck_same_cluster_global_waw(output: T.Tensor((1,), "int32")):
     T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
     lane = T.cuda.lane_id()
     if lane == 0:
-        output[0] = 1
+        output[0] = T.cuda.warp_id() + 1
 
 
 @T.function
