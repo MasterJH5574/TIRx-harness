@@ -29,7 +29,6 @@ from .transpiler.source_map import (
 )
 
 NativeChecker = Literal["synccheck", "racecheck"]
-_NATIVE_ANALYSIS_DEFAULT_GENERATED_OPT_LEVEL = 3
 
 
 @dataclass(frozen=True)
@@ -890,7 +889,7 @@ def transpile_native_checker_artifact(
     return transpile(
         func,
         cache_dir=cache_dir,
-        _default_generated_opt_level=_NATIVE_ANALYSIS_DEFAULT_GENERATED_OPT_LEVEL,
+        _default_generated_opt_level=None,
         _analysis_checker=checker,
     )
 

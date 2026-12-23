@@ -229,7 +229,33 @@ def test_analysis_o0_profile_uses_the_shared_debug_partition(checker, monkeypatc
         "codegen_units": 32,
         "rustc_threads": 8,
         "lto": "off",
+        "target_cpu": "native",
     }
+
+
+@pytest.mark.parametrize("checker", (None, "synccheck", "racecheck"))
+def test_opt_level_keeps_the_same_engine_build(checker, monkeypatch, tmp_path):
+    _mock_build_environment(monkeypatch, tmp_path)
+    monkeypatch.delenv(build._GENERATED_OPT_LEVEL_ENV, raising=False)
+    monkeypatch.setattr(build, "generated_source_identity", lambda _source: "source-identity")
+    monkeypatch.setattr(build, "_codegen_fingerprint", lambda: "codegen-fingerprint")
+
+    fast, optimized = (
+        build.prepare_generated_artifact(
+            no_op_kernel,
+            cache_dir=tmp_path / "artifacts",
+            analysis_capable=checker is not None,
+            analysis_checker=checker,
+            default_opt_level=level,
+        )
+        for level in (0, 3)
+    )
+
+    assert fast.key != optimized.key
+    assert fast.target_dir == optimized.target_dir
+    assert build._dependency_key(fast.build_identity) == build._dependency_key(
+        optimized.build_identity
+    )
 
 
 def test_analysis_checker_requires_analysis_capable_codegen():
