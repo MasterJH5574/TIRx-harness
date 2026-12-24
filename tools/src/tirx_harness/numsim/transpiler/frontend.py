@@ -132,6 +132,9 @@ class PrimFuncSpec:
     # statically placed shared-memory view, so a report can name the view
     # nearest to a stray shared address and the line that declares it.
     shared_views: tuple[tuple[str, int, int, int | None], ...] = ()
+    # (op id, position in `shared_views`) of each operation given the address of
+    # an element of one of those views.
+    shared_accesses: tuple[tuple[int, int], ...] = ()
 
     def to_manifest(self, *, include_source_spans: bool = True) -> dict[str, Any]:
         manifest = {
@@ -152,6 +155,8 @@ class PrimFuncSpec:
         }
         if self.shared_views:
             manifest["shared_views"] = [list(view) for view in self.shared_views]
+        if self.shared_accesses:
+            manifest["shared_accesses"] = [list(access) for access in self.shared_accesses]
         return manifest
 
 
@@ -244,6 +249,9 @@ def _primfunc_spec_from_manifest(kernel: dict[str, Any]) -> PrimFuncSpec:
         shared_views=tuple(
             (str(name), int(offset), int(length), None if op_id is None else int(op_id))
             for name, offset, length, op_id in kernel.get("shared_views", ())
+        ),
+        shared_accesses=tuple(
+            (int(op_id), int(view)) for op_id, view in kernel.get("shared_accesses", ())
         ),
         **_derived_manifest_fields(source_map),
     )

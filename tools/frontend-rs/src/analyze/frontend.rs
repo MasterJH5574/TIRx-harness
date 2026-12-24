@@ -27,6 +27,7 @@ use super::vector::{
     classify_contiguous_ramp, classify_vector_buffer_load, classify_vector_extract,
 };
 use super::Ctx;
+use crate::decode::pointers::{pointer_call, PointerCall};
 use crate::emit::raw_tma::TensorMapParameter;
 
 const RAW_TENSOR_MAP_REGISTRY_REQUIREMENT: &str = "raw_tensor_map_registry";
@@ -251,9 +252,12 @@ pub fn analyze_primfunc(ctx: &Ctx, func: &Function) -> AResult<KernelPlan> {
         &tensor_map_facts.parameter_indices,
     );
     let supported = unsupported_items.is_empty();
-    let shared_views = match memory_plan.as_ref() {
-        Some(plan) => shared_view_entries(plan, &statements, &nodes)?,
-        None => Vec::new(),
+    let (shared_views, shared_accesses) = match memory_plan.as_ref() {
+        Some(plan) => {
+            let (tensors, views) = shared_view_entries(plan, &statements, &nodes)?;
+            (views, shared_access_entries(&tensors, &nodes)?)
+        }
+        None => Default::default(),
     };
     // Source identities and call names live together in the source map.
     let mut manifest_fields = vec![
@@ -278,6 +282,9 @@ pub fn analyze_primfunc(ctx: &Ctx, func: &Function) -> AResult<KernelPlan> {
     ];
     if !shared_views.is_empty() {
         manifest_fields.push(("shared_views", Json::Array(shared_views)));
+    }
+    if !shared_accesses.is_empty() {
+        manifest_fields.push(("shared_accesses", Json::Array(shared_accesses)));
     }
     let manifest = json_object(manifest_fields);
     let mut plan = KernelPlan {
@@ -326,12 +333,13 @@ pub fn analyze_primfunc(ctx: &Ctx, func: &Function) -> AResult<KernelPlan> {
 /// placed shared-memory view, at the virtual offsets the generated module gives
 /// its shared backings (each aligned to its alignment and at least 16 bytes, in
 /// plan order), so a report can name the view nearest to a stray shared address
-/// and, through the source map, the kernel line that declares it.
+/// and, through the source map, the kernel line that declares it. The tensors of
+/// the views come first, in the same order.
 fn shared_view_entries(
     plan: &MemoryPlan,
     statements: &[Stmt],
     nodes: &[ObjectRef],
-) -> AResult<Vec<Json>> {
+) -> AResult<(Vec<Var>, Vec<Json>)> {
     let mut declarations: Vec<(Var, Json)> = Vec::new();
     // The first position of each node.
     let mut positions = std::collections::HashMap::new();
@@ -378,14 +386,66 @@ fn shared_view_entries(
                 .rev()
                 .find(|(tensor, _)| super::util::same(tensor, &buffer.buffer))
                 .map_or(Json::Null, |(_, op_id)| op_id.clone());
-            Some(Json::Array(vec![
+            let entry = Json::Array(vec![
                 Json::String(buffer.name.clone()),
                 Json::from(base + buffer.layout.elem_offset * buffer.layout.itemsize),
                 Json::from(bytes),
                 op_id,
-            ]))
+            ]);
+            Some((buffer.buffer.clone(), entry))
         })
-        .collect())
+        .unzip())
+}
+
+/// `[op id, view position]` of every call given the address of an element of
+/// exactly one of `views`. A plain load or store checks its index itself; an
+/// access through a pointer can reach another array, and a report needs the
+/// indexed one to say so.
+fn shared_access_entries(views: &[Var], nodes: &[ObjectRef]) -> AResult<Vec<Json>> {
+    let mut entries = Vec::new();
+    if views.is_empty() {
+        return Ok(entries);
+    }
+    let positions: std::collections::HashMap<_, _> = views
+        .iter()
+        .enumerate()
+        .map(|(at, view)| (super::util::ident(view), at))
+        .collect();
+    for (op_id, node) in nodes.iter().enumerate() {
+        let Some(call) = node.downcast_ref::<CallObj>() else {
+            continue;
+        };
+        if !matches!(pointer_call(call)?, PointerCall::Opaque) {
+            continue;
+        }
+        let mut indexed = Vec::new();
+        for operand in call.args.iter() {
+            if let Some(tensor) = addressed_tensor(oref(operand))? {
+                indexed.extend(positions.get(&super::util::ident(&tensor)).copied());
+            }
+        }
+        indexed.dedup();
+        if let [view] = indexed[..] {
+            entries.push(Json::Array(vec![Json::from(op_id), Json::from(view)]));
+        }
+    }
+    Ok(entries)
+}
+
+/// The tensor whose element address `operand` is, through pointer casts.
+fn addressed_tensor(mut operand: ObjectRef) -> AResult<Option<Var>> {
+    while let Some(call) = operand.downcast_ref::<CallObj>() {
+        operand = match pointer_call(call)? {
+            PointerCall::Address(element) => {
+                return Ok(element
+                    .downcast_ref::<TensorLoadObj>()
+                    .and_then(|load| as_buffer(&oref(load.source.clone()))));
+            }
+            PointerCall::Forward(inner) => inner,
+            PointerCall::Select(..) | PointerCall::Opaque => return Ok(None),
+        };
+    }
+    Ok(None)
 }
 
 /// What the walk over one kernel's nodes records.

@@ -458,6 +458,7 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
         visit(details)
         _name_nearest_shared_view(details, module.spec.kernels, _payload_phase_index(payload))
         _name_matrix_row_lanes(details)
+        _name_index_outside_view(details, module.spec.kernels)
 
     anchors = {
         kernel_index: _kernel_source_anchor(kernel_index, kernel)
@@ -507,24 +508,83 @@ def _name_nearest_shared_view(details: dict[str, Any], kernels: Any, default_ind
     ]
     if not views:
         return
-    named = []
-    for name, op_id in views:
-        declaration = (
-            kernel.source_map[op_id]
-            if isinstance(op_id, int) and 0 <= op_id < len(kernel.source_map)
-            else None
-        )
-        leaves = flatten_source_span(declaration.span if declaration is not None else None)
-        where = (
-            f" (declared at {leaves[0].source_name.rsplit('/', 1)[-1]}:{leaves[0].line})"
-            if leaves
-            else ""
-        )
-        named.append(f"`{name}`{where}")
+    named = [_shared_view_name(kernel, name, op_id) for name, op_id in views]
     details["message"] = (
         f"{message[: match.start()]}the nearest declared view is "
         f"{' or '.join(dict.fromkeys(named))} at bytes [{start}, {end}){message[match.end():]}"
     )
+
+
+def _shared_view_name(kernel: Any, name: str, op_id: int | None, *, by_line: bool = False) -> str:
+    """The view's name and declaration line, or with ``by_line`` the line alone."""
+
+    declaration = (
+        kernel.source_map[op_id]
+        if isinstance(op_id, int) and 0 <= op_id < len(kernel.source_map)
+        else None
+    )
+    leaves = flatten_source_span(declaration.span if declaration is not None else None)
+    if not leaves:
+        return f"`{name}`"
+    place = f"declared at {leaves[0].source_name.rsplit('/', 1)[-1]}:{leaves[0].line}"
+    return f"the array {place}" if by_line else f"`{name}` ({place})"
+
+
+def _name_index_outside_view(details: dict[str, Any], kernels: Any) -> None:
+    """Say when a racing access is outside the shared array that it indexes.
+
+    Such an access reaches another array, so the race is between operations on
+    two arrays. The finding itself shows only byte ranges.
+    """
+
+    overlap = details.get("overlap")
+    if details.get("kind") != "data_race" or not isinstance(overlap, dict):
+        return
+    start, end = overlap["byte_offset"], overlap["byte_end"]
+    indexed = {}
+    for key in ("prior", "current"):
+        access = details.get(key)
+        if not isinstance(access, dict) or access.get("space") != "shared":
+            return
+        operation = access.get("operation") or {}
+        kernel_index = operation.get("kernel_index")
+        if not isinstance(kernel_index, int) or not 0 <= kernel_index < len(kernels):
+            return
+        kernel = kernels[kernel_index]
+        views = getattr(kernel, "shared_views", ())
+        position = dict(getattr(kernel, "shared_accesses", ())).get(operation.get("source_op_id"))
+        indexed[key] = (kernel, views, None if position is None else views[position])
+
+    def holds(view: Any) -> bool:
+        return view[1] <= start and end <= view[1] + view[2]
+
+    for key, other in (("prior", "current"), ("current", "prior")):
+        kernel, views, view = indexed[key]
+        if view is None or not (end <= view[1] or view[1] + view[2] <= start):
+            continue
+        name, offset, length, op_id = view
+        access = details[key]
+        access["indexed_view"] = {"name": name, "byte_offset": offset, "byte_len": length}
+        # Views can overlap: prefer the one that the other access indexes.
+        other_kernel, _, other_view = indexed[other]
+        if other_kernel is kernel and other_view is not None and holds(other_view):
+            holder = other_view
+        else:
+            holder = min(filter(holds, views), key=lambda each: each[2], default=None)
+        # `smem_pool` gives all its arrays one name; their lines differ.
+        by_line = holder is not None and holder[0] == name
+        indexes = _shared_view_name(kernel, name, op_id, by_line=by_line)
+        lies_in = "in no declared array"
+        if holder is not None:
+            lies_in = f"in {_shared_view_name(kernel, holder[0], holder[3], by_line=by_line)}"
+        if isinstance(details.get("message"), str):
+            details["message"] += (
+                f"; the {access.get('access_kind')} by warp "
+                f"{access['operation'].get('global_warp_id')} lane {access.get('lane')} indexes "
+                f"{indexes}, which is bytes "
+                f"[{offset}, {offset + length}), but bytes [{start}, {end}) are outside it, "
+                f"{lies_in}"
+            )
 
 
 _MATRIX_SHAPE = re.compile(r'"(m8n8|m8n16|m16n16|m16n8)", "x([124])", "(trans)?"')
