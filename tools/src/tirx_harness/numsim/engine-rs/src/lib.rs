@@ -41,6 +41,9 @@ mod race_check_python;
 #[cfg(any(test, feature = "racecheck"))]
 #[path = "native_analysis/racecheck/race_shadow.rs"]
 mod race_shadow;
+#[cfg(any(test, feature = "racecheck"))]
+#[path = "native_analysis/racecheck/same_value.rs"]
+mod same_value;
 mod resolved_transition;
 mod runtime;
 mod scalar;

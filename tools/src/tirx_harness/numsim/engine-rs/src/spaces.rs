@@ -498,6 +498,26 @@ impl SharedMemory {
         Ok(())
     }
 
+    /// The bytes `requester`'s CTA holds at `byte_offset` of `allocation`, for
+    /// analysis; see [`GlobalMemory::peek_initialized_bytes_into`].
+    pub(crate) fn peek_cta_bytes_into(
+        &self,
+        requester: CtaId,
+        allocation: &SharedAllocation,
+        byte_offset: usize,
+        target: &mut [u8],
+    ) -> Result<bool, AddressSpaceError> {
+        validate_cta(self.topology, requester)?;
+        validate_owner(
+            allocation.allocation,
+            allocation.owner,
+            PhysicalOwner::Cta(requester),
+        )?;
+        Ok(self
+            .bytes
+            .peek_initialized_bytes_into(&allocation.raw, byte_offset, target)?)
+    }
+
     pub fn read_cta_bytes_zero_filled_into(
         &self,
         requester: CtaId,

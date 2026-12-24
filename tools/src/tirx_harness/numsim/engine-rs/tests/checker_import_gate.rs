@@ -73,6 +73,11 @@ const ALLOWED_MODULE_PATHS: &[ModuleAllowance] = &[
         &[],
     ),
     allow(
+        "same_value",
+        "checker-owned: src/native_analysis/racecheck/same_value.rs",
+        &[],
+    ),
+    allow(
         "transactional_interval_map",
         "checker-owned: src/native_analysis/racecheck/transactional_interval_map.rs",
         &[],
@@ -112,10 +117,13 @@ const ALLOWED_MODULE_PATHS: &[ModuleAllowance] = &[
     allow(
         "physical_access",
         "RESIDUAL: racecheck's compact shadow needs the compact batch \
-         representation, not only the delivered PhysicalAccessBatch",
+         representation, not only the delivered PhysicalAccessBatch, and the \
+         written values it carries to tell equal writes from different ones",
         &[
             "CompactPhysicalAccessBatch",
             "ProxyMemoryDomain",
+            "ValueRelation",
+            "WrittenValues",
             "coalesce_physical_access_batches",
         ],
     ),
@@ -223,6 +231,7 @@ const SHARED_VOCABULARY: &[&str] = &[
     "SetmaxnregAction",
     "SetmaxnregResource",
     "setmaxnreg_default_register_count",
+    "StaticOpId",
     "TMEM_COLUMN_CAPACITY",
     "TcgenLifecycleAction",
     "WARP_SIZE",

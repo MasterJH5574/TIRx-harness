@@ -1074,6 +1074,41 @@ fn resolved_runtime_span(
     })
 }
 
+/// Copy the bytes `span` holds now, `span` being what `lane` resolved in
+/// `buffer`; `false` when they cannot be told: uninitialized bytes, or memory
+/// other than global and the CTA's own shared memory.
+pub(crate) fn peek_resolved_bytes(
+    physical: &PhysicalMemory,
+    context: &WarpContext,
+    buffer: &RuntimeBuffer,
+    lane: usize,
+    span: PhysicalByteSpan,
+    target: &mut [u8],
+) -> Result<bool, EngineError> {
+    match peel_runtime_buffer_wrappers(buffer, lane, ViewAccess::Address)? {
+        RuntimeBuffer::Global(view) => {
+            let Some(byte_offset) = span.byte_offset().checked_sub(view.byte_offset()) else {
+                return Ok(false);
+            };
+            Ok(physical
+                .global()
+                .peek_initialized_bytes_into(view, byte_offset, target)?)
+        }
+        RuntimeBuffer::Shared { allocations, .. } => {
+            let allocation = allocations
+                .get(context.global_cta_id())
+                .ok_or_else(|| EngineError::message("shared-memory CTA allocation is missing"))?;
+            Ok(physical.shared().peek_cta_bytes_into(
+                CtaId::from_context(*context),
+                allocation,
+                span.byte_offset(),
+                target,
+            )?)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub fn read_runtime_bytes(
     physical: &PhysicalMemory,
     context: &WarpContext,

@@ -3,7 +3,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use crate::{AllocationId, DynamicOpId, LaunchTopology, OperationContext, WARP_SIZE};
+use crate::{AllocationId, DynamicOpId, LaunchTopology, OperationContext, WarpMask, WARP_SIZE};
 
 /// Stable physical state space for one analysis-visible memory access.
 ///
@@ -1017,6 +1017,73 @@ impl IntoIterator for PhysicalAccessLanes {
     }
 }
 
+/// The bytes one plain store writes, lane by lane, little-endian.
+pub(crate) type StoredBytes<'a> = &'a dyn Fn(usize, &mut [u8]);
+
+/// The widest store whose bytes are compared (`st.b256`-sized vectors).
+pub(crate) const MAX_COMPARED_STORE_BYTES: usize = 32;
+
+/// What is known of the bytes one instruction stores, taken before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WrittenValues {
+    /// Lanes whose target bytes were all initialized, so they were compared.
+    compared: WarpMask,
+    /// Compared lanes that store what the memory already holds.
+    unchanged: WarpMask,
+    /// The lowest lane with the same address and the same bytes.
+    groups: [u8; WARP_SIZE],
+    /// Two lanes store different bytes to one address.
+    lanes_differ: bool,
+}
+
+impl WrittenValues {
+    pub(crate) fn new(
+        compared: WarpMask,
+        unchanged: WarpMask,
+        groups: [u8; WARP_SIZE],
+        lanes_differ: bool,
+    ) -> Self {
+        Self {
+            compared,
+            unchanged,
+            groups,
+            lanes_differ,
+        }
+    }
+
+    /// `lane`'s store against an earlier write whose bytes the memory holds.
+    pub(crate) fn against_memory(&self, lane: usize) -> ValueRelation {
+        if !self.compared.contains(lane) {
+            ValueRelation::Unknown
+        } else if self.unchanged.contains(lane) {
+            ValueRelation::Same
+        } else {
+            ValueRelation::Different
+        }
+    }
+
+    /// Two lanes of this instruction that store to one address.
+    pub(crate) fn between_lanes(&self, left: usize, right: usize) -> ValueRelation {
+        if self.groups[left] == self.groups[right] {
+            ValueRelation::Same
+        } else {
+            ValueRelation::Different
+        }
+    }
+
+    pub(crate) const fn lanes_differ(&self) -> bool {
+        self.lanes_differ
+    }
+}
+
+/// What is known of the bytes two unordered writes store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueRelation {
+    Unknown,
+    Same,
+    Different,
+}
+
 /// Engine-private, allocation-free view of an ordinary one-span-per-lane access.
 ///
 /// Native analysis summary modes consume this only after every active lane has
@@ -1030,6 +1097,7 @@ pub(crate) struct CompactPhysicalAccessBatch<'a> {
     logical_buffer: Option<&'a str>,
     atomic_return_sync_relevant: bool,
     lane_spans: &'a [Option<PhysicalByteSpan>; WARP_SIZE],
+    written_values: Option<WrittenValues>,
 }
 
 impl<'a> CompactPhysicalAccessBatch<'a> {
@@ -1054,7 +1122,17 @@ impl<'a> CompactPhysicalAccessBatch<'a> {
             logical_buffer,
             atomic_return_sync_relevant,
             lane_spans,
+            written_values: None,
         }
+    }
+
+    pub(crate) fn set_written_values(&mut self, values: Option<WrittenValues>) {
+        self.written_values = values;
+    }
+
+    /// What is known of the bytes this store writes; `None` when nothing is.
+    pub(crate) const fn written_values(&self) -> Option<WrittenValues> {
+        self.written_values
     }
 
     pub(crate) const fn operation(&self) -> &OperationContext {
@@ -1124,6 +1202,8 @@ pub struct PhysicalAccessBatch {
     /// is the whole of the wait's happens-before edge. Every other access
     /// stays content-blind, so nothing else pays for this.
     declared_values: Option<Arc<[u64]>>,
+    /// See [`CompactPhysicalAccessBatch::written_values`].
+    written_values: Option<WrittenValues>,
 }
 
 impl PhysicalAccessBatch {
@@ -1184,6 +1264,7 @@ impl PhysicalAccessBatch {
             transfer_siblings: 0,
             transfer_unit_bytes: 0,
             declared_values: None,
+            written_values: None,
         })
     }
 
@@ -1360,6 +1441,7 @@ impl PhysicalAccessBatch {
             transfer_siblings: 0,
             transfer_unit_bytes: 0,
             declared_values: None,
+            written_values: None,
         })
     }
 
@@ -1414,6 +1496,7 @@ impl PhysicalAccessBatch {
             transfer_siblings: 0,
             transfer_unit_bytes: 0,
             declared_values: None,
+            written_values: None,
         })
     }
 
@@ -1467,6 +1550,7 @@ impl PhysicalAccessBatch {
             transfer_siblings: 0,
             transfer_unit_bytes: 0,
             declared_values: None,
+            written_values: None,
         })
     }
 
@@ -1474,6 +1558,14 @@ impl PhysicalAccessBatch {
     ///
     /// Physical race detection remains allocation-based; this identity is
     /// additive evidence for value-provenance advisories across pool aliases.
+    pub(crate) fn set_written_values(&mut self, values: Option<WrittenValues>) {
+        self.written_values = values;
+    }
+
+    pub(crate) const fn written_values(&self) -> Option<WrittenValues> {
+        self.written_values
+    }
+
     pub fn with_logical_buffer(mut self, logical_buffer: impl Into<Arc<str>>) -> Self {
         self.logical_buffer = Some(logical_buffer.into());
         self
@@ -1686,6 +1778,7 @@ impl PhysicalAccessBatchUnion {
             transfer_siblings: 0,
             transfer_unit_bytes: 0,
             declared_values: None,
+            written_values: None,
         })
     }
 }

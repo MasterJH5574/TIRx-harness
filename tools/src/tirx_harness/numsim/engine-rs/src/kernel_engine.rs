@@ -11,7 +11,9 @@ use crate::engine_mode::{
     begin_global_memory_transaction,
 };
 use crate::memory::ReadSource;
-use crate::physical_access::ProxyMemoryDomain;
+use crate::physical_access::{
+    ProxyMemoryDomain, StoredBytes, WrittenValues, MAX_COMPARED_STORE_BYTES,
+};
 use crate::runtime::sync::plan_internal_warpgroup_sync;
 use crate::runtime::tensor_map::{RawTmaReductionOp, RawTmaS2gTransferPlan};
 use crate::runtime::DeclaredWordWaitPlan;
@@ -19,7 +21,7 @@ use crate::runtime::{
     copy_physical_ptr_bytes, element_byte_offset, execute_async_copy_element_at_lane,
     execute_async_copy_element_batch_in_write_session, execute_raw_bulk_copy_g2s,
     execute_raw_bulk_copy_s2s, initialize_physical_mbarriers, load_scalar_warp,
-    load_scalar_warp_at_byte_offsets, load_scalar_warp_with_source,
+    load_scalar_warp_at_byte_offsets, load_scalar_warp_with_source, peek_resolved_bytes,
     plan_async_copy_element_at_lane_accesses,
     plan_cluster_barrier_arrive, plan_cluster_barrier_wait, plan_cp_async_mbarrier_arrive,
     plan_cp_async_physical_ptr_lane_accesses, plan_named_barrier_arrive,
@@ -1683,7 +1685,7 @@ impl<M: EngineMode> WarpEngine<M> {
         mask: WarpMask,
     ) -> Result<(), EngineError> {
         let physical = self.kernel.physical();
-        self.runtime_named_physical_access(
+        self.runtime_named_physical_access_with_offsets(
             operation,
             OperationKind::Store,
             byte_width,
@@ -1691,8 +1693,11 @@ impl<M: EngineMode> WarpEngine<M> {
             logical_buffer,
             buffer,
             indices,
+            None,
             mask,
             false,
+            (byte_width == T::BYTE_LEN)
+                .then_some(&|lane: usize, bytes: &mut [u8]| values[lane].encode_le_into(bytes)),
             &mut || {
                 store_scalar_warp::<T>(physical, &numeric_context, buffer, indices, values, mask)
             },
@@ -1733,6 +1738,7 @@ impl<M: EngineMode> WarpEngine<M> {
             Some(&byte_offsets),
             mask,
             validation_only,
+            None,
             &mut || {
                 load_scalar_warp_at_byte_offsets::<T>(
                     physical,
@@ -1988,6 +1994,7 @@ impl<M: EngineMode> WarpEngine<M> {
             indices,
             None,
             mask,
+            None,
             numeric_effect,
         )
     }
@@ -2018,6 +2025,7 @@ impl<M: EngineMode> WarpEngine<M> {
             None,
             mask,
             validation_only,
+            None,
             numeric_effect,
         )
     }
@@ -2035,6 +2043,7 @@ impl<M: EngineMode> WarpEngine<M> {
         byte_offsets: Option<&WarpValue<usize>>,
         mask: WarpMask,
         validation_only: bool,
+        stored: Option<StoredBytes<'_>>,
         numeric_effect: &mut dyn FnMut() -> Result<R, EngineError>,
     ) -> Result<R, EngineError> {
         if validation_only && operation.is_none() {
@@ -2100,8 +2109,74 @@ impl<M: EngineMode> WarpEngine<M> {
             indices,
             byte_offsets,
             mask,
+            stored,
             || numeric_effect(),
         )
+    }
+
+    /// Compare the bytes a plain store is about to write with what its
+    /// addresses hold, and its lanes with each other; `None` when the mode does
+    /// not ask or the bytes are not known.
+    ///
+    /// The caller holds the bytes exclusively until the store is recorded, so
+    /// what the memory holds is what the last recorded write left there.
+    fn written_values(
+        &self,
+        descriptor: PhysicalAccessDescriptor,
+        buffer: &RuntimeBuffer,
+        mask: WarpMask,
+        span: impl Fn(usize) -> Option<crate::PhysicalByteSpan>,
+        stored: StoredBytes<'_>,
+    ) -> Option<WrittenValues> {
+        let width = descriptor.width().bytes();
+        if !M::compares_written_values(self.kernel.mode_state())
+            || descriptor.kind() != PhysicalAccessKind::Write
+            || descriptor.memory_semantics() != MemoryAccessSemantics::plain()
+            || !descriptor.space().has_read_from_versions()
+            || width > MAX_COMPARED_STORE_BYTES
+        {
+            return None;
+        }
+        let mut bytes = [[0_u8; MAX_COMPARED_STORE_BYTES]; crate::WARP_SIZE];
+        let (mut compared, mut unchanged) = (0_u32, 0_u32);
+        let mut groups = [0_u8; crate::WARP_SIZE];
+        let mut lanes_differ = false;
+        let mut held = [0_u8; MAX_COMPARED_STORE_BYTES];
+        for lane in mask {
+            let lane_span = span(lane)?;
+            let written = &mut bytes[lane][..width];
+            stored(lane, written);
+            let held = &mut held[..width];
+            if peek_resolved_bytes(
+                self.kernel.physical(),
+                &self.context,
+                buffer,
+                lane,
+                lane_span,
+                held,
+            )
+            .unwrap_or(false)
+            {
+                compared |= 1 << lane;
+                unchanged |= u32::from(*held == *written) << lane;
+            }
+            groups[lane] = lane as u8;
+            for earlier in mask.iter().take_while(|&earlier| earlier < lane) {
+                if span(earlier) == Some(lane_span) {
+                    if bytes[earlier][..width] == bytes[lane][..width] {
+                        groups[lane] = groups[earlier];
+                        break;
+                    }
+                    lanes_differ = true;
+                }
+            }
+        }
+        Some(WrittenValues::new(
+            WarpMask::from_bits(compared),
+            WarpMask::from_bits(unchanged),
+            groups,
+            lanes_differ,
+        ))
     }
 
     /// Execute the summary-only native-analysis path without materializing an
@@ -2115,6 +2190,7 @@ impl<M: EngineMode> WarpEngine<M> {
         atomic_return_sync_relevant: bool,
         global_access_prelinearized: bool,
         mask: WarpMask,
+        stored: Option<(&RuntimeBuffer, StoredBytes<'_>)>,
         mut resolve_lane: impl FnMut(usize) -> Result<crate::PhysicalByteSpan, EngineError>,
         numeric_effect: impl FnOnce() -> Result<R, EngineError>,
     ) -> Result<R, EngineError> {
@@ -2133,7 +2209,7 @@ impl<M: EngineMode> WarpEngine<M> {
             }
             lane_spans[lane] = Some(span);
         }
-        let batch = crate::physical_access::CompactPhysicalAccessBatch::new(
+        let mut batch = crate::physical_access::CompactPhysicalAccessBatch::new(
             operation,
             descriptor,
             logical_buffer,
@@ -2160,11 +2236,16 @@ impl<M: EngineMode> WarpEngine<M> {
         let _transaction = begin_global_memory_transaction::<M>(
             self.kernel.mode_state(),
             participates_in_global_memory,
+            // A write holds its bytes from the comparison below through the
+            // shadow update: another writer between them would leave a value
+            // this one never saw.
             descriptor.memory_semantics() != MemoryAccessSemantics::plain()
-                || (descriptor.space() == PhysicalAccessSpace::Shared
-                    && descriptor.kind().writes()),
+                || descriptor.kind().writes(),
             &transaction_spans,
         )?;
+        batch.set_written_values(stored.and_then(|(buffer, stored)| {
+            self.written_values(descriptor, buffer, mask, |lane| lane_spans[lane], stored)
+        }));
         let apply_after_numeric =
             M::applies_compact_physical_access_after_numeric(self.kernel.mode_state(), descriptor);
         if !apply_after_numeric {
@@ -2189,6 +2270,7 @@ impl<M: EngineMode> WarpEngine<M> {
         indices: &WarpValue<i64>,
         byte_offsets: Option<&WarpValue<usize>>,
         mask: WarpMask,
+        stored: Option<StoredBytes<'_>>,
         numeric_effect: impl FnOnce() -> Result<R, EngineError>,
     ) -> Result<R, EngineError> {
         let expected_kind = match descriptor.kind() {
@@ -2263,6 +2345,7 @@ impl<M: EngineMode> WarpEngine<M> {
                 false,
                 false,
                 mask,
+                stored.map(|stored| (buffer, stored)),
                 |lane| {
                     let byte_offset = match byte_offsets {
                         Some(byte_offsets) => byte_offsets[lane],
@@ -2336,7 +2419,6 @@ impl<M: EngineMode> WarpEngine<M> {
         if let Some(logical_buffer) = logical_buffer {
             batch = batch.with_logical_buffer(logical_buffer);
         }
-        let effect = OperationEffect::PhysicalAccess(&batch);
         let participates_in_global_memory = descriptor.space().has_read_from_versions();
         let _profile = participates_in_global_memory
             .then(|| ProfileTimer::new(ProfileKind::RaceGlobalTransactionPhysical));
@@ -2349,11 +2431,21 @@ impl<M: EngineMode> WarpEngine<M> {
         let _transaction = begin_global_memory_transaction::<M>(
             self.kernel.mode_state(),
             participates_in_global_memory,
+            // A write holds its bytes from the comparison below through the
+            // shadow update: another writer between them would leave a value
+            // this one never saw.
             descriptor.memory_semantics() != MemoryAccessSemantics::plain()
-                || (descriptor.space() == PhysicalAccessSpace::Shared
-                    && descriptor.kind().writes()),
+                || descriptor.kind().writes(),
             &transaction_spans,
         )?;
+        batch.set_written_values(stored.and_then(|stored| {
+            let mut lane_spans = [None; crate::WARP_SIZE];
+            for access in batch.lanes() {
+                lane_spans[access.provenance().lane()] = access.footprint().spans().first().copied();
+            }
+            self.written_values(descriptor, buffer, mask, |lane| lane_spans[lane], stored)
+        }));
+        let effect = OperationEffect::PhysicalAccess(&batch);
         M::before_effect(self.kernel.mode_state(), operation, effect)?;
         let result = numeric_effect().map_err(|error| {
             self.physical_access_error_context(error, Some(operation), logical_buffer)
@@ -2502,6 +2594,7 @@ impl<M: EngineMode> WarpEngine<M> {
                 false,
                 false,
                 mask,
+                None,
                 |lane| {
                     resolve_tmem_physical_access(
                         &self.context,
@@ -2587,6 +2680,38 @@ impl<M: EngineMode> WarpEngine<M> {
         semantics: MemoryAccessSemantics,
         numeric_effect: impl FnOnce() -> Result<R, EngineError>,
     ) -> Result<R, EngineError> {
+        self.physical_pointer_access_storing(
+            operation,
+            operation_kind,
+            pointer,
+            logical_buffer,
+            mask,
+            access_width,
+            atomic_return_sync_relevant,
+            atomic_coherent_load,
+            semantics,
+            None,
+            numeric_effect,
+        )
+    }
+
+    /// [`Self::physical_pointer_access`] of a store that can tell the
+    /// `access_width` bytes each lane writes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn physical_pointer_access_storing<R>(
+        &self,
+        operation: Option<&OperationContext>,
+        operation_kind: OperationKind,
+        pointer: &PhysicalPtr,
+        logical_buffer: Option<&str>,
+        mask: WarpMask,
+        access_width: usize,
+        atomic_return_sync_relevant: bool,
+        atomic_coherent_load: bool,
+        semantics: MemoryAccessSemantics,
+        stored: Option<StoredBytes<'_>>,
+        numeric_effect: impl FnOnce() -> Result<R, EngineError>,
+    ) -> Result<R, EngineError> {
         let observes_while_body = M::OBSERVES_OPERATIONS
             && self
                 .while_body_observations
@@ -2650,6 +2775,7 @@ impl<M: EngineMode> WarpEngine<M> {
             atomic_return_sync_relevant,
             false,
             semantics,
+            stored,
             numeric_effect,
         )?;
         if kind == PhysicalAccessKind::AtomicReadModifyWrite {
@@ -2693,6 +2819,7 @@ impl<M: EngineMode> WarpEngine<M> {
             atomic_return_sync_relevant,
             _reservation.is_some(),
             semantics,
+            None,
             numeric_effect,
         )?;
         self.complete_pointer_atomic_ordering(pointer, mask, access_width)?;
@@ -2811,6 +2938,7 @@ impl<M: EngineMode> WarpEngine<M> {
         atomic_return_sync_relevant: bool,
         global_access_prelinearized: bool,
         semantics: MemoryAccessSemantics,
+        stored: Option<StoredBytes<'_>>,
         numeric_effect: impl FnOnce() -> Result<R, EngineError>,
     ) -> Result<R, EngineError> {
         debug_assert!(
@@ -2931,6 +3059,7 @@ impl<M: EngineMode> WarpEngine<M> {
                 atomic_return_sync_relevant,
                 global_access_prelinearized,
                 mask,
+                stored.map(|stored| (pointer.buffer(), stored)),
                 |lane| {
                     let byte_offset = match kind {
                         PhysicalAccessKind::Read => {
@@ -3000,7 +3129,6 @@ impl<M: EngineMode> WarpEngine<M> {
         if let Some(logical_buffer) = logical_buffer {
             batch = batch.with_logical_buffer(logical_buffer);
         }
-        let effect = OperationEffect::PhysicalAccess(&batch);
         let participates_in_global_memory =
             descriptor.space().has_read_from_versions() && !global_access_prelinearized;
         let _profile = participates_in_global_memory
@@ -3014,11 +3142,21 @@ impl<M: EngineMode> WarpEngine<M> {
         let _transaction = begin_global_memory_transaction::<M>(
             self.kernel.mode_state(),
             participates_in_global_memory,
+            // A write holds its bytes from the comparison below through the
+            // shadow update: another writer between them would leave a value
+            // this one never saw.
             descriptor.memory_semantics() != MemoryAccessSemantics::plain()
-                || (descriptor.space() == PhysicalAccessSpace::Shared
-                    && descriptor.kind().writes()),
+                || descriptor.kind().writes(),
             &transaction_spans,
         )?;
+        batch.set_written_values(stored.and_then(|stored| {
+            let mut lane_spans = [None; crate::WARP_SIZE];
+            for access in batch.lanes() {
+                lane_spans[access.provenance().lane()] = access.footprint().spans().first().copied();
+            }
+            self.written_values(descriptor, pointer.buffer(), mask, |lane| lane_spans[lane], stored)
+        }));
+        let effect = OperationEffect::PhysicalAccess(&batch);
         M::before_effect(self.kernel.mode_state(), operation, effect)
             .map_err(|error| error.with_operation_context(operation))?;
         let result = numeric_effect().map_err(|error| error.with_operation_context(operation))?;
@@ -3453,9 +3591,9 @@ impl<M: EngineMode> WarpEngine<M> {
         let _transaction = begin_global_memory_transaction::<M>(
             self.kernel.mode_state(),
             participates_in_global_memory,
+            // Writers exclude each other: see `Self::written_values`.
             descriptor.memory_semantics() != MemoryAccessSemantics::plain()
-                || (descriptor.space() == PhysicalAccessSpace::Shared
-                    && descriptor.kind().writes()),
+                || descriptor.kind().writes(),
             &transaction_spans,
         )?;
         M::before_effect(self.kernel.mode_state(), operation, effect)
@@ -3517,7 +3655,7 @@ impl<M: EngineMode> WarpEngine<M> {
             self.kernel.mode_state(),
             participates_in_global_memory,
             batch.descriptor().memory_semantics() != MemoryAccessSemantics::plain()
-                || (space == PhysicalAccessSpace::Shared && kind.writes()),
+                || kind.writes(),
             &transaction_spans,
         )?;
         M::before_effect(self.kernel.mode_state(), operation, effect)

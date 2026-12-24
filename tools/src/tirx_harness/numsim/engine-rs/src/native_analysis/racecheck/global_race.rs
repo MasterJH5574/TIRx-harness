@@ -15,11 +15,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLoc
 use std::time::Instant;
 
 use crate::effect::TensorMapObservation;
-use crate::physical_access::CompactPhysicalAccessBatch;
+use crate::physical_access::{CompactPhysicalAccessBatch, ValueRelation, WrittenValues};
 use crate::race_shadow::{
     GroupJoinHasherBuilder, PhysicalRaceOrderingFailure, PhysicalRaceProxyDomain, SharedClockFrontier,
     SharedLaneFrontiers,
 };
+use crate::same_value::SameValueLog;
 use crate::transactional_interval_map::TransactionalIntervalMap;
 use crate::{
     AsyncGroupMilestone, AsyncTokenId, DynamicOpId, LaunchTopology, MemoryAccessSemantics,
@@ -3314,6 +3315,10 @@ type RecordRef = Arc<RecordedGlobalAccess>;
 struct GlobalAccess {
     recorded: RecordRef,
     clock: SparseLaneClock,
+    /// What is known of the bytes a plain store writes.
+    written_values: Option<WrittenValues>,
+    /// Keep the writer's own earlier read recorded (see `same_value`).
+    keep_superseded_reads: bool,
 }
 
 impl std::ops::Deref for GlobalAccess {
@@ -3696,17 +3701,24 @@ impl GlobalFrontiers {
         }
     }
 
-    fn remove(&mut self, actor: &GlobalFrontierActor) {
+    /// Remove the actor's access; whether there was one.
+    fn remove(&mut self, actor: &GlobalFrontierActor) -> bool {
         match self {
-            Self::Empty => {}
-            Self::One(current_actor, _) if current_actor == actor => *self = Self::Empty,
-            Self::One(_, _) => {}
+            Self::Empty => false,
+            Self::One(current_actor, _) if current_actor == actor => {
+                *self = Self::Empty;
+                true
+            }
+            Self::One(_, _) => false,
             Self::Many(accesses) => {
+                let before = accesses.len;
                 accesses.remove(actor);
+                let removed = accesses.len != before;
                 if accesses.len == 1 {
                     let (actor, access) = std::mem::take(accesses.as_mut()).into_single();
                     *self = Self::One(actor, access);
                 }
+                removed
             }
         }
     }
@@ -3754,6 +3766,8 @@ struct GlobalByteState {
     writers: GlobalFrontiers,
     readers: GlobalFrontiers,
     current_version: Option<Arc<GlobalVersion>>,
+    /// A write dropped its actor's own earlier read here (see `same_value`).
+    dropped_read: bool,
 }
 
 impl GlobalByteState {
@@ -3787,7 +3801,9 @@ impl GlobalByteState {
                 prepared.access.frontier_actor(),
                 prepared.access.recorded.clone(),
             );
-            self.readers.remove(&prepared.access.frontier_actor());
+            if !prepared.access.keep_superseded_reads {
+                self.dropped_read |= self.readers.remove(&prepared.access.frontier_actor());
+            }
             self.current_version = prepared.new_version.clone();
         }
     }
@@ -3979,29 +3995,31 @@ impl GlobalAllocationShadow {
 
     /// Visit the prior accesses recorded in `[lo, hi)` that may conflict
     /// with an access of `current_kind` over `span`, in place: nothing is
-    /// cloned out of the byte state.
+    /// cloned out of the byte state. Each comes with whether a read of its
+    /// bytes was dropped.
     fn for_each_candidate(
         &self,
         span: PhysicalByteSpan,
         lo: usize,
         hi: usize,
         current: &GlobalAccess,
-        visit: &mut impl FnMut(&RecordedGlobalAccess),
+        visit: &mut impl FnMut(&RecordedGlobalAccess, bool),
     ) {
         let mut cursor = lo;
         while cursor < hi {
             let (segment, next) = self.segment_until(cursor, hi);
             debug_assert!(next > cursor, "global candidate scan must advance");
             if let Some(segment) = segment {
+                let dropped_read = segment.state.dropped_read;
                 segment
                     .state
                     .writers
-                    .for_each_unordered_before(current, &mut *visit);
+                    .for_each_unordered_before(current, |prior| visit(prior, dropped_read));
                 if current.kind().writes() {
                     segment
                         .state
                         .readers
-                        .for_each_unordered_before(current, &mut *visit);
+                        .for_each_unordered_before(current, |prior| visit(prior, dropped_read));
                 }
             }
             cursor = next;
@@ -4015,7 +4033,7 @@ impl GlobalAllocationShadow {
             );
             if let Some(segment) = segment {
                 for prior in segment.overlapping_accesses(span) {
-                    visit(&prior);
+                    visit(&prior, false);
                 }
             }
             cursor = next;
@@ -4659,6 +4677,8 @@ impl GlobalReplayAccess {
                 self.unit_bytes,
             )),
             clock: clock,
+            written_values: None,
+            keep_superseded_reads: false,
         };
         let new_version = (version_id != 0).then(|| {
             let carrier = if access.unit_bytes == 0 {
@@ -5276,6 +5296,8 @@ pub(crate) struct GlobalRaceShared {
     // still right and only a stale "untracked" answer needs a refresh.
     tracked_generation: AtomicU64,
     findings: Mutex<FindingAggregate>,
+    /// Same-value writes of the launch, shared with the per-cluster shadows.
+    pub(crate) same_value: Arc<SameValueLog>,
     scope_diagnostics: Mutex<BTreeSet<GlobalScopeMismatchDiagnostic>>,
     /// Per declared word (allocation, byte offset), what the protocol wrote.
     declared_word_writes: Mutex<BTreeMap<(PhysicalAllocationId, usize), Vec<DeclaredWordWrite>>>,
@@ -6731,6 +6753,7 @@ impl GlobalRaceState {
             ));
         }
         let semantics = descriptor.memory_semantics();
+        let keep_superseded_reads = self.shared.same_value.keep_superseded_reads();
         if semantics.proxy() == MemoryProxy::Mmio {
             self.push_incomplete(RaceCheckIncompleteReason::GlobalMemoryModelUnsupported {
                 operation: batch.operation().id().clone(),
@@ -6880,6 +6903,8 @@ impl GlobalRaceState {
     0,
 )),
                     clock: event_clock.clone(),
+                    written_values: batch.written_values(),
+                    keep_superseded_reads,
                 };
                 let new_version = (descriptor.kind().writes()
                     && direct_write_requires_version(semantics))
@@ -7086,6 +7111,7 @@ impl GlobalRaceState {
                 .track_allocations(batch.lane_spans().map(|(_, span)| span.allocation()));
         }
         let semantics = descriptor.memory_semantics();
+        let keep_superseded_reads = self.shared.same_value.keep_superseded_reads();
         if semantics.proxy() == MemoryProxy::Mmio {
             self.push_incomplete(RaceCheckIncompleteReason::GlobalMemoryModelUnsupported {
                 operation: batch.operation().id().clone(),
@@ -7227,6 +7253,8 @@ impl GlobalRaceState {
     0,
 )),
                 clock: event_clock,
+                written_values: batch.written_values(),
+                keep_superseded_reads,
             };
             let new_version = (descriptor.kind().writes()
                 && direct_write_requires_version(semantics))
@@ -7394,6 +7422,8 @@ impl GlobalRaceState {
     0,
 )),
                             clock: event_clock,
+                            written_values: None,
+                            keep_superseded_reads: false,
                         },
                         new_version: None,
                     });
@@ -8208,6 +8238,11 @@ impl GlobalRaceState {
                                 unit_bytes,
                             )),
                             clock: clock.clone(),
+                            written_values: None,
+                            keep_superseded_reads: self
+                                .shared
+                                .same_value
+                                .keep_superseded_reads(),
                         };
                         let new_version = if let Some(version) = &shared_version {
                             Some(Arc::clone(version))
@@ -9572,8 +9607,8 @@ impl GlobalRaceState {
         let topology = self.topology;
         let shared = &self.shared;
         shadows.for_each_overlapping(current.space(), span, |shadow, lo, hi| {
-            shadow.for_each_candidate(span, lo, hi, current, &mut |prior| {
-                validate_recorded_pair_in(topology, shared, prior, current);
+            shadow.for_each_candidate(span, lo, hi, current, &mut |prior, dropped_read| {
+                validate_recorded_pair_in(topology, shared, prior, current, dropped_read);
             });
         });
     }
@@ -9591,6 +9626,7 @@ fn validate_recorded_pair_in(
     shared: &GlobalRaceShared,
     prior: &RecordedGlobalAccess,
     current: &GlobalAccess,
+    dropped_read: bool,
 ) {
     validate_pair_in(
         topology,
@@ -9599,6 +9635,8 @@ fn validate_recorded_pair_in(
         current,
         || event_happens_before(prior, current),
         || false,
+        || recorded_value_relation(prior, current),
+        dropped_read,
     );
 }
 
@@ -9617,7 +9655,53 @@ fn validate_batch_pair_in(
         current,
         || event_happens_before(prior, current) || event_happens_before(current, prior),
         || ordinary_event_happens_before(current, prior),
+        || batch_value_relation(prior, current),
+        // Each lane is also validated against the recorded accesses.
+        false,
     );
+}
+
+/// Whether two writes can be compared by value: plain stores of one byte
+/// range. A strong store also carries an order, which its value does not show,
+/// and an asynchronous copy may not have landed.
+fn plain_stores_of_one_span(prior: &RecordedGlobalAccess, current: &RecordedGlobalAccess) -> bool {
+    let plain_store = |access: &RecordedGlobalAccess| {
+        access.kind() == PhysicalAccessKind::Write
+            && access.space() == PhysicalAccessSpace::Global
+            && access.semantics == MemoryAccessSemantics::plain()
+            && access.frontier_lease.is_none()
+            && access.unit_bytes == 0
+    };
+    plain_store(prior) && plain_store(current) && prior.span() == current.span()
+}
+
+/// The bytes `current` stores against an earlier instruction's write. The
+/// memory holds that write's bytes: a write stays recorded until a later one
+/// is ordered after it, and an unordered later one stored the same bytes or
+/// was itself refused.
+fn recorded_value_relation(prior: &RecordedGlobalAccess, current: &GlobalAccess) -> ValueRelation {
+    match current.written_values {
+        Some(values)
+            if plain_stores_of_one_span(prior, current)
+                && prior.operation() != current.operation() =>
+        {
+            values.against_memory(current.lane())
+        }
+        _ => ValueRelation::Unknown,
+    }
+}
+
+/// The bytes two lanes of one instruction store.
+fn batch_value_relation(prior: &GlobalAccess, current: &GlobalAccess) -> ValueRelation {
+    match current.written_values {
+        Some(values)
+            if plain_stores_of_one_span(prior, current)
+                && prior.operation() == current.operation() =>
+        {
+            values.between_lanes(prior.lane(), current.lane())
+        }
+        _ => ValueRelation::Unknown,
+    }
 }
 
 /// A load: a read the generic proxy issued.
@@ -9643,6 +9727,8 @@ fn validate_pair_in(
     current: &GlobalAccess,
     ordered: impl FnOnce() -> bool,
     current_before_prior: impl FnOnce() -> bool,
+    value_relation: impl FnOnce() -> ValueRelation,
+    dropped_read: bool,
 ) {
     let same_fragmented_event = prior.same_frontier(current)
         && prior.operation() == current.operation()
@@ -9699,7 +9785,8 @@ fn validate_pair_in(
     // The failure classification does not depend on the spans either.
     let failure = global_ordering_failure(prior, current, current_before_prior());
     if prior.unit_bytes == 0 && current.unit_bytes == 0 {
-        validate_unordered_pair_in(topology, shared, prior, current, failure);
+        let values = value_relation();
+        validate_unordered_pair_in(topology, shared, prior, current, failure, values, dropped_read);
         return;
     }
     // A run's units tile its span, so the units that overlap the other side
@@ -9726,7 +9813,17 @@ fn validate_pair_in(
     };
     let prior_unit = prior.with_span(prior_span);
     let current_unit = current.with_span(current_span);
-    validate_unordered_pair_in(topology, shared, &prior_unit, &current_unit, failure);
+    // Only transfers have units.
+    let values = ValueRelation::Unknown;
+    validate_unordered_pair_in(
+        topology,
+        shared,
+        &prior_unit,
+        &current_unit,
+        failure,
+        values,
+        dropped_read,
+    );
 }
 
 /// The units of `run` (of `unit_bytes` each; `0` = one unit) that overlap
@@ -9758,6 +9855,8 @@ fn validate_unordered_pair_in(
     prior: &RecordedGlobalAccess,
     current: &RecordedGlobalAccess,
     ordering_failure: PhysicalRaceOrderingFailure,
+    values: ValueRelation,
+    dropped_read: bool,
 ) {
     // The same split `validate_pair_in` makes, and for the same reason: the
     // exemption speaks for accesses coherence totally orders, and a plain read
@@ -9774,7 +9873,12 @@ fn validate_unordered_pair_in(
         shared.insert_scope_diagnostic(scope_mismatch_diagnostic(topology, prior, current));
         return;
     }
-    shared.insert_finding(normalized_finding(prior, current, ordering_failure));
+    let pair = normalized_finding(prior, current, ordering_failure);
+    match values {
+        ValueRelation::Same => shared.same_value.note(pair, dropped_read),
+        ValueRelation::Different => shared.insert_finding(pair.with_values_differ(true)),
+        ValueRelation::Unknown => shared.insert_finding(pair),
+    }
 }
 
 impl GlobalRaceState {

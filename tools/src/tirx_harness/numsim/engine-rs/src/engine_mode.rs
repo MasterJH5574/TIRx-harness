@@ -312,6 +312,12 @@ pub(crate) trait EngineModeImpl: Send + Sync + 'static {
         ))
     }
 
+    /// Whether the mode compares the bytes of unordered writes, so a plain
+    /// store reports what it writes ([`crate::physical_access::WrittenValues`]).
+    fn compares_written_values(_state: &Self::LaunchState) -> bool {
+        false
+    }
+
     fn begin_cached_global_read(
         _state: &Self::LaunchState,
         _access: CachedGlobalReadAccess,

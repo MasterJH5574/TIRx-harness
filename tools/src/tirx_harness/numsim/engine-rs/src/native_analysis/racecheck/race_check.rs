@@ -25,6 +25,7 @@ use crate::race_shadow::{
 use crate::effect::{
     TcgenFenceKind, TcgenPipelineOperation, TcgenWorkIssue, TcgenWorkKind, TcgenWorkSet,
 };
+use crate::same_value::{SameValueLog, SameValueWrites};
 use crate::transactional_interval_map::TransactionalIntervalMap;
 use crate::{
     profile_count, AnalysisGapEffect, AnalysisGapKind,
@@ -281,6 +282,8 @@ pub struct RaceCheckResult {
     /// or a contributor to the verdict.
     undeclared_protocol_words: Box<[UndeclaredProtocolWordDiagnostic]>,
     advisories: Box<[AliasStaleReadAdvisory]>,
+    /// Unordered writes of equal bytes; no part of the verdict.
+    same_value_writes: Box<[SameValueWrites]>,
     access_count: usize,
     accesses_complete: bool,
     accesses: Box<[RaceCheckAccessRecord]>,
@@ -360,6 +363,10 @@ impl RaceCheckResult {
             declared_word_bypasses: declared_word_bypasses.into_boxed_slice(),
             undeclared_protocol_words: undeclared_protocol_words.into_boxed_slice(),
             advisories: advisories.into_boxed_slice(),
+            same_value_writes: results
+                .iter()
+                .flat_map(|result| result.same_value_writes.iter().cloned())
+                .collect(),
             access_count,
             accesses_complete,
             accesses: accesses.into_boxed_slice(),
@@ -394,6 +401,10 @@ impl RaceCheckResult {
 
     pub fn advisories(&self) -> &[AliasStaleReadAdvisory] {
         &self.advisories
+    }
+
+    pub fn same_value_writes(&self) -> &[SameValueWrites] {
+        &self.same_value_writes
     }
 
     pub const fn access_count(&self) -> usize {
@@ -589,6 +600,7 @@ struct LazyShardState {
     retain_accesses: bool,
     global_warp_base: usize,
     warp_count: usize,
+    same_value: Arc<SameValueLog>,
 }
 
 struct ShardStateGuard<'a>(MutexGuard<'a, Option<Box<RaceCheckState>>>);
@@ -613,6 +625,7 @@ impl LazyShardState {
         retain_accesses: bool,
         global_warp_base: usize,
         warp_count: usize,
+        same_value: Arc<SameValueLog>,
     ) -> Self {
         Self {
             state: Mutex::new(None),
@@ -620,6 +633,7 @@ impl LazyShardState {
             retain_accesses,
             global_warp_base,
             warp_count,
+            same_value,
         }
     }
 
@@ -648,7 +662,14 @@ impl LazyShardState {
     }
 
     fn fresh_state(&self, warp_count: usize) -> RaceCheckState {
-        new_race_check_state(self.topology, self.retain_accesses, self.global_warp_base, warp_count)
+        let mut state = new_race_check_state(
+            self.topology,
+            self.retain_accesses,
+            self.global_warp_base,
+            warp_count,
+        );
+        state.shadow.set_same_value_log(Arc::clone(&self.same_value));
+        state
     }
 
     /// The shard's state if any of its warps reached Racecheck.
@@ -2482,6 +2503,7 @@ impl RaceCheckLaunchState {
                         retain_accesses,
                         global_warp_base,
                         shard_warp_count,
+                        Arc::clone(&global_shared.same_value),
                     ),
                     global: Arc::new(Mutex::new(GlobalRaceState::for_warp_range(
                         topology,
@@ -2516,6 +2538,15 @@ impl RaceCheckLaunchState {
 
     pub fn set_global_memory_model_enabled(&mut self, enabled: bool) {
         self.race.global_memory_model_enabled = enabled;
+    }
+
+    /// Keep every read a later write covers, so an unordered write of the same
+    /// value as that later write is still checked against it (`same_value`).
+    pub(crate) fn set_keep_superseded_reads(&mut self, keep: bool) {
+        self.race
+            .global_shared
+            .same_value
+            .set_keep_superseded_reads(keep);
     }
 
     /// The warps a launch selects (an execution subset). Only their lanes
@@ -4071,6 +4102,7 @@ impl RaceCheckLaunchState {
             declared_word_bypasses: declared_word_bypasses.into_boxed_slice(),
             undeclared_protocol_words: undeclared_protocol_words.into_boxed_slice(),
             advisories: advisories.into_boxed_slice(),
+            same_value_writes: self.race.global_shared.same_value.writes().into_boxed_slice(),
             access_count,
             accesses_complete,
             accesses: accesses.into_boxed_slice(),
@@ -8406,6 +8438,10 @@ impl EngineModeImpl for RaceCheckMode {
         } else {
             state.apply_compact_physical_access_after_numeric(batch)
         }
+    }
+
+    fn compares_written_values(state: &Self::LaunchState) -> bool {
+        state.race.global_memory_model_enabled
     }
 
     fn begin_cached_global_read(

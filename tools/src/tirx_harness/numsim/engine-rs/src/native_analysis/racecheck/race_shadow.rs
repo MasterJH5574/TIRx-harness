@@ -12,10 +12,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::operation::LoopFrame;
-use crate::physical_access::{CompactPhysicalAccessBatch, ProxyMemoryDomain};
+use crate::physical_access::{
+    CompactPhysicalAccessBatch, ProxyMemoryDomain, ValueRelation, WrittenValues,
+};
+use crate::same_value::SameValueLog;
 use crate::transactional_interval_map::TransactionalIntervalMap;
 use crate::{
     profile_count, AsyncTokenId, DynamicOpId, LanePhysicalAccess, MemoryProxy, PhysicalAccessBatch,
@@ -2300,6 +2304,15 @@ pub(crate) struct OperationRegistry {
     // lock-free.
     wide_timestamps: AppendOnlyTable<WideRetainedTimestamp>,
     wide_witnesses: AppendOnlyTable<WideRetainedWitness>,
+    same_value: Arc<SameValueLog>,
+    // The plain shared-memory store being checked and what it writes; the
+    // shard's lock serializes the batches that set and read it.
+    written_values: Mutex<Option<(RegisteredOperation, WrittenValues)>>,
+    // Shared-memory writes whose own lanes left different bytes at one
+    // address: what the memory holds then speaks for one lane only.
+    mixed_writes: Mutex<HashSet<RegisteredOperation>>,
+    // The last operation whose write was let past an unordered one.
+    last_same_value_writer: AtomicU64,
 }
 
 impl Default for OperationRegistry {
@@ -2316,6 +2329,10 @@ impl OperationRegistry {
             inner: Mutex::new(OperationRegistryInner::default()),
             wide_timestamps: AppendOnlyTable::default(),
             wide_witnesses: AppendOnlyTable::default(),
+            same_value: Arc::default(),
+            written_values: Mutex::new(None),
+            mixed_writes: Mutex::default(),
+            last_same_value_writer: AtomicU64::new(0),
         }
     }
 }
@@ -2570,6 +2587,90 @@ impl OperationRegistry {
             loop_frames_index,
         });
         handle
+    }
+
+    /// Take the values `operation`, about to be checked, stores.
+    fn note_written_values(
+        &self,
+        operation: RegisteredOperation,
+        descriptor: PhysicalAccessDescriptor,
+        values: Option<WrittenValues>,
+        lanes_share_an_address: impl FnOnce() -> bool,
+    ) {
+        if descriptor.space() != PhysicalAccessSpace::Shared
+            || descriptor.kind() != PhysicalAccessKind::Write
+        {
+            return;
+        }
+        if let Some(values) = values {
+            *self
+                .written_values
+                .lock()
+                .expect("racecheck written values were poisoned") = Some((operation, values));
+        }
+        if values.map_or_else(lanes_share_an_address, |values| values.lanes_differ()) {
+            self.mixed_writes
+                .lock()
+                .expect("racecheck mixed writes were poisoned")
+                .insert(operation);
+        }
+    }
+
+    /// Whether recording `operation`'s validated write must keep accesses it
+    /// covers. It is ordered after every one of them, except the unordered
+    /// writers of the same value it was just let past.
+    fn keeps_prior_accesses(&self, operation: RegisteredOperation) -> bool {
+        self.same_value.keep_superseded_reads()
+            || self.last_same_value_writer.load(Ordering::Relaxed) == operation.0.get()
+    }
+
+    /// What is known of the bytes `current` and the unordered earlier write
+    /// `prior` store. Only plain stores of one byte range are compared: a
+    /// strong store also carries an order, which its value does not show, and
+    /// an asynchronous copy may not have landed.
+    fn written_value_relation(
+        &self,
+        prior: &ClockedWitness,
+        current: &PhysicalRaceWitnessRef,
+    ) -> ValueRelation {
+        if current.space() != PhysicalAccessSpace::Shared
+            || current.kind() != PhysicalAccessKind::Write
+            || current.proxy() != MemoryProxy::Generic
+            || current.strong_scope.is_some()
+            || prior.timestamp.is_async_actor(self)
+        {
+            return ValueRelation::Unknown;
+        }
+        let written = prior.witness.resolve(self, current.span().allocation());
+        if written.kind != PhysicalAccessKind::Write
+            || written.proxy != MemoryProxy::Generic
+            || written.strong_scope.is_some()
+            || written.span != current.span()
+        {
+            return ValueRelation::Unknown;
+        }
+        let Some((operation, values)) = *self
+            .written_values
+            .lock()
+            .expect("racecheck written values were poisoned")
+        else {
+            return ValueRelation::Unknown;
+        };
+        if operation != current.operation {
+            return ValueRelation::Unknown;
+        }
+        if written.operation == operation {
+            return values.between_lanes(usize::from(written.lane), current.lane());
+        }
+        let mixed = self
+            .mixed_writes
+            .lock()
+            .expect("racecheck mixed writes were poisoned")
+            .contains(&written.operation);
+        if mixed {
+            return ValueRelation::Unknown;
+        }
+        values.against_memory(current.lane())
     }
 
     fn register(&self, operation: &DynamicOpId) -> RegisteredOperation {
@@ -3484,6 +3585,8 @@ pub struct PhysicalRaceFinding {
     current: PhysicalRaceWitness,
     overlap: PhysicalByteSpan,
     reviewed_tmem_load_handle: Option<RegisteredOperation>,
+    /// Two writes that were seen to store different bytes.
+    values_differ: bool,
 }
 
 impl PhysicalRaceFinding {
@@ -3501,7 +3604,19 @@ impl PhysicalRaceFinding {
             current,
             overlap,
             reviewed_tmem_load_handle: None,
+            values_differ: false,
         }
+    }
+
+    pub(crate) fn with_values_differ(mut self, values_differ: bool) -> Self {
+        self.values_differ = values_differ;
+        self
+    }
+
+    /// Whether the two writes were seen to store different bytes; `false`
+    /// also when their values are not known.
+    pub(crate) const fn values_differ(&self) -> bool {
+        self.values_differ
     }
 
     pub const fn kind(&self) -> PhysicalRaceKind {
@@ -3534,6 +3649,7 @@ impl PhysicalRaceFinding {
                 .with_span(span_hull(self.current.span(), other.current.span())),
             overlap: span_hull(self.overlap, other.overlap),
             reviewed_tmem_load_handle: self.reviewed_tmem_load_handle,
+            values_differ: self.values_differ || other.values_differ,
         }
     }
 
@@ -3584,7 +3700,11 @@ impl fmt::Display for PhysicalRaceFinding {
             self.current,
             self.ordering_failure.domain(),
             self.ordering_failure
-        )
+        )?;
+        if self.values_differ {
+            f.write_str("; the two writes store different values")?;
+        }
+        Ok(())
     }
 }
 
@@ -5568,7 +5688,7 @@ impl ShadowState {
         if kind.writes() {
             self.writes
                 .record(clocked, event_clock, registry, Some(lane_order));
-            if kind == PhysicalAccessKind::Write {
+            if kind == PhysicalAccessKind::Write && !registry.same_value.keep_superseded_reads() {
                 self.reads.clear();
             }
         } else {
@@ -5875,17 +5995,27 @@ impl ShadowState {
                         allow_same_operation,
                     )
                 {
+                    let finding = physical_race_finding(
+                        registry,
+                        PhysicalRaceKind::WriteWrite,
+                        prior,
+                        current_clock,
+                        current,
+                        current_timestamp,
+                        current_lane_order,
+                    );
+                    let relation = registry.written_value_relation(prior, current);
+                    if relation == ValueRelation::Same {
+                        registry
+                            .last_same_value_writer
+                            .store(current.operation.0.get(), Ordering::Relaxed);
+                        // Any later write drops the reads of a shared word.
+                        registry.same_value.note(finding, true);
+                        continue;
+                    }
                     record_review_or_reject(
                         review_findings,
-                        physical_race_finding(
-                            registry,
-                            PhysicalRaceKind::WriteWrite,
-                            prior,
-                            current_clock,
-                            current,
-                            current_timestamp,
-                            current_lane_order,
-                        ),
+                        finding.with_values_differ(relation == ValueRelation::Different),
                     )?;
                 }
             }
@@ -5911,7 +6041,10 @@ impl ShadowState {
                     current_lane_order,
                 )
             }) {
-                if current.kind() == PhysicalAccessKind::Write && current.strong_scope.is_none() {
+                if current.kind() == PhysicalAccessKind::Write
+                    && current.strong_scope.is_none()
+                    && !registry.same_value.keep_superseded_reads()
+                {
                     self.reads.clear();
                 }
                 return;
@@ -5935,7 +6068,10 @@ impl ShadowState {
         if writes {
             self.writes
                 .record(clocked, current_clock, registry, current_lane_order);
-            if current.kind() == PhysicalAccessKind::Write && current.strong_scope.is_none() {
+            if current.kind() == PhysicalAccessKind::Write
+                && current.strong_scope.is_none()
+                && !registry.same_value.keep_superseded_reads()
+            {
                 self.reads.clear();
             }
         } else {
@@ -6081,6 +6217,55 @@ fn record_review_or_reject(
     } else {
         Err(RaceShadowError::Race(finding))
     }
+}
+
+/// The lanes of one plain store that write one address, against each other.
+/// Nothing orders them. The shadow checks each only against earlier accesses,
+/// so this is where their values are compared.
+fn compare_lanes_of_one_store(
+    registry: &OperationRegistry,
+    batch: &CompactPhysicalAccessBatch<'_>,
+    values: WrittenValues,
+    operation: RegisteredOperation,
+    span: PhysicalByteSpan,
+    lanes: &[u8],
+) -> Result<(), RaceShadowError> {
+    let Some((&first, others)) = lanes.split_first() else {
+        return Ok(());
+    };
+    let descriptor = batch.descriptor();
+    let witness = |lane: u8| {
+        PhysicalRaceWitnessRef::from_parts(
+            operation,
+            usize::from(lane),
+            descriptor.kind(),
+            descriptor.space(),
+            descriptor.memory_semantics().proxy(),
+            descriptor.proxy_memory_domain(),
+            span,
+        )
+        .materialize(registry)
+    };
+    let pair = |lane: u8| {
+        PhysicalRaceFinding::new(
+            PhysicalRaceKind::WriteWrite,
+            PhysicalRaceOrderingFailure::MissingSameWarpLaneOrder,
+            witness(first),
+            witness(lane),
+            span,
+        )
+    };
+    let differs = |lane: &&u8| {
+        values.between_lanes(usize::from(first), usize::from(**lane)) == ValueRelation::Different
+    };
+    if let Some(&lane) = others.iter().find(differs) {
+        return Err(RaceShadowError::Race(pair(lane).with_values_differ(true)));
+    }
+    if let Some(&lane) = others.first() {
+        // No read can come between them, and each is checked against earlier ones.
+        registry.same_value.note(pair(lane), false);
+    }
+    Ok(())
 }
 
 fn atomic_modification_order_pair(
@@ -6818,26 +7003,28 @@ fn validate_and_record_direct_lane_nonexact(
         // over its complete span. Its final state is therefore uniform even
         // when historical access widths split the committed shadow into many
         // fragments. Record the witness once and collapse those boundaries.
-        let mut state = ShadowState::default();
-        state.record_unique_direct_lane(
-            registry,
-            event_clock,
-            timestamp_encoder,
-            operation,
-            kind,
-            space,
-            proxy_access,
-            span,
-            lane,
-            lane_order,
-        );
-        replace_segment_map_range(
-            segments,
-            start,
-            end,
-            vec![ShadowSegment::new(start, end, state)],
-        );
-        return Ok(());
+        if !registry.keeps_prior_accesses(operation) {
+            let mut state = ShadowState::default();
+            state.record_unique_direct_lane(
+                registry,
+                event_clock,
+                timestamp_encoder,
+                operation,
+                kind,
+                space,
+                proxy_access,
+                span,
+                lane,
+                lane_order,
+            );
+            replace_segment_map_range(
+                segments,
+                start,
+                end,
+                vec![ShadowSegment::new(start, end, state)],
+            );
+            return Ok(());
+        }
     }
 
     let mut cursor = start;
@@ -6941,26 +7128,28 @@ fn validate_and_record_direct_lane_group_nonexact(
             cursor = next;
         }
 
-        let mut state = ShadowState::default();
-        state.record_direct_lane_group(
-            registry,
-            event_clock,
-            timestamp_encoder,
-            operation,
-            kind,
-            space,
-            proxy_access,
-            span,
-            lanes,
-            lane_order,
-        );
-        replace_segment_map_range(
-            segments,
-            start,
-            end,
-            vec![ShadowSegment::new(start, end, state)],
-        );
-        return Ok(());
+        if !registry.keeps_prior_accesses(operation) {
+            let mut state = ShadowState::default();
+            state.record_direct_lane_group(
+                registry,
+                event_clock,
+                timestamp_encoder,
+                operation,
+                kind,
+                space,
+                proxy_access,
+                span,
+                lanes,
+                lane_order,
+            );
+            replace_segment_map_range(
+                segments,
+                start,
+                end,
+                vec![ShadowSegment::new(start, end, state)],
+            );
+            return Ok(());
+        }
     }
 
     let mut cursor = start;
@@ -7041,6 +7230,7 @@ fn stage_batch_into_allocation_patches(
     } else {
         registry.register(batch.operation().id())
     };
+    registry.note_written_values(operation, descriptor, batch.written_values(), || false);
     let kind = descriptor.kind();
     let space = descriptor.space();
     let proxy = descriptor.memory_semantics().proxy();
@@ -7178,6 +7368,8 @@ fn stage_compact_batch_into_allocation_patches(
         return Ok(());
     }
     let operation = registry.register(batch.operation().id());
+    // Overlapping lanes of one batch are checked against each other here.
+    registry.note_written_values(operation, descriptor, batch.written_values(), || false);
     let kind = descriptor.kind();
     let space = descriptor.space();
     let proxy = descriptor.memory_semantics().proxy();
@@ -7269,7 +7461,7 @@ fn record_validated_clocked_witness(
     // final state is uniform regardless of the committed interval geometry.
     // Publish one exact interval instead of rescanning and preserving thousands
     // of stale scalar fragments beneath a large TCGEN write.
-    if current.kind().writes() {
+    if current.kind().writes() && !registry.same_value.keep_superseded_reads() {
         let mut state = ShadowState::default();
         state.record_validated(registry, event_clock, timestamp, current, None);
         replace_segment_map_range(
@@ -7447,6 +7639,17 @@ impl RaceShadow {
             safe_points_since_gc: 0,
             revision: 0,
         }
+    }
+
+    /// Report same-value writes to the launch's log and follow its choice of
+    /// what to keep. Called on a shadow that has recorded nothing yet.
+    pub(crate) fn set_same_value_log(&mut self, log: Arc<SameValueLog>) {
+        // A tile window stands for one state per class of pieces and drops
+        // superseded reads with it.
+        self.tile_windows_enabled &= !log.keep_superseded_reads();
+        Arc::get_mut(&mut self.operation_registry)
+            .expect("a new race shadow owns its operation registry")
+            .same_value = log;
     }
 
     /// Monotonic identity of the state used to validate physical accesses.
@@ -8017,6 +8220,9 @@ impl RaceShadow {
             }
         };
         let registry = &self.operation_registry;
+        registry.note_written_values(operation, descriptor, batch.written_values(), || {
+            geometry.duplicate_lane_count != 0
+        });
         let timestamp_encoder = DirectTimestampEncoder::new(event_timestamp, kind);
         profile_count(if kind.writes() {
             ProfileKind::RaceShadowWrite
@@ -8117,6 +8323,13 @@ impl RaceShadow {
                         group_end += 1;
                     }
                     let lanes = &lane_ordering[group_start..group_end];
+                    if let (PhysicalAccessSpace::Shared, Some(values)) =
+                        (allocation.space, batch.written_values())
+                    {
+                        compare_lanes_of_one_store(
+                            registry, batch, values, operation, span, lanes,
+                        )?;
+                    }
                     if let Some(segment) = segments
                         .get_mut(span.byte_offset())
                         .filter(|segment| segment.end == span.byte_end())

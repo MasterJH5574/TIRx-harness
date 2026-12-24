@@ -454,6 +454,17 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
             for child in value:
                 visit(child)
 
+    nodes = {
+        (kernel_index, source.op_id): source.node
+        for kernel_index, kernel in enumerate(module.spec.kernels)
+        for source in kernel.source_map
+    }
+    for write in payload.get("same_value_writes", ()):
+        write["constant"] = all(
+            _stores_constant(nodes.get((operation["kernel_index"], operation["source_op_id"])))
+            for operation in (write["prior"]["operation"], write["current"]["operation"])
+        )
+
     for _, details in diagnostic_records:
         visit(details)
         _name_nearest_shared_view(details, module.spec.kernels, _payload_phase_index(payload))
@@ -477,6 +488,28 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
             raise NumSimExecutionError(
                 f"native {field} diagnostic {kind!r} has no structured source line"
             )
+
+
+def _stores_constant(node: Any) -> bool:
+    """Whether a store writes literals, the same value whatever the inputs hold."""
+
+    if isinstance(node, ir.TensorStore):
+        values = [node.value]
+    elif isinstance(node, ir.Call) and getattr(node.op, "name", None) in (
+        "tirx.ptx.st",
+        "tirx.ptx.st_vec",
+    ):
+        # The address, the values and further operands, then the modifiers.
+        values = [arg for arg in list(node.args)[1:] if not isinstance(arg, ir.StringImm)]
+    else:
+        return False
+
+    def literal(value: Any) -> bool:
+        while isinstance(value, ir.prim.Cast):
+            value = value.value
+        return isinstance(value, (ir.IntImm, ir.FloatImm))
+
+    return bool(values) and all(literal(value) for value in values)
 
 
 _NEAREST_SHARED_VIEW = re.compile(r"the nearest declared view is bytes \[(\d+), (\d+)\)")
@@ -600,6 +633,7 @@ def _native_diagnostic_records(payload: dict[str, Any]):
     for field, fallback_key in (
         ("findings", "finding"),
         ("advisories", "advisory"),
+        ("same_value_writes", "write"),
         ("incomplete", "reason"),
     ):
         values = payload.get(field)
