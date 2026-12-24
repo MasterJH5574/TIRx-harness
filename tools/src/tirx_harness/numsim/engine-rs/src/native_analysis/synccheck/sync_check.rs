@@ -4698,7 +4698,7 @@ mod tests {
             let allocation = physical.shared().allocate_cta_zeroed(owner, 8).unwrap();
             let pointer = PhysicalPtr::new(
                 RuntimeBuffer::Shared {
-                    allocations: Arc::new(vec![allocation]),
+                    allocations: Arc::new(vec![allocation].into()),
                     byte_offset: 0,
                     byte_len: 8,
                     backing_byte_len: 8,
@@ -6339,7 +6339,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 8).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 8,
                 backing_byte_len: 8,
@@ -6410,7 +6410,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 8).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 8,
                 backing_byte_len: 8,
@@ -6520,7 +6520,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 8).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 8,
                 backing_byte_len: 8,

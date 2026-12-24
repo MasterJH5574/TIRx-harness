@@ -986,7 +986,8 @@ def transpile(
 ) -> CompiledModule:
     """Verify, emit, build, and cache a native Rust NumSim artifact.
 
-    A default opt level of None is chosen from the generated module (analysis_opt_level).
+    A default opt level of None is chosen from the generated module and its launch
+    (analysis_opt_level).
     """
 
     from .transpiler.build import (
@@ -1011,7 +1012,9 @@ def transpile(
             analysis_capable=analysis_capable,
             analysis_checker=_analysis_checker,
         )
-        _default_generated_opt_level = analysis_opt_level(compiled[1])
+        _default_generated_opt_level = analysis_opt_level(
+            compiled[1], sum(kernel.topology.warp_count for kernel in compiled[0].kernels)
+        )
     prepared = prepare_generated_artifact(
         frozen_source,
         cache_dir=cache_dir,

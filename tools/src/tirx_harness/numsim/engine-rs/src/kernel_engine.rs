@@ -147,7 +147,7 @@ enum RuntimeBufferIdentity {
 
 enum RuntimeBufferPin {
     Tmem(Arc<Vec<crate::TmemAllocation>>),
-    Shared(Arc<Vec<crate::SharedAllocation>>),
+    Shared(Arc<crate::CtaSharedAllocations>),
 }
 
 fn runtime_buffer_memo_identity(

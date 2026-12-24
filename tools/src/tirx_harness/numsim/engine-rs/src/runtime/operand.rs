@@ -2,8 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::{
-    BufferView, EngineError, PhysicalAccessSpace, PhysicalBarrierId, PhysicalMemory,
-    SharedAllocation, TmemAllocation, WarpContext, WarpMask, WarpPrivateAllocation, WarpPrivateFamily, WarpValue,
+    BufferView, CtaSharedAllocations, EngineError, PhysicalAccessSpace, PhysicalBarrierId,
+    PhysicalMemory, TmemAllocation, WarpContext, WarpMask, WarpPrivateAllocation,
+    WarpPrivateFamily, WarpValue,
 };
 
 #[derive(Clone)]
@@ -21,14 +22,14 @@ pub enum RuntimeBuffer {
     },
     Global(BufferView),
     Shared {
-        allocations: Arc<Vec<SharedAllocation>>,
+        allocations: Arc<CtaSharedAllocations>,
         byte_offset: usize,
         byte_len: usize,
         backing_byte_len: usize,
         virtual_base: usize,
     },
     RemoteShared {
-        allocations: Arc<Vec<SharedAllocation>>,
+        allocations: Arc<CtaSharedAllocations>,
         byte_offsets: WarpValue<i64>,
         byte_len: usize,
         target_cta_ids: WarpValue<i64>,
@@ -2155,7 +2156,7 @@ pub fn physical_ptr_from_shared_addresses_u32(
             1,
         ));
     }
-    let mut selected: Option<(Arc<Vec<SharedAllocation>>, usize, usize)> = None;
+    let mut selected: Option<(Arc<CtaSharedAllocations>, usize, usize)> = None;
     let mut byte_offsets = WarpValue::splat(0_i64);
     let mut target_cta_ids = WarpValue::splat(0_i64);
 

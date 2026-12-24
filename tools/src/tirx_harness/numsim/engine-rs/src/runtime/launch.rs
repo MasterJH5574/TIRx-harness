@@ -6,10 +6,10 @@ use std::sync::Arc;
 use crate::completion::CompletionPublicationRegistry;
 use crate::mode_completions::ModeCompletionSource;
 use crate::{
-    AsyncGroupHub, ClusterBarrierHub, CompletionRegistry, CtaId, CtaReduceHub, DeferredPayloadHub,
-    EngineError, EngineMode, ExecutionReport, ExecutionStats, Executor, KernelEngine,
-    LaunchTopology, MbarrierInitFenceTracker, NamedBarrierHub, OrderingHub, PhysicalBarrierHub,
-    PhysicalMemory, RendezvousHub, SetmaxnregHub, SharedAllocation, TcgenLifecycleHub,
+    AsyncGroupHub, ClusterBarrierHub, CompletionRegistry, CtaId, CtaReduceHub, CtaSharedAllocations,
+    DeferredPayloadHub, EngineError, EngineMode, ExecutionReport, ExecutionStats, Executor,
+    KernelEngine, LaunchTopology, MbarrierInitFenceTracker, NamedBarrierHub, OrderingHub,
+    PhysicalBarrierHub, PhysicalMemory, RendezvousHub, SetmaxnregHub, TcgenLifecycleHub,
     TmemAllocation, WarpContext, WarpEngine, WarpId, WarpPrivateFamily, WarpPrivateMemory,
     WarpTask,
 };
@@ -779,7 +779,7 @@ pub fn allocate_cta_shared(
     physical: &PhysicalMemory,
     topology: LaunchTopology,
     byte_len: usize,
-) -> Result<Vec<SharedAllocation>, EngineError> {
+) -> Result<CtaSharedAllocations, EngineError> {
     let mut allocations = Vec::with_capacity(topology.cta_count());
     for cluster_id in 0..topology.clusters() {
         for cta_id_in_cluster in 0..topology.ctas_per_cluster() {
@@ -791,7 +791,7 @@ pub fn allocate_cta_shared(
             );
         }
     }
-    Ok(allocations)
+    Ok(allocations.into())
 }
 
 pub fn allocate_warp_private(
@@ -959,7 +959,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 8).unwrap();
         PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 8,
                 backing_byte_len: 8,

@@ -55,7 +55,8 @@ pub use crate::scalar::{
     ptx_lg2_approx_ftz_f32, ptx_tanh_approx_f32, unpack_bf16x2, F32x4, U64x2,
 };
 pub use crate::spaces::{
-    PhysicalMemory, SharedAllocation, TmemAllocation, WarpPrivateAllocation, WarpPrivateFamily,
+    CtaSharedAllocations, PhysicalMemory, SharedAllocation, TmemAllocation, WarpPrivateAllocation,
+    WarpPrivateFamily,
 };
 pub use crate::topology::LaunchTopology;
 pub use crate::warp_value::WarpValue;
@@ -268,10 +269,13 @@ pub fn runtime_buffer_global(view: crate::BufferView) -> RuntimeBuffer {
     RuntimeBuffer::Global(view)
 }
 
-/// Detach immutable handle tables at a scheduling-domain boundary, not storage.
+/// Give the cluster of `context` its own handle tables, holding only the handles
+/// of its CTAs: a copy of the launch's whole table for each cluster would grow
+/// with the square of the cluster count. This detaches handles, not storage.
 /// All aliases must be passed together so raw-address ambiguity checks retain
 /// the same table identity. Hot pointer clones then avoid a launch-wide refcount.
 pub fn localize_shared_buffer_handles<'a>(
+    context: &WarpContext,
     buffers: impl Iterator<Item = &'a mut RuntimeBuffer>,
 ) {
     let mut tables = std::collections::BTreeMap::new();
@@ -279,15 +283,16 @@ pub fn localize_shared_buffer_handles<'a>(
         if let RuntimeBuffer::Shared { allocations, .. }
         | RuntimeBuffer::RemoteShared { allocations, .. } = buffer
         {
-            let local = tables.entry(Arc::as_ptr(allocations) as usize)
-                .or_insert_with(|| Arc::new(allocations.as_ref().clone()));
+            let local = tables.entry(Arc::as_ptr(allocations) as usize).or_insert_with(|| {
+                Arc::new(allocations.cluster(context.topology(), context.cluster_id()))
+            });
             *allocations = Arc::clone(local);
         }
     }
 }
 
 pub fn runtime_buffer_shared(
-    allocations: Arc<Vec<SharedAllocation>>,
+    allocations: Arc<CtaSharedAllocations>,
     byte_offset: usize,
     byte_len: usize,
     backing_byte_len: usize,
@@ -753,4 +758,35 @@ pub fn write_frontend_register_result<T: crate::RuntimeScalar>(
         value.inner(),
         mask,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each cluster's table holds its own CTAs only, under their launch-wide
+    /// index, and the views of one backing still share one table.
+    #[test]
+    fn localized_shared_handles_hold_only_the_cluster() {
+        let topology = LaunchTopology::new(3, 2, 1).unwrap();
+        let physical = PhysicalMemory::new(topology);
+        let whole = Arc::new(allocate_cta_shared(&physical, topology, 16).unwrap());
+        for context in topology.warp_contexts() {
+            let view = |offset| runtime_buffer_shared(whole.clone(), offset, 8, 16, offset);
+            let mut views = [view(0), view(8)];
+            localize_shared_buffer_handles(&context, views.iter_mut());
+            let [RuntimeBuffer::Shared { allocations: first, .. }, RuntimeBuffer::Shared { allocations: second, .. }] =
+                &views
+            else {
+                unreachable!("localizing keeps the buffer kind")
+            };
+            assert!(Arc::ptr_eq(first, second));
+            assert_eq!(first.iter().count(), 2);
+            assert!(first.get(context.global_cta_id()).is_some());
+            for cta in 0..topology.cta_count() + 1 {
+                let expected = whole.get(cta).filter(|_| cta / 2 == context.cluster_id());
+                assert_eq!(first.get(cta), expected);
+            }
+        }
+    }
 }

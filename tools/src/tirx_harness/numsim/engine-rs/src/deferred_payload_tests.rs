@@ -30,7 +30,7 @@ fn buffers() -> (
     let owner = CtaId::new(topology, 0, 0).unwrap();
     let destination_allocation = physical.shared().allocate_cta_zeroed(owner, 4).unwrap();
     let destination = RuntimeBuffer::Shared {
-        allocations: Arc::new(vec![destination_allocation]),
+        allocations: Arc::new(vec![destination_allocation].into()),
         byte_offset: 0,
         byte_len: 4,
         backing_byte_len: 4,
@@ -239,7 +239,7 @@ fn multicast_payload_executes_for_each_target_cta() {
         })
         .collect::<Vec<_>>();
     let destination = RuntimeBuffer::Shared {
-        allocations: Arc::new(allocations.clone()),
+        allocations: Arc::new(allocations.clone().into()),
         byte_offset: 0,
         byte_len: 4,
         backing_byte_len: 4,

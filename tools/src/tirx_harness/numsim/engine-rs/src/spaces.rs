@@ -265,6 +265,45 @@ impl SharedAllocation {
     }
 }
 
+/// The shared-memory allocations of a run of consecutive CTAs, looked up by the
+/// CTA's index in the launch.
+#[derive(Clone, Debug)]
+pub struct CtaSharedAllocations {
+    first_cta: usize,
+    allocations: Vec<SharedAllocation>,
+}
+
+impl CtaSharedAllocations {
+    /// The allocation of launch-wide CTA `global_cta_id`, if this table holds it.
+    pub fn get(&self, global_cta_id: usize) -> Option<&SharedAllocation> {
+        self.allocations.get(global_cta_id.checked_sub(self.first_cta)?)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, SharedAllocation> {
+        self.allocations.iter()
+    }
+
+    /// The part that `cluster_id` can address: SMEM is addressable only from
+    /// its own cluster.
+    pub(crate) fn cluster(&self, topology: LaunchTopology, cluster_id: usize) -> Self {
+        let ctas = topology.ctas_per_cluster();
+        let first_cta = cluster_id * ctas;
+        Self {
+            first_cta,
+            allocations: (first_cta..first_cta + ctas)
+                .filter_map(|cta| self.get(cta).cloned())
+                .collect(),
+        }
+    }
+}
+
+impl From<Vec<SharedAllocation>> for CtaSharedAllocations {
+    /// One allocation per CTA, from the launch's first CTA on.
+    fn from(allocations: Vec<SharedAllocation>) -> Self {
+        Self { first_cta: 0, allocations }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SharedView {
     raw: BufferView,

@@ -4274,7 +4274,7 @@ mod tests {
             .unwrap();
         let physical_allocation = PhysicalAllocationId::from(allocation.allocation());
         let buffer = RuntimeBuffer::Shared {
-            allocations: Arc::new(vec![allocation]),
+            allocations: Arc::new(vec![allocation].into()),
             byte_offset: 0,
             byte_len,
             backing_byte_len: byte_len,
@@ -4383,7 +4383,7 @@ mod tests {
                 .unwrap();
             let shared_allocation = PhysicalAllocationId::from(shared_view.allocation());
             let shared_buffer = RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![shared_view]),
+                allocations: Arc::new(vec![shared_view].into()),
                 byte_offset: 0,
                 byte_len: shared_byte_len,
                 backing_byte_len: shared_byte_len,
@@ -4638,7 +4638,7 @@ mod tests {
             .map(|view| PhysicalAllocationId::from(view.allocation()))
             .collect::<Vec<_>>();
         let destination_buffer = RuntimeBuffer::Shared {
-            allocations: Arc::new(allocations.clone()),
+            allocations: Arc::new(allocations.clone().into()),
             byte_offset: 0,
             byte_len: 16,
             backing_byte_len: 16,

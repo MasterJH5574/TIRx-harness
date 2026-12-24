@@ -200,7 +200,7 @@ pub(crate) use setmaxnreg::{
     SETMAXNREG_WARPS_PER_GROUP,
 };
 pub(crate) use spaces::{
-    AddressSpaceError, CtaId, LocalMemory, PhysicalMemory, PhysicalOwner,
+    AddressSpaceError, CtaId, CtaSharedAllocations, LocalMemory, PhysicalMemory, PhysicalOwner,
     PhysicalUninitializedReadReview, RegisterMemory, SharedAllocation, SharedMemory, SharedView,
     TmemAllocation, TmemMemory, TmemRegion, TmemView, WarpId, WarpPrivateAllocation,
     WarpPrivateFamily, WarpPrivateMemory, WarpPrivateView, TMEM_CELL_BYTES,

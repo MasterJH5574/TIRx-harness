@@ -1977,7 +1977,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 256).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 256,
                 backing_byte_len: 256,
@@ -2009,7 +2009,7 @@ mod tests {
             .collect::<Vec<_>>();
         let local_pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(allocations),
+                allocations: Arc::new(allocations.into()),
                 byte_offset: 0,
                 byte_len: 256,
                 backing_byte_len: 256,
@@ -2387,7 +2387,7 @@ mod tests {
             .collect::<Vec<_>>();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(allocations),
+                allocations: Arc::new(allocations.into()),
                 byte_offset: 0,
                 byte_len: 8,
                 backing_byte_len: 8,
