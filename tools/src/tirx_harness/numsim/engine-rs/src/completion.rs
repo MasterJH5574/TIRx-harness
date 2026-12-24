@@ -5,7 +5,9 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use crate::{AsyncGroupCompletionActionId, DynamicOpId, PhysicalCompletionActionId, WarpContext};
+use crate::{
+    AsyncGroupCompletionActionId, DynamicOpId, PhysicalCompletionActionId, WarpContext, WarpMask,
+};
 
 /// Opaque operation text retained only for diagnostics.
 ///
@@ -606,6 +608,40 @@ pub struct BlockedOperation {
     pub phase: Option<u64>,
     pub participant_state: ParticipantState,
     operation: Option<DynamicOpId>,
+    lanes: Option<WaitingLanes>,
+}
+
+/// Which lanes of a warp one wait suspends.
+///
+/// A warp is one task here, so a wait inside a branch also holds back the
+/// lanes outside that branch. PTX gives each thread its own progress
+/// (PTX ISA, 3.2 Independent Thread Scheduling): on the GPU those lanes run on
+/// and may produce the very signal the wait is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitingLanes {
+    waiting: WarpMask,
+    held_back: WarpMask,
+}
+
+impl WaitingLanes {
+    /// `all_waiting` holds every lane the instruction suspends, also those that
+    /// wait for another barrier; `launch` the lanes the warp was launched with.
+    pub(crate) const fn new(waiting: WarpMask, all_waiting: WarpMask, launch: WarpMask) -> Self {
+        Self {
+            waiting,
+            held_back: launch.difference(all_waiting),
+        }
+    }
+
+    pub(crate) const fn waiting(self) -> WarpMask {
+        self.waiting
+    }
+
+    /// Launched lanes that do not take part in the wait but cannot run on in
+    /// the simulation until it ends.
+    pub(crate) const fn held_back(self) -> WarpMask {
+        self.held_back
+    }
 }
 
 impl BlockedOperation {
@@ -623,6 +659,7 @@ impl BlockedOperation {
             phase,
             participant_state,
             operation: None,
+            lanes: None,
         }
     }
 
@@ -651,6 +688,15 @@ impl BlockedOperation {
 
     pub(crate) const fn operation(&self) -> Option<&DynamicOpId> {
         self.operation.as_ref()
+    }
+
+    pub(crate) fn with_lanes(mut self, lanes: Option<WaitingLanes>) -> Self {
+        self.lanes = lanes;
+        self
+    }
+
+    pub(crate) const fn lanes(&self) -> Option<WaitingLanes> {
+        self.lanes
     }
 }
 

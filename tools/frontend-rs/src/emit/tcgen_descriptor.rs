@@ -43,6 +43,38 @@ const FORMAT_ENCODINGS: &[(&str, i64, bool, bool, bool)] = &[
     ("int32", 2, false, false, false),
 ];
 
+/// The dtype a descriptor attribute names, under the spelling of the tables
+/// here. TIRx reads the attribute with `PTXDTypeFromString`, which takes a PTX
+/// suffix such as `e4m3` as well as the TIRx name; a string it does not take
+/// is returned unchanged and matches no table row.
+fn descriptor_dtype(name: &str) -> &str {
+    match name {
+        ".s8" => "int8",
+        ".u8" => "uint8",
+        ".s32" => "int32",
+        "e2m1" | ".e2m1" => "float4_e2m1fn",
+        "e2m3" | ".e2m3" => "float6_e2m3fn",
+        "e3m2" | ".e3m2" => "float6_e3m2fn",
+        "e4m3" | ".e4m3" => "float8_e4m3fn",
+        "float8_e4m3b11fnuz" => "float8_e4m3fnuz",
+        "e5m2" | ".e5m2" | "float8_e5m2fn" | "float8_e5m2fnuz" => "float8_e5m2",
+        "ue8m0" | ".ue8m0" => "float8_e8m0fnu",
+        "fp16" | ".f16" => "float16",
+        "bf16" => "bfloat16",
+        "fp32" | ".f32" => "float32",
+        _ => name,
+    }
+}
+
+/// Scale factors have one E4M3 format: TIRx takes either name for it, also a
+/// different one for A and B.
+fn descriptor_scale_dtype(name: &str) -> &str {
+    match descriptor_dtype(name) {
+        "float8_e4m3fnuz" => "float8_e4m3fn",
+        dtype => dtype,
+    }
+}
+
 fn format_encoding(dtype: &str) -> &'static (&'static str, i64, bool, bool, bool) {
     FORMAT_ENCODINGS
         .iter()
@@ -529,9 +561,9 @@ pub fn parse_tcgen_descriptor_call(
         attrs.and_then(|attrs| attrs.downcast_ref::<TCGen05InstrDescriptorAttrsObj>())
     {
         encode_dense_instr_descriptor_fields(
-            &ffi_text(&dense.d_dtype),
-            &ffi_text(&dense.a_dtype),
-            &ffi_text(&dense.b_dtype),
+            descriptor_dtype(&ffi_text(&dense.d_dtype)),
+            descriptor_dtype(&ffi_text(&dense.a_dtype)),
+            descriptor_dtype(&ffi_text(&dense.b_dtype)),
             dense.M,
             dense.N,
             dense.K,
@@ -547,11 +579,11 @@ pub fn parse_tcgen_descriptor_call(
         attrs.and_then(|attrs| attrs.downcast_ref::<TCGen05InstrDescriptorBlockScaledAttrsObj>())
     {
         encode_block_scaled_instr_descriptor_fields(
-            &ffi_text(&block.d_dtype),
-            &ffi_text(&block.a_dtype),
-            &ffi_text(&block.b_dtype),
-            &ffi_text(&block.sfa_dtype),
-            &ffi_text(&block.sfb_dtype),
+            descriptor_dtype(&ffi_text(&block.d_dtype)),
+            descriptor_dtype(&ffi_text(&block.a_dtype)),
+            descriptor_dtype(&ffi_text(&block.b_dtype)),
+            descriptor_scale_dtype(&ffi_text(&block.sfa_dtype)),
+            descriptor_scale_dtype(&ffi_text(&block.sfb_dtype)),
             block.M,
             block.N,
             block.K,

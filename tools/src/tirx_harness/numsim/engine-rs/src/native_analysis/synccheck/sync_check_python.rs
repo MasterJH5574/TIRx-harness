@@ -1787,6 +1787,13 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
         item.set_item("awaited_operation", blocked.awaited_operation().to_string())?;
         item.set_item("phase", blocked.phase)?;
         item.set_item("description", blocked.to_string())?;
+        if let Some(lanes) = blocked.lanes() {
+            item.set_item("waiting_lanes", lanes.waiting().iter().collect::<Vec<_>>())?;
+            item.set_item(
+                "held_back_lanes",
+                lanes.held_back().iter().collect::<Vec<_>>(),
+            )?;
+        }
         if let Some(operation) = blocked.operation() {
             item.set_item("operation", dynamic_op_to_py(py, operation)?)?;
         }

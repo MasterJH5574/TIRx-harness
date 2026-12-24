@@ -264,10 +264,14 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
         participant = None
         if isinstance(description, str) and "; " in description:
             participant = description.split("; ", 1)[1]
+        lanes = tuple(item.get("waiting_lanes") or ())
+        held_back = tuple(item.get("held_back_lanes") or ())
         key = (
             awaited,
             phase,
             participant,
+            lanes,
+            held_back,
             None if operation is None else _native_operation_identity(operation)[2:],
         )
         group = groups.setdefault(
@@ -277,6 +281,8 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
                 "awaited": awaited,
                 "phase": phase,
                 "participant": participant,
+                "lanes": lanes,
+                "held_back": held_back,
                 "operation": operation,
             },
         )
@@ -295,6 +301,14 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
             suffix.append(str(group["participant"]))
         extra = f"; {'; '.join(suffix)}" if suffix else ""
         lines.append(f"    Blocked warps {warps}: await {awaited}{extra}")
+        if group["held_back"]:
+            lines.append(
+                f"      In each warp lanes {_native_int_ranges(list(group['lanes']))} wait here. "
+                f"The simulation holds back lanes {_native_int_ranges(list(group['held_back']))} "
+                "until this wait ends; on the GPU they can run on. The GPU can pass this wait "
+                "only if every signal it still needs is sent, and none of them is sent only "
+                "after this wait has ended."
+            )
         operation = group["operation"]
         if operation is not None:
             lines.extend(

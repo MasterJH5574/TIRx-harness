@@ -10,7 +10,8 @@ use std::task::{Context, Poll, Waker};
 use crate::completion_action_id::CompletionActionNamespace;
 use crate::{
     BlockedOperation, CompletionProgress, CompletionSource, DynamicOpId, EngineError,
-    OccurrenceKey, ParticipantState, ScopeInstance, SynchronizationError, WarpMask, WARP_SIZE,
+    OccurrenceKey, ParticipantState, ScopeInstance, SynchronizationError, WaitingLanes, WarpMask,
+    WARP_SIZE,
 };
 
 pub const MAX_MBARRIER_EXPECTED_ARRIVALS: u64 = (1 << 20) - 1;
@@ -381,6 +382,7 @@ struct CountedPhase {
 struct PhysicalWaiter {
     requested_phase: u64,
     operation: Option<DynamicOpId>,
+    lanes: Option<WaitingLanes>,
     waker: Waker,
 }
 
@@ -1590,7 +1592,7 @@ impl PhysicalBarrierHub {
         requested_phase: u64,
         warp_id: usize,
     ) -> Result<PhysicalBarrierWait, SynchronizationError> {
-        self.wait_with_operation(id, requested_phase, warp_id, None)
+        self.wait_with_operation(id, requested_phase, warp_id, None, None)
     }
 
     pub(crate) fn wait_with_operation(
@@ -1599,6 +1601,7 @@ impl PhysicalBarrierHub {
         requested_phase: u64,
         warp_id: usize,
         operation: Option<DynamicOpId>,
+        lanes: Option<WaitingLanes>,
     ) -> Result<PhysicalBarrierWait, SynchronizationError> {
         let key = id.occurrence_key();
         if requested_phase > 1 {
@@ -1613,6 +1616,7 @@ impl PhysicalBarrierHub {
             requested_phase,
             warp_id,
             operation,
+            lanes,
             registered: false,
             finished: false,
         })
@@ -2359,7 +2363,8 @@ impl CompletionSource for PhysicalBarrierHub {
                         Some(waiter.requested_phase),
                         participant_state.clone(),
                     )
-                    .with_operation(waiter.operation.clone()),
+                    .with_operation(waiter.operation.clone())
+                    .with_lanes(waiter.lanes),
                 );
             }
             }
@@ -2424,6 +2429,7 @@ pub struct PhysicalBarrierWait {
     requested_phase: u64,
     warp_id: usize,
     operation: Option<DynamicOpId>,
+    lanes: Option<WaitingLanes>,
     registered: bool,
     finished: bool,
 }
@@ -2474,6 +2480,7 @@ impl Future for PhysicalBarrierWait {
                     PhysicalWaiter {
                         requested_phase: this.requested_phase,
                         operation: this.operation.clone(),
+                        lanes: this.lanes,
                         waker: context.waker().clone(),
                     },
                 );
@@ -3217,7 +3224,7 @@ impl CompletionSource for NamedBarrierHub {
         let state = self.state.lock().expect("named barrier mutex poisoned");
         let mut blocked = Vec::new();
         for (id, entry) in &*state {
-            for waiter_key @ &(generation, warp_id, _) in entry.waiters.keys() {
+            for waiter_key @ &(generation, warp_id, mask) in entry.waiters.keys() {
                 blocked.push(
                     BlockedOperation::new(
                         warp_id,
@@ -3232,7 +3239,12 @@ impl CompletionSource for NamedBarrierHub {
                             None,
                         ),
                     )
-                    .with_operation(entry.waiter_operations.get(waiter_key).cloned()),
+                    .with_operation(entry.waiter_operations.get(waiter_key).cloned())
+                    .with_lanes(Some(WaitingLanes::new(
+                        WarpMask::from_bits(mask),
+                        WarpMask::from_bits(mask),
+                        self.launch_mask(warp_id),
+                    ))),
                 );
             }
         }
