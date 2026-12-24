@@ -53,6 +53,17 @@ def uncommitted_copies(source: txl.Tensor((64,), "float32")):
     )
 
 
+@txl.kernel()
+def many_uncommitted_copies(source: txl.Tensor((64,), "float32")):
+    txl.device_entry(launch=txl.cuda.LaunchConfig(grid=1, block=64), backend_config=_SM100)
+    lane = txl.thread_id()
+    staged = txl.smem_pool().alloc([70 * 64], "float32")
+    for copy in range(70):
+        txl.ptx["cp.async.ca.shared.global"](
+            staged.ptr_to([lane + copy * 64]), source.ptr_to([lane]), txl.uint32(4), txl.uint32(4)
+        )
+
+
 def _only_error(check, kernel):
     report = check(kernel.func, {"source": np.zeros(64, dtype=np.float32)})
     assert report.verdict == "error", report.to_dict()
@@ -78,7 +89,17 @@ def test_an_uncommitted_copy_names_every_copy(check):
     assert finding.kind == "completion_source_not_quiescent"
     operations = [finding.details["operation"], *finding.details["related_operations"]]
     assert len({operation["source_op_id"] for operation in operations}) == 2
+    assert finding.details["related_operation_count"] == 1
     assert all(_COPY in operation["source"]["source_text"] for operation in operations)
+
+
+@pytest.mark.parametrize("check", [synccheck, racecheck])
+def test_related_operations_are_bounded_and_counted(check):
+    report = check(many_uncommitted_copies.func, {"source": np.zeros(64, dtype=np.float32)})
+    (finding,) = [one for one in report.findings if one.status == "error"]
+    assert len(finding.details["related_operations"]) == 64
+    assert finding.details["related_operation_count"] == 69
+    assert "Related: 5 more operations" in report.format()
 
 
 @pytest.mark.parametrize("check", [synccheck, racecheck])

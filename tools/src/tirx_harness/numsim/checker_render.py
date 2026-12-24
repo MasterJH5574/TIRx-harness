@@ -352,6 +352,9 @@ def _native_finding_evidence_lines(finding: Finding) -> list[str]:
     if isinstance(related_operations, list):
         for value in related_operations:
             add_operation("Related", value)
+        omitted = (details.get("related_operation_count") or 0) - len(related_operations)
+        if omitted > 0:
+            lines.append(f"    Related: {omitted} more operations")
     for label, key in (("Prior", "prior"), ("Current", "current")):
         add_operation(label, details.get(key))
     for label, key in (("Reader", "reader_operation"), ("Writer", "writer_operation")):
@@ -369,6 +372,7 @@ def _native_finding_evidence_lines(finding: Finding) -> list[str]:
     handled = {
         "operation",
         "related_operations",
+        "related_operation_count",
         "prior",
         "current",
         "reader_operation",
