@@ -1,9 +1,12 @@
 """The source-map text of a node with a value that is written out many times."""
 
+import time
+
 import pytest
 
 import tirx_kernels.tirx_lite as txl
 from tests.numsim.support.manifest import device_kernel, kernel_manifest
+from tirx_harness.numsim.transpiler.frontend import analyze
 from tvm_tirx import ir, tirx
 
 
@@ -92,3 +95,16 @@ def test_names_of_a_stored_value_are_declared_before_those_of_the_index():
         kernel = device_kernel(store, (output, x, d, other_x))
         (text,) = [e.text for e in kernel_manifest(kernel).source_map if e.kind == "TensorStore"]
         assert text == str(store).strip()[:997] + "..."
+
+
+def test_a_store_that_shares_a_huge_value_with_its_index_is_not_printed_whole():
+    """The whole text has 2**16 operands on each side; it would take minutes."""
+    output = tirx.Var("output", tirx.TensorType((4096,), "int32"))
+    x, d = tirx.Var("x", "int32"), tirx.Var("d", "int32")
+    value = doubled(x, 16)
+    kernel = device_kernel(ir.TensorStore(output, [value % 4096], value + d), (output, x, d))
+    start = time.monotonic()
+    spec = analyze(kernel, _render_script=False)
+    assert time.monotonic() - start < 30
+    (text,) = [e.text for e in spec.kernels[0].source_map if e.kind == "TensorStore"]
+    assert len(text) == 1000 and "1987654321" not in text
