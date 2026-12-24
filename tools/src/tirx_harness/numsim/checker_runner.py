@@ -457,6 +457,7 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
     for _, details in diagnostic_records:
         visit(details)
         _name_nearest_shared_view(details, module.spec.kernels, _payload_phase_index(payload))
+        _name_matrix_row_lanes(details)
 
     anchors = {
         kernel_index: _kernel_source_anchor(kernel_index, kernel)
@@ -524,6 +525,57 @@ def _name_nearest_shared_view(details: dict[str, Any], kernels: Any, default_ind
         f"{message[: match.start()]}the nearest declared view is "
         f"{' or '.join(dict.fromkeys(named))} at bytes [{start}, {end}){message[match.end():]}"
     )
+
+
+_MATRIX_SHAPE = re.compile(r'"(m8n8|m8n16|m16n16|m16n8)", "x([124])", "(trans)?"')
+
+
+def _matrix_row_lanes(operation: dict[str, Any], lane: int) -> list[int] | None:
+    """The lanes whose address operands name the rows ``lane`` accesses, or None.
+
+    ``ldmatrix`` and ``stmatrix`` take one row address from each lane, while a
+    lane's register holds elements of other lanes' rows. The engine records an
+    access under the lane of the register. Other instructions need no such note:
+    their address is an operand of the recorded lane, or the same for the warp.
+    """
+
+    source = operation.get("source") or {}
+    op_name = source.get("op_name") or ""
+    if not op_name.startswith(("tirx.ptx.ldmatrix", "tirx.ptx.stmatrix")):
+        return None
+    if (match := _MATRIX_SHAPE.search(source.get("source_text") or "")) is None:
+        return None
+    shape, matrices, transposed = match[1], int(match[2]), match[3] is not None
+    if shape == "m16n16":
+        # Two registers per matrix, each with four elements of one column.
+        starts, rows = range(0, 16 * matrices, 16), range(lane % 4 * 4, lane % 4 * 4 + 4)
+    elif transposed:
+        starts, rows = range(0, 8 * matrices, 8), range(lane % 4 * 2, lane % 4 * 2 + 2)
+    else:
+        starts, rows = range(0, 8 * matrices, 8), range(lane // 4, lane // 4 + 1)
+    return [start + row for start in starts for row in rows]
+
+
+def _name_matrix_row_lanes(details: dict[str, Any]) -> None:
+    """Say which lanes give the row address of a matrix load or store in a race."""
+
+    for key in ("prior", "current"):
+        access = details.get(key)
+        if not isinstance(access, dict) or not isinstance(access.get("operation"), dict):
+            continue
+        operation, lane = access["operation"], access.get("lane")
+        if not isinstance(lane, int) or (lanes := _matrix_row_lanes(operation, lane)) is None:
+            continue
+        access["row_address_lanes"] = lanes
+        if lanes == [lane] or not isinstance(details.get("message"), str):
+            continue
+        *rest, last = map(str, lanes)
+        named = f"lanes {', '.join(rest)} or {last}" if rest else f"lane {last}"
+        verb = "writes" if access.get("access_kind") == "write" else "receives"
+        details["message"] += (
+            f"; the data warp {operation.get('global_warp_id')} lane {lane} {verb} is in a row "
+            f"whose address is the operand of {named}"
+        )
 
 
 def _serialized_source_span_has_line(value: Any) -> bool:
