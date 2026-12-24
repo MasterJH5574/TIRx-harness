@@ -8596,6 +8596,22 @@ impl RaceShadow {
         Ok(clock)
     }
 
+    /// Whether `fork_async_token_after_clock` can give `token` a clock, for an
+    /// issue path that needs no clock before the numeric operation.
+    pub(crate) fn validate_async_token_fork(
+        &self,
+        warp_id: usize,
+        token: &AsyncTokenId,
+    ) -> Result<(), RaceShadowError> {
+        self.local_warp_id(warp_id)?;
+        if self.active_async_actor_clocks.contains_key(token) {
+            return Err(RaceShadowError::DuplicateAsyncActor {
+                token: token.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// Compute the exact clock a new async actor would receive without
     /// publishing it. Transactional issue paths use this to validate all
     /// memory effects once before the numeric operation, then publish the same

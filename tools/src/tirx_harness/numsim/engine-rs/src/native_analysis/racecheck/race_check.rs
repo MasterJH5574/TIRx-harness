@@ -4385,19 +4385,13 @@ impl RaceCheckLaunchState {
                     issue.token()
                 )));
             }
-            let lane_order = state
+            state
                 .lane_shadow
                 .race_lane_order(operation.id().global_warp_id())
                 .map_err(EngineError::message)?;
             state
                 .shadow
-                .preview_async_token_after_clock(
-                    operation.id().global_warp_id(),
-                    operation.active_mask(),
-                    issue.token(),
-                    None,
-                    Some(&lane_order),
-                )
+                .validate_async_token_fork(operation.id().global_warp_id(), issue.token())
                 .map_err(|error| EngineError::message(error.to_string()))?;
             state.staged_async_group_issues.insert(
                 operation.id().clone(),
@@ -4439,20 +4433,14 @@ impl RaceCheckLaunchState {
                     operation.id()
                 )));
             }
+            state
+                .lane_shadow
+                .race_lane_order(operation.id().global_warp_id())
+                .map_err(EngineError::message)?;
             for member in batch.members() {
-                let lane_order = state
-                    .lane_shadow
-                    .race_lane_order(operation.id().global_warp_id())
-                    .map_err(EngineError::message)?;
                 state
                     .shadow
-                    .preview_async_token_after_clock(
-                        operation.id().global_warp_id(),
-                        member.operation().active_mask(),
-                        member.token(),
-                        None,
-                        Some(&lane_order),
-                    )
+                    .validate_async_token_fork(operation.id().global_warp_id(), member.token())
                     .map_err(|error| EngineError::message(error.to_string()))?;
             }
             state.staged_async_group_issues.insert(
