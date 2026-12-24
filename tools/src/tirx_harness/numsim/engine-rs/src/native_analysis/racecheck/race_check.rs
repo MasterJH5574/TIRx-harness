@@ -2588,6 +2588,13 @@ impl RaceCheckLaunchState {
     /// end of the launch.
     fn compact_finished_shard(&self, shard: &RaceCheckShard, state: &mut RaceCheckState) {
         let finished = (shard.global_warp_base..shard.global_warp_end).all(|warp| self.warp_exited(warp));
+        if finished {
+            // The clocks of a cluster's last accesses usually stay pending:
+            // only a later access or the end of the launch commits them, and
+            // no later access comes. Commit them here, or the cluster never
+            // drains.
+            Self::commit_pending_direct_segment(state);
+        }
         let drained = state.pending_direct_segment.is_none()
             && state.staged_compact_access.is_none()
             && state.staged_accesses.is_empty()
@@ -9248,6 +9255,148 @@ mod tests {
                 std::iter::empty(),
             );
         assert!(differential.records_resolved_transitions());
+    }
+
+    /// One warp-wide compact access, four bytes per lane from offset zero.
+    fn compact_access(
+        state: &RaceCheckLaunchState,
+        (warp, sequence): (usize, u64),
+        kind: PhysicalAccessKind,
+        space: PhysicalAccessSpace,
+        allocation: u64,
+    ) {
+        let operation = OperationContext::new(
+            DynamicOpId::new(0, warp, sequence, StaticOpId::new(99), []),
+            OperationKind::Load,
+            WarpMask::FULL,
+        );
+        let descriptor = PhysicalAccessDescriptor::new(kind, space, 4).unwrap();
+        let allocation = PhysicalAllocationId::new(allocation);
+        let lane_spans = std::array::from_fn(|lane| {
+            Some(PhysicalByteSpan::new(allocation, lane * 4, 4).unwrap())
+        });
+        let batch =
+            CompactPhysicalAccessBatch::new(&operation, descriptor, None, false, &lane_spans);
+        state
+            .apply_compact_physical_access_after_numeric(&batch)
+            .unwrap();
+    }
+
+    /// Whether the first cluster has a pending direct segment, and whether its
+    /// state was dropped.
+    fn pending_and_dropped(state: &RaceCheckLaunchState) -> (bool, bool) {
+        let state = state.race.race_shards[0].state.lock_if_built().unwrap();
+        (state.pending_direct_segment.is_some(), state.compacted)
+    }
+
+    fn direct_state(topology: LaunchTopology) -> RaceCheckLaunchState {
+        RaceCheckLaunchState::with_direct_summary_for_topology_and_global_write_allocations(
+            topology,
+            std::iter::empty(),
+        )
+    }
+
+    #[test]
+    fn a_finished_cluster_drops_its_state_although_its_last_accesses_were_pending() {
+        let state = direct_state(LaunchTopology::new(2, 1, 2).unwrap());
+        for warp in 0..2 {
+            compact_access(
+                &state,
+                (warp, 1),
+                PhysicalAccessKind::Read,
+                PhysicalAccessSpace::Shared,
+                7,
+            );
+        }
+
+        state.note_warp_exit(0);
+        assert_eq!(pending_and_dropped(&state), (true, false), "warp 1 still runs");
+        state.note_warp_exit(1);
+        assert_eq!(pending_and_dropped(&state), (false, true));
+
+        let result = state.result();
+        assert_eq!(result.status(), RaceCheckStatus::Clean);
+        assert_eq!(result.access_count(), 2);
+    }
+
+    #[test]
+    fn a_finished_cluster_keeps_its_state_for_a_bulk_copy_that_completes_at_exit() {
+        let topology = LaunchTopology::new(1, 1, 1).unwrap();
+        let context = topology.warp_contexts().next().unwrap();
+        let hub = AsyncGroupHub::new(topology);
+        let state = direct_state(topology);
+        let issue_operation = operation(0, 0, OperationKind::AsyncIssue);
+        let issue =
+            AsyncGroupIssueEffect::new(issue_operation.clone(), AsyncGroupDomain::Bulk, [], [])
+                .unwrap();
+        before(&state, &issue_operation, OperationEffect::AsyncGroupIssue(&issue)).unwrap();
+        hub.issue_exact(&context, issue.clone(), Vec::new()).unwrap();
+        after(&state, &issue_operation, OperationEffect::AsyncGroupIssue(&issue)).unwrap();
+        compact_access(
+            &state,
+            (0, 1),
+            PhysicalAccessKind::Read,
+            PhysicalAccessSpace::Shared,
+            7,
+        );
+
+        assert_eq!(pending_and_dropped(&state), (true, false));
+        state.note_warp_exit(0);
+        assert_eq!(pending_and_dropped(&state), (false, false), "the copy is open");
+        for group in hub.commit_open_bulk_groups_for_exit().unwrap() {
+            for action in [group.source_read_action(), group.full_action()] {
+                <RaceCheckMode as EngineModeImpl>::before_completion(
+                    &state,
+                    CompletionActionEffect::AsyncGroup(&action),
+                )
+                .unwrap();
+                let outcome = hub
+                    .apply_completion_action_detailed_with_outcome(&action, |_| Ok(()))
+                    .unwrap();
+                <RaceCheckMode as EngineModeImpl>::after_completion(
+                    &state,
+                    CompletionEffect::AsyncGroup(&outcome),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(state.live_async_group_token_count(), 0);
+        assert_eq!(state.result().status(), RaceCheckStatus::Clean);
+    }
+
+    #[test]
+    fn a_dropped_cluster_still_reports_its_unwaited_tmem_load_once() {
+        let state = direct_state(LaunchTopology::new(1, 1, 1).unwrap());
+        let load_operation = operation(0, 0, OperationKind::TcgenWork);
+        let access =
+            tmem_batch_range(load_operation.clone(), PhysicalAccessKind::Read, 99, 0, 4);
+        let load = TcgenWorkIssue::new(
+            load_operation.clone(),
+            1,
+            TcgenPipelineOperation::Load,
+            None,
+            [access],
+        )
+        .unwrap();
+        before(&state, &load_operation, OperationEffect::TcgenWorkIssue(&load)).unwrap();
+        after(&state, &load_operation, OperationEffect::TcgenWorkIssue(&load)).unwrap();
+        compact_access(
+            &state,
+            (0, 1),
+            PhysicalAccessKind::Write,
+            PhysicalAccessSpace::Tmem,
+            99,
+        );
+
+        assert_eq!(pending_and_dropped(&state), (true, false));
+        state.note_warp_exit(0);
+        assert_eq!(pending_and_dropped(&state), (false, true));
+        let result = state.result();
+        let reviews = result
+            .findings()
+            .iter()
+            .filter(|finding| finding.requires_unwaited_tmem_load_review());
+        assert_eq!((result.findings().len(), reviews.count()), (1, 1));
     }
 
     #[test]
