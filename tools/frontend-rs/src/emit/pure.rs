@@ -3328,7 +3328,7 @@ pub fn source_text(node: &ObjectRef) -> AResult<Option<String>> {
     if argument.downcast_ref::<TensorLoadObj>().is_some() {
         return Ok(Some(format!(
             "T.address_of({})",
-            crate::analyze::util::repr_text(&argument)?
+            crate::analyze::frontend::leading_text(&argument)?
         )));
     }
     Ok(None)
