@@ -830,7 +830,15 @@ pub struct WarpPrivateMemory {
 struct WarpPrivateFamilySpec {
     base: u64,
     bytes_per_lane: usize,
+    /// Where each thread's bytes start in the manager's part of the `.local`
+    /// window (`WarpPrivateFamily::window_base`).
+    window_base: u64,
 }
+
+/// Families lie in the `.local` window in the order they were allocated, as
+/// aligned as the generated CUDA declares its arrays and with a gap after each,
+/// so that an address just past one names that one.
+const LOCAL_WINDOW_ALIGNMENT: u64 = 64;
 
 /// One per-warp backing of every warp of a launch: a LOCAL or REG buffer of a
 /// generated kernel. `get(global_warp_id)` is that warp's allocation, with the
@@ -856,6 +864,22 @@ impl WarpPrivateFamily {
         self.memory
             .as_ref()?
             .family_allocation(self.index, global_warp_id)
+    }
+
+    /// The first byte's address in this manager's part of the `.local` window,
+    /// the same in every thread; None for the empty family.
+    pub(crate) fn window_base(&self) -> Option<u64> {
+        let families = self
+            .memory
+            .as_ref()?
+            .families
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        families.get(self.index).map(|spec| spec.window_base)
+    }
+
+    pub(crate) const fn index(&self) -> usize {
+        self.index
     }
 
     /// Every allocation's bytes per lane; None for the empty family.
@@ -960,12 +984,43 @@ impl WarpPrivateMemory {
             .families
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        families.push(WarpPrivateFamilySpec { base, bytes_per_lane });
+        // Address 0 stays null.
+        let window_base = match families.last() {
+            None => LOCAL_WINDOW_ALIGNMENT,
+            Some(last) => (last.window_base + last.bytes_per_lane as u64)
+                .next_multiple_of(LOCAL_WINDOW_ALIGNMENT)
+                + LOCAL_WINDOW_ALIGNMENT,
+        };
+        families.push(WarpPrivateFamilySpec { base, bytes_per_lane, window_base });
         Ok(WarpPrivateFamily {
             memory: Some(self.clone()),
             index: families.len() - 1,
             bytes_per_lane,
         })
+    }
+
+    /// The family whose bytes, or the gap after them, hold an address of this
+    /// manager's part of the `.local` window, and the byte offset in it.
+    pub(crate) fn family_at_window(&self, address: u64) -> Option<(WarpPrivateFamily, i64)> {
+        let families = self
+            .families
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = families
+            .partition_point(|spec| spec.window_base <= address)
+            .checked_sub(1)?;
+        let spec = families[index];
+        let offset = address - spec.window_base;
+        // The last family has no successor to end its gap.
+        (offset < (spec.bytes_per_lane as u64).next_multiple_of(LOCAL_WINDOW_ALIGNMENT) + LOCAL_WINDOW_ALIGNMENT)
+            .then(|| {
+                let family = WarpPrivateFamily {
+                    memory: Some(self.clone()),
+                    index,
+                    bytes_per_lane: spec.bytes_per_lane,
+                };
+                (family, offset as i64)
+            })
     }
 
     fn family_allocation(&self, index: usize, global_warp_id: usize) -> Option<WarpPrivateAllocation> {

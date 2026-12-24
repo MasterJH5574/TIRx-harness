@@ -292,6 +292,9 @@ impl<'a> Emitter<'a> {
         value: Option<RustValue>,
         active_mask: &str,
     ) -> AResult<RustValue> {
+        if space == "local" {
+            return self.emit_local_operand_pointer(address, value, active_mask);
+        }
         let value = match value {
             Some(value) => value,
             None => {
@@ -307,18 +310,58 @@ impl<'a> Emitter<'a> {
         if space.starts_with("shared") {
             return self.emit_raw_shared_pointer(address, Some(value), active_mask);
         }
-        if space == "local" {
+        self.emit_raw_generic_pointer(value, active_mask)
+    }
+
+    /// The address operand of a `.local` access, which PTX takes inside the
+    /// window. A pointer that TIRx converts in place keeps its array, so that
+    /// an access past it is out of bounds even where the window holds another
+    /// array. Any other operand holds the author's own `cvta.to.local` result;
+    /// a pointer there is a generic address, on which the access faults.
+    fn emit_local_operand_pointer(
+        &mut self,
+        address: &ObjectRef,
+        value: Option<RustValue>,
+        active_mask: &str,
+    ) -> AResult<RustValue> {
+        let (base, offset) = match address.downcast_ref::<CallObj>() {
+            Some(call)
+                if value.is_none() && call_op_name(call)?.as_deref() == Some("tirx.ptx.addr") =>
+            {
+                let (base, _, offset) = crate::emit::ptx_addr::ptx_addr_parts(self.ctx, address)?;
+                (base, offset)
+            }
+            _ => (address.clone(), 0),
+        };
+        let source = match (&value, base.downcast_ref::<CallObj>()) {
+            (None, Some(call)) => super::raw_memory::local_conversion_source(call)?,
+            _ => None,
+        };
+        let converted = source.is_some();
+        let value = match value {
+            Some(value) => value,
+            None => self.emit_expr(source.as_ref().unwrap_or(&base))?,
+        };
+        let pointer = self.control_name("local_operand");
+        if value.rust_type == "PhysicalPtr" || converted {
+            let value = self.emit_raw_generic_pointer(value, active_mask)?;
+            let resolved = if converted {
+                format!("converted_to_local({active_mask})")
+            } else {
+                format!("local_operand(&physical, {active_mask})")
+            };
+            self.emit_line(&format!(
+                "let {pointer} = physical_ptr_byte_offset(&({}), &WarpValue::splat({offset}_i64), 1_usize, {active_mask})?.{resolved}?;",
+                value.code
+            ));
+        } else {
             let bits = self.as_warp_value(value);
-            return Ok(RustValue::new(
-                format!(
-                    "PhysicalPtr::integer(({}).clone().map(|_, value| value as u64))",
-                    bits.code
-                ),
-                "PhysicalPtr",
-                Uniformity::Varying,
+            self.emit_line(&format!(
+                "let {pointer} = physical_ptr_from_local_addresses_u64(&physical, &({}).clone().map(|_, value| (value as u64).wrapping_add({offset}_i64 as u64)), {active_mask})?;",
+                bits.code
             ));
         }
-        self.emit_raw_generic_pointer(value, active_mask)
+        Ok(RustValue::new(pointer, "PhysicalPtr", Uniformity::Varying))
     }
 
     /// The global tensor parameter `G` a pointer expression is derived from:

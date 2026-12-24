@@ -101,7 +101,7 @@ pub fn cvta_parts(decoded: &DecodedPtx) -> AResult<CvtaParts> {
     let ptx_type = decoded.modifier("type")?;
     if dir != "to"
         || ptx_type != "u64"
-        || !["shared", "shared::cta", "shared::cluster", "global"].contains(&space)
+        || !["shared", "shared::cta", "shared::cluster", "global", "local"].contains(&space)
     {
         return unsupported(format!(
             "{op_name} requires a modeled cvta.to space and u64, got {{'dir': {:?}, 'space': {:?}, 'type': {:?}}}",
@@ -212,6 +212,23 @@ pub fn emit(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<RustValue>>
 }
 
 impl<'a> Emitter<'a> {
+    /// `cvta.to.local` of a pointer: its uint64 address inside the window. Only
+    /// a pointer names thread-private storage; the engine gives local memory no
+    /// generic number.
+    pub(super) fn local_window_address(&mut self, pointer: RustValue) -> AResult<RustValue> {
+        let pointer = if pointer.rust_type == "PhysicalPtr" {
+            pointer
+        } else {
+            self.emit_raw_generic_pointer(pointer, "ctx.active_mask()")?
+        };
+        let result = self.control_name("local_window_address");
+        self.emit_line(&format!(
+            "let {result} = ({}).local_addresses_u64(ctx.active_mask())?;",
+            pointer.code
+        ));
+        Ok(RustValue::new(result, "u64", Uniformity::Varying))
+    }
+
     fn emit_ptx_address_query(
         &mut self,
         decoded: &DecodedPtx,
@@ -338,6 +355,17 @@ impl<'a> Emitter<'a> {
         };
         if let Some((destination, source, space, generic)) = conversion {
             let bits = self.emit_expr(source)?;
+            if space == "local" {
+                let address = self.local_window_address(bits)?;
+                return self.emit_explicit_buffer_store(
+                    destination,
+                    address,
+                    source_op_id,
+                    None,
+                    None,
+                    None,
+                );
+            }
             let bits = self.observe_pointer_bits(bits);
             let bits = self.as_warp_value(bits);
             let result = self.control_name("cvta_address");

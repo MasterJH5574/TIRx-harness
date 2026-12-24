@@ -122,10 +122,11 @@ pub fn resolve_legacy_memory_call(
             parsed.target_dtype = Some(target_dtype);
             Ok(parsed)
         }
-        "tirx.cuda.cvta_generic_to_shared" => {
+        "tirx.cuda.cvta_generic_to_shared" | "tirx.cuda.cvta_generic_to_local" => {
             let args = require_arity(call, 1)?;
-            if dtype_of(node)? != "uint32" || dtype_of(&args[0])? != "handle" {
-                return unsupported(format!("{op_name} requires handle input and uint32 result"));
+            let result = if op_name.ends_with("local") { "uint64" } else { "uint32" };
+            if dtype_of(node)? != result || dtype_of(&args[0])? != "handle" {
+                return unsupported(format!("{op_name} requires handle input and {result} result"));
             }
             let mut parsed = LegacyMemoryCall::new(op_name);
             parsed.address = Some(args[0].clone());
@@ -742,6 +743,21 @@ fn shared_address_decode_lines(pointer: &str, result: &str) -> [String; 2] {
     ]
 }
 
+/// The pointer whose `.local` address TIRx passes to an access:
+/// `reinterpret(cvta_generic_to_local(pointer))`.
+pub(super) fn local_conversion_source(call: &CallObj) -> AResult<Option<ObjectRef>> {
+    if call_op_name(call)?.as_deref() != Some("tirx.reinterpret") || call.args.len() != 1 {
+        return Ok(None);
+    }
+    let argument = oref(call.args[0].clone());
+    let Some(conversion) = argument.downcast_ref::<CallObj>() else {
+        return Ok(None);
+    };
+    Ok((call_op_name(conversion)?.as_deref() == Some("tirx.cuda.cvta_generic_to_local")
+        && conversion.args.len() == 1)
+        .then(|| oref(conversion.args[0].clone())))
+}
+
 fn ptx_bits(ptx_type: &str) -> i64 {
     ptx_type[1..].parse().expect("validated PTX type width")
 }
@@ -755,6 +771,8 @@ impl<'a> Emitter<'a> {
                 && call.args.len() == 1
             {
                 address = oref(call.args.get(0).ok_or_else(|| crate::analyze::util::ffi_error("array index out of bounds"))?);
+            } else if let Some(source) = local_conversion_source(call)? {
+                address = source;
             }
         }
         let Some(call) = address.downcast_ref::<CallObj>() else {
@@ -1515,6 +1533,10 @@ pub fn emit_legacy(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<Rust
             .with_call_expr(call.node, |emitter| match call.op_name.as_str() {
                 "tirx.ptr_byte_offset" => emitter.emit_ptr_byte_offset(&parts),
                 "tirx.cuda.cvta_generic_to_shared" => emitter.emit_cvta_shared(&parts),
+                "tirx.cuda.cvta_generic_to_local" => {
+                    let pointer = emitter.emit_expr(parts.address.as_ref().expect("address"))?;
+                    emitter.local_window_address(pointer)
+                }
                 other => crate::analyze::util::not_covered(format!(
                     "raw memory expression {other} has no lowering"
                 )),
