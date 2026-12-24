@@ -59,7 +59,7 @@ def _store_kernel(form, row):
         if warp == 0:
             T.ptx[mnemonic](shared.ptr_to([lane * 16]), r[0], r[1], r[2], r[3])
         elif lane < 16:
-            shared[row * 16 + lane] = T.uint8(0)
+            shared[row * 16 + lane] = T.uint8(1)
 
     return matrix_store_races_with_a_store
 
