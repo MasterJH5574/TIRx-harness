@@ -1001,7 +1001,7 @@ fn raw_tcgen05_shared_source(
     start_address: usize,
     issuing_lane: usize,
 ) -> Result<RuntimeBuffer, EngineError> {
-    let mut root: Option<(std::sync::Arc<Vec<crate::SharedAllocation>>, usize, usize)> = None;
+    let mut root: Option<(std::sync::Arc<crate::CtaSharedAllocations>, usize, usize)> = None;
     let mut readable = false;
     for candidate in candidates {
         let candidate_base = runtime_buffer_base(candidate);
@@ -8195,7 +8195,7 @@ mod tests {
     #[test]
     fn mxf8f6f4_mn_major_offset_matches_ptx_canonical_layout() {
         let source = RuntimeBuffer::Shared {
-            allocations: Arc::new(Vec::new()),
+            allocations: Arc::new(Vec::new().into()),
             byte_offset: 0,
             byte_len: 4096,
             backing_byte_len: 4096,
@@ -8423,7 +8423,7 @@ mod tests {
     fn fp4_absolute_ldo_maps_a_k96_straddle_and_rejects_other_consumers() {
         use RawTcgenMatrixDescriptorLayout::{Sm100, Sm103, Sm107};
         let source = RuntimeBuffer::Shared {
-            allocations: Arc::new(Vec::new()),
+            allocations: Arc::new(Vec::new().into()),
             byte_offset: 0,
             byte_len: 65536,
             backing_byte_len: 65536,
@@ -8970,7 +8970,7 @@ mod tests {
         let lane_seven = WarpMask::from_lanes([7]).unwrap();
         let restricted = RuntimeBuffer::AccessView {
             buffer: Arc::new(RuntimeBuffer::Shared {
-                allocations: Arc::new(Vec::new()),
+                allocations: Arc::new(Vec::new().into()),
                 byte_offset: 0,
                 byte_len: 16,
                 backing_byte_len: 16,
@@ -9096,7 +9096,7 @@ mod tests {
     #[test]
     fn shared_descriptor_swizzles_the_absolute_virtual_address() {
         let source = RuntimeBuffer::Shared {
-            allocations: Arc::new(Vec::new()),
+            allocations: Arc::new(Vec::new().into()),
             byte_offset: 0,
             byte_len: 512,
             backing_byte_len: 512,
@@ -9126,7 +9126,7 @@ mod tests {
         );
 
         let unified_source = RuntimeBuffer::Shared {
-            allocations: Arc::new(Vec::new()),
+            allocations: Arc::new(Vec::new().into()),
             byte_offset: 0,
             byte_len: 656,
             backing_byte_len: 656,
@@ -9145,14 +9145,14 @@ mod tests {
     #[test]
     fn shared_descriptor_resolution_rejects_distinct_overlapping_backings() {
         let first = RuntimeBuffer::Shared {
-            allocations: Arc::new(Vec::new()),
+            allocations: Arc::new(Vec::new().into()),
             byte_offset: 0,
             byte_len: 16,
             backing_byte_len: 16,
             virtual_base: 0,
         };
         let second = RuntimeBuffer::Shared {
-            allocations: Arc::new(Vec::new()),
+            allocations: Arc::new(Vec::new().into()),
             byte_offset: 0,
             byte_len: 16,
             backing_byte_len: 16,
@@ -9168,7 +9168,7 @@ mod tests {
 
     #[test]
     fn shared_descriptor_resolution_canonicalizes_aliases_of_one_backing() {
-        let allocations = Arc::new(Vec::new());
+        let allocations = Arc::new(Vec::new().into());
         let whole = RuntimeBuffer::Shared {
             allocations: Arc::clone(&allocations),
             byte_offset: 0,

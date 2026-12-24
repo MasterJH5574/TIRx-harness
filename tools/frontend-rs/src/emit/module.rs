@@ -1290,7 +1290,7 @@ fn local_shared_handles_method(item: &KernelItem) -> String {
         .map(|field| format!(".chain(local.{field}.iter_mut())"))
         .collect();
     format!(
-        "impl Kernel{}Buffers {{\n    fn with_local_shared_handles(&self) -> Self {{\n        let mut local = self.clone();\n        localize_shared_buffer_handles(local.{first}.iter_mut(){chained});\n        local\n    }}\n}}",
+        "impl Kernel{}Buffers {{\n    fn with_local_shared_handles(&self, context: &WarpContext) -> Self {{\n        let mut local = self.clone();\n        localize_shared_buffer_handles(context, local.{first}.iter_mut(){chained});\n        local\n    }}\n}}",
         item.index
     )
 }
@@ -1307,7 +1307,7 @@ fn cluster_buffers_select(item: &KernelItem) -> &'static str {
     if item.shared_handle_fields.is_empty() {
         ""
     } else {
-        "let buffers = cluster_buffers\n            .entry(artifact_warp_context(&warp).cluster_id())\n            .or_insert_with(|| Arc::new(buffers.with_local_shared_handles()))\n            .clone();"
+        "let context = artifact_warp_context(&warp);\n            let buffers = cluster_buffers\n            .entry(context.cluster_id())\n            .or_insert_with(|| Arc::new(buffers.with_local_shared_handles(&context)))\n            .clone();"
     }
 }
 

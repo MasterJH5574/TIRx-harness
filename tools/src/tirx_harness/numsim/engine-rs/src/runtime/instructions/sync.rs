@@ -1712,7 +1712,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 16).unwrap();
         PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 virtual_base: 0,
                 byte_offset: 0,
                 byte_len: 16,

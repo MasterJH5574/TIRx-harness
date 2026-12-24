@@ -10072,7 +10072,7 @@ mod tests {
     ) -> (Arc<RaceCheckLaunchState>, ExecutionReport) {
         let topology = LaunchTopology::new(1, 2, 1).unwrap();
         let physical = PhysicalMemory::new(topology);
-        let allocations = (0..2)
+        let allocations: Vec<_> = (0..2)
             .map(|cta_id| {
                 let owner = CtaId::new(topology, 0, cta_id).unwrap();
                 physical.shared().allocate_cta_zeroed(owner, 4).unwrap()
@@ -10081,7 +10081,7 @@ mod tests {
         // Both CTAs name CTA 0's DSM cell explicitly. This keeps the cluster
         // barrier HB regression in Racecheck's checked shared-memory domain.
         let buffer = RuntimeBuffer::RemoteShared {
-            allocations: Arc::new(allocations),
+            allocations: Arc::new(allocations.into()),
             byte_offsets: WarpValue::splat(0_i64),
             byte_len: 4,
             target_cta_ids: WarpValue::splat(0_i64),
@@ -10930,7 +10930,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 8).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 8,
                 backing_byte_len: 8,
@@ -11079,7 +11079,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 8).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 8,
                 backing_byte_len: 8,
@@ -11167,7 +11167,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 8).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 8,
                 backing_byte_len: 8,
@@ -11285,7 +11285,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 64).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 64,
                 backing_byte_len: 64,
@@ -12002,7 +12002,7 @@ mod tests {
         let owner = CtaId::new(topology, 0, 0).unwrap();
         let allocation = physical.shared().allocate_cta_zeroed(owner, 64).unwrap();
         let buffer = RuntimeBuffer::Shared {
-            allocations: Arc::new(vec![allocation]),
+            allocations: Arc::new(vec![allocation].into()),
             byte_offset: 0,
             byte_len: 64,
             backing_byte_len: 64,
@@ -12192,7 +12192,7 @@ mod tests {
         let owner = CtaId::new(topology, 0, 0).unwrap();
         let allocation = physical.shared().allocate_cta_zeroed(owner, 64).unwrap();
         let buffer = RuntimeBuffer::Shared {
-            allocations: Arc::new(vec![allocation]),
+            allocations: Arc::new(vec![allocation].into()),
             byte_offset: 0,
             byte_len: 64,
             backing_byte_len: 64,
@@ -12294,7 +12294,7 @@ mod tests {
         let owner = CtaId::new(topology, 0, 0).unwrap();
         let allocation = physical.shared().allocate_cta_zeroed(owner, 64).unwrap();
         let buffer = RuntimeBuffer::Shared {
-            allocations: Arc::new(vec![allocation]),
+            allocations: Arc::new(vec![allocation].into()),
             byte_offset: 0,
             byte_len: 64,
             backing_byte_len: 64,
@@ -12408,7 +12408,7 @@ mod tests {
         let allocation = physical.shared().allocate_cta_zeroed(owner, 64).unwrap();
         let pointer = PhysicalPtr::new(
             RuntimeBuffer::Shared {
-                allocations: Arc::new(vec![allocation]),
+                allocations: Arc::new(vec![allocation].into()),
                 byte_offset: 0,
                 byte_len: 64,
                 backing_byte_len: 64,
@@ -12570,7 +12570,7 @@ mod tests {
         let owner = CtaId::new(topology, 0, 0).unwrap();
         let allocation = physical.shared().allocate_cta_zeroed(owner, 4).unwrap();
         let buffer = RuntimeBuffer::Shared {
-            allocations: Arc::new(vec![allocation]),
+            allocations: Arc::new(vec![allocation].into()),
             byte_offset: 0,
             byte_len: 4,
             backing_byte_len: 4,
