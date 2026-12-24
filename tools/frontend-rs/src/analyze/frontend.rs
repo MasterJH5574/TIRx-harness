@@ -86,6 +86,9 @@ fn without_repeats(node: &ObjectRef, whole: usize) -> AResult<Option<ObjectRef>>
     let mapped = if let Some(store) = node.downcast_ref::<TensorStoreObj>() {
         // The printer visits the stored value before the indices.
         let value: PrimExpr = repeats.leave_out(oref(store.value.clone()))?.try_into()?;
+        // The text starts with the indices: the value must not use up the
+        // expressions that are printed whole, or the loop would widen them.
+        repeats.count = 0;
         let mut index = |index: PrimExpr| -> AResult<PrimExpr> {
             Ok(repeats.leave_out(oref(index))?.try_into()?)
         };
