@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import tirx_kernels.tirx_lite as txl
-from tirx_harness import synccheck
+from tirx_harness import racecheck, synccheck
 from tvm_tirx.backend.cuda.cpp.descriptors import encode_instr_descriptor_dense_uint32
 
 _SM100 = {"cuda": {"arch": "sm_100a"}}
@@ -42,6 +42,25 @@ def fractional_cache_policy():
     txl.device_entry(launch=txl.cuda.LaunchConfig(grid=1, block=32), backend_config=_SM100)
     policy = txl.local_scalar(txl.u64)
     txl.ptx.createpolicy.fractional.L2__evict_first.b64(policy)
+
+
+@txl.kernel()
+def pool_without_allocations(
+    source: txl.Tensor((32,), "float32"), out: txl.Tensor((32,), "float32")
+):
+    txl.device_entry(launch=txl.cuda.LaunchConfig(grid=1, block=32), backend_config=_SM100)
+    txl.smem_pool()
+    lane = txl.lane_id()
+    value = txl.local_scalar("float32")
+    txl.ptx.ld.global_.f32(value, source.ptr_to([lane]))
+    txl.ptx.st.global_.f32(out.ptr_to([lane]), value)
+
+
+@pytest.mark.parametrize("check", [synccheck, racecheck])
+def test_a_pool_without_allocations_is_checked(check):
+    bindings = {name: np.zeros(32, dtype=np.float32) for name in ("source", "out")}
+    report = check(pool_without_allocations.func, bindings)
+    assert report.verdict == "clean", report.to_dict()
 
 
 @pytest.mark.parametrize(

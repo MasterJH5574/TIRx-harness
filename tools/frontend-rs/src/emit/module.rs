@@ -826,7 +826,8 @@ fn backing_setup(
             "kernel:{kernel_name}:shared-memory virtual address span {shared_virtual_end} exceeds the {shared_descriptor_address_bits}-bit descriptor address space"
         ));
     }
-    if shared_virtual_end != 0 {
+    // A pool that allocates nothing still has a view, over a backing of zero bytes.
+    if !shared_virtual_bases.is_empty() {
         setup.push(format!(
             "        let {SHARED_BACKING_FIELD} = Arc::new(allocate_cta_shared(&physical, topology, {shared_virtual_end}).map_err(|error| PyValueError::new_err(error.to_string()))?);"
         ));

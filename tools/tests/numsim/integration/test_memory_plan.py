@@ -120,6 +120,13 @@ def zero_extent_pool_without_span_evidence(output: T.Tensor((1,), "uint32")):
 
 
 @T.function
+def empty_dynamic_pool(output: T.Tensor((1,), "uint32")):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32, dynamic_smem_bytes=0))
+    T.alloc_tensor(ty_args=[T.Tensor((0,), "uint8", scope="shared.dyn")])
+    output[0] = 7
+
+
+@T.function
 def repeated_tile_owner(output: T.Tensor((1,), "uint32")):
     T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
     storage = T.alloc_shared((2, 3), "uint32", layout=_PADDED_TILE)
@@ -368,6 +375,14 @@ def test_zero_extent_pool_owner_uses_only_concrete_view_span_evidence():
     assert _shared_backing_sizes(zero_extent_pool_uses_concrete_view_span) == [32]
     with pytest.raises(UnsupportedTIRxError, match="no positive static view span"):
         emitted_module(zero_extent_pool_without_span_evidence)
+
+
+def test_a_pool_that_allocates_nothing_has_a_backing_of_zero_bytes(tmp_path):
+    assert _shared_backing_sizes(empty_dynamic_pool) == [0]
+
+    module = numsim.transpile(empty_dynamic_pool, cache_dir=tmp_path)
+    result = numsim.Engine().run(module, {"output": np.zeros(1, dtype=np.uint32)})
+    np.testing.assert_array_equal(result.outputs["output"], np.array([7], dtype=np.uint32))
 
 
 @pytest.mark.parametrize(
