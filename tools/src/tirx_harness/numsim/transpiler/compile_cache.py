@@ -103,6 +103,9 @@ def split_configuration_identity() -> dict[str, int]:
 
 
 def _ensure_cache_root(root: Path) -> None:
+    # mkdir gives missing parents the default mode, which umask 0002 makes group-writable, and the
+    # parent of the compile and build caches is a cache root of its own.
+    root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     metadata = root.stat()
     if metadata.st_uid != os.getuid():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 
 import pytest
@@ -8,7 +9,7 @@ from tvm_ffi import Object
 
 from tests.numsim.support.kernels import lane_add
 from tirx_harness.numsim import UnsupportedTIRxError
-from tirx_harness.numsim.transpiler import compile_cache, suspend_scaffold
+from tirx_harness.numsim.transpiler import build, compile_cache, suspend_scaffold
 from tirx_harness.numsim.transpiler.artifact_template import emit_rust_module
 from tirx_harness.numsim.transpiler.build import generated_source_identity
 from tirx_harness.numsim.transpiler.frontend import (
@@ -96,6 +97,27 @@ def test_cached_compile_rebinds_the_current_source_spans(monkeypatch, tmp_path):
     assert leaves
     assert {leaf.source_name for leaf in leaves} == {"/tmp/relocated/lane_add.py"}
     assert min(leaf.line for leaf in leaves) >= 1001
+
+
+@pytest.mark.parametrize("first", ["compile", "build"])
+def test_a_new_cache_root_is_private_under_a_group_writable_umask(monkeypatch, tmp_path, first):
+    # An analysis compiles the module before the build looks at the cache root both caches share.
+    monkeypatch.delenv("NUMSIM_CACHE_DIR", raising=False)
+    monkeypatch.delenv("NUMSIM_BUILD_CACHE_DIR", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    root = compile_cache.default_cache_root()
+    previous = os.umask(0o002)
+    try:
+        if first == "compile":
+            compile_cache.compile_module_cached(lane_add, **_PLAIN)
+        else:
+            build._ensure_cache_root(build.default_build_cache_root())
+        build._ensure_cache_root(root)
+    finally:
+        os.umask(previous)
+
+    assert root == tmp_path / "xdg" / "tirx-numsim"
+    assert root.stat().st_mode & 0o777 == 0o700
 
 
 @pytest.mark.parametrize("changed_field", ["source_kind", "unsupported"])
