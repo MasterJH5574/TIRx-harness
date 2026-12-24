@@ -1304,6 +1304,71 @@ impl PhysicalPtr {
         Ok(addresses)
     }
 
+    /// `cvta.to.local`: the address inside the `.local` window of a pointer to
+    /// thread-private storage.
+    pub fn local_addresses_u64(&self, mask: WarpMask) -> Result<WarpValue<u64>, EngineError> {
+        let mut addresses = WarpValue::splat(0_u64);
+        for lane in mask {
+            if self.state.integer_lanes.contains(lane) {
+                let bits = self.raw_relative_byte_offset(lane)? as u64;
+                if bits != 0 && bits <= u64::from(u32::MAX) {
+                    return Err(EngineError::message(format!(
+                        "cvta.to.local takes a generic address, but its operand on lane {lane} is already an address inside a window"
+                    )));
+                }
+                return Err(self.unresolved_address_error(lane));
+            }
+            let leaf = peel_runtime_buffer_wrappers(&self.state.buffer, lane, ViewAccess::Address)?;
+            let (allocations, byte_offset, part) = match leaf {
+                RuntimeBuffer::Register { allocations, byte_offset, .. } => {
+                    (allocations, *byte_offset, 0)
+                }
+                RuntimeBuffer::Local { allocations, byte_offset, .. } => {
+                    (allocations, *byte_offset, LOCAL_WINDOW_SCALARS)
+                }
+                _ => {
+                    return Err(EngineError::message(
+                        "cvta.to.local requires a generic address of the thread's local memory",
+                    ));
+                }
+            };
+            let base = allocations.window_base().ok_or_else(|| {
+                EngineError::message("local pointer has no thread-private allocation")
+            })?;
+            addresses[lane] = (part + base)
+                .wrapping_add(byte_offset as u64)
+                .wrapping_add(self.raw_relative_byte_offset(lane)? as u64);
+        }
+        Ok(addresses)
+    }
+
+    /// The operand `cvta.to.local(self)` of a `.local` access. It keeps naming
+    /// its array, which an address inside the window alone does not.
+    pub fn converted_to_local(&self, mask: WarpMask) -> Result<Self, EngineError> {
+        self.local_addresses_u64(mask)?;
+        Ok(self.clone())
+    }
+
+    /// The operand of a `.local` access that nothing converts at the access:
+    /// integer bits are an address inside the window, while a pointer is a
+    /// generic address, on which the hardware faults.
+    pub fn local_operand(
+        &self,
+        physical: &PhysicalMemory,
+        mask: WarpMask,
+    ) -> Result<Self, EngineError> {
+        if let Some(lane) = (mask - self.state.integer_lanes).first_active() {
+            return Err(EngineError::message(format!(
+                "a .local access takes an address inside the local window, but its operand is a generic pointer on lane {lane}"
+            )));
+        }
+        let mut addresses = WarpValue::splat(0_u64);
+        for lane in mask {
+            addresses[lane] = self.raw_relative_byte_offset(lane)? as u64;
+        }
+        physical_ptr_from_local_addresses_u64(physical, &addresses, mask)
+    }
+
     pub fn resolve_uniform_shared_address_u32(
         &self,
         context: &WarpContext,
@@ -2390,6 +2455,71 @@ fn physical_ptr_from_addresses_u64(
             }
         };
         merged.store(&pointer, lane_mask)?;
+    }
+    merged.load(mask)
+}
+
+/// The `.local` window holds arrays (REG backings) in its low half and scalars
+/// (LOCAL backings) in its high half. Its addresses fit in 32 bits, as the
+/// hardware's do.
+const LOCAL_WINDOW_SCALARS: u64 = 1 << 31;
+
+/// Resolve addresses inside the `.local` window (`cvta.to.local` results and
+/// arithmetic on them) to the thread's own storage. All of it is modeled, so an
+/// address that names none of it is out of bounds.
+pub fn physical_ptr_from_local_addresses_u64(
+    physical: &PhysicalMemory,
+    addresses: &WarpValue<u64>,
+    mask: WarpMask,
+) -> Result<PhysicalPtr, EngineError> {
+    let mut merged = PhysicalPtrSlot::new();
+    let mut remaining = mask;
+    while let Some(first) = remaining.first_active() {
+        let scalars = addresses[first] >= LOCAL_WINDOW_SCALARS;
+        let (memory, part) = if scalars {
+            (physical.local(), LOCAL_WINDOW_SCALARS)
+        } else {
+            (physical.registers(), 0)
+        };
+        let Some((family, _)) = memory.family_at_window(addresses[first] - part) else {
+            if addresses[first] != 0 {
+                return Err(EngineError::out_of_bounds(format!(
+                    "address outside the thread's local memory on lane {first}"
+                )));
+            }
+            // The consuming instruction reports null, as in the other spaces.
+            let lane = WarpMask::from_bits(1_u32 << first);
+            merged.store(&PhysicalPtr::null(), lane)?;
+            remaining = remaining - lane;
+            continue;
+        };
+        // Threads mostly address one array: resolve all of its lanes together.
+        let mut lanes = 0_u32;
+        let mut offsets = WarpValue::splat(0_i64);
+        for lane in remaining {
+            if (addresses[lane] >= LOCAL_WINDOW_SCALARS) != scalars {
+                continue;
+            }
+            if let Some((other, offset)) = memory.family_at_window(addresses[lane] - part) {
+                if other.index() == family.index() {
+                    lanes |= 1_u32 << lane;
+                    offsets[lane] = offset;
+                }
+            }
+        }
+        let lanes = WarpMask::from_bits(lanes);
+        let byte_len = family.bytes_per_lane().unwrap_or(0);
+        let allocations = Arc::new(family);
+        let buffer = if scalars {
+            RuntimeBuffer::Local { allocations, byte_offset: 0, byte_len }
+        } else {
+            RuntimeBuffer::Register { allocations, byte_offset: 0, byte_len }
+        };
+        merged.store(&PhysicalPtr::new(buffer, offsets, 1), lanes)?;
+        remaining = remaining - lanes;
+    }
+    if mask.is_empty() {
+        return Ok(PhysicalPtr::null());
     }
     merged.load(mask)
 }

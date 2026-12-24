@@ -39,6 +39,7 @@ pub fn pointer_call(call: &CallObj) -> AResult<PointerCall> {
             | "tirx.ptr_byte_offset"
             | "tirx.handle_add_byte_offset"
             | "tirx.cuda.cvta_generic_to_shared"
+            | "tirx.cuda.cvta_generic_to_local"
             | "tirx.cuda.smem_addr_from_u64"
             | "tirx.cuda.sm100_mbarrier_addr",
         ) if !call.args.is_empty() => PointerCall::Forward(oref(call.args.get(0).ok_or_else(|| ffi_error("missing pointer argument 0"))?)),

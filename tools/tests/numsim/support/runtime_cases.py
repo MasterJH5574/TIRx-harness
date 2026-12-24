@@ -1329,6 +1329,12 @@ RUNTIME_CASES = (
         ),
     ),
     RuntimeCase(
+        target_ids=("call:tirx.cuda.cvta_generic_to_local",),
+        tests=(
+            "integration/test_local_window_addresses.py::test_local_access_reads_what_it_stored",
+        ),
+    ),
+    RuntimeCase(
         target_ids=("call:tirx.ptx.addr",),
         tests=("runtime/test_ptx_addr_runtime.py::test_ptx_addr_applies_a_signed_byte_offset",),
     ),
