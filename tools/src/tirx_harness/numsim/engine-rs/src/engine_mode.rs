@@ -452,6 +452,17 @@ pub(crate) trait EngineModeImpl: Send + Sync + 'static {
     ) -> Result<(), EngineError> {
         Ok(())
     }
+    /// Observe a warp that runs as two lane groups in turns. `sequence` numbers
+    /// the next operation of the warp.
+    fn lane_groups(
+        _state: &Self::LaunchState,
+        _warp_id: usize,
+        _change: LaneGroupChange,
+        _sequence: u64,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Observe one boundary of the mandatory `.sync` rendezvous built into a
     /// collective warp memory instruction. Callers invoke this immediately
     /// before the access and again after the access has completed so prior
@@ -463,6 +474,18 @@ pub(crate) trait EngineModeImpl: Send + Sync + 'static {
     ) -> Result<(), EngineError> {
         Ok(())
     }
+}
+
+/// What happens to a lane group of a warp; see `sync_causality::WHOLE_WARP_GROUP`
+/// for the numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneGroupChange {
+    /// The group splits into two parts.
+    Fork(u64),
+    /// The group runs next.
+    Select(u64),
+    /// Both parts of the group have ended.
+    Join(u64),
 }
 
 /// Keep global-transaction locking out of NumSim and checkers that do not

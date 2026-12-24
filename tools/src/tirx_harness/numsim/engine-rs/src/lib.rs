@@ -224,9 +224,9 @@ pub(crate) use sync_causality::{
     SyncVectorClock,
 };
 pub(crate) use sync_check::{
-    SyncCheckEffectKind, SyncCheckEffectOutcome, SyncCheckEffectRecord, SyncCheckFinding,
-    SyncCheckIncompleteReason, SyncCheckLaunchState, SyncCheckMode, SyncCheckProtocolError,
-    SyncCheckResult, SyncCheckStatus, SyncCheckWaitState,
+    LaneGroupSpan, SyncCheckEffectKind, SyncCheckEffectOutcome, SyncCheckEffectRecord,
+    SyncCheckFinding, SyncCheckIncompleteReason, SyncCheckLaunchState, SyncCheckMode,
+    SyncCheckProtocolError, SyncCheckResult, SyncCheckStatus, SyncCheckWaitState,
 };
 #[cfg(feature = "python")]
 pub(crate) use sync_check_python::build_native_sync_check_phase_result;

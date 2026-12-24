@@ -22,7 +22,7 @@ from .cases import (
     ExecutionAssumptions,
     NumSimCase,
 )
-from .errors import NumSimBuildError, NumSimExecutionError
+from .errors import NumSimBuildError, NumSimError, NumSimExecutionError
 from .host_abi import HostAbiContract, HostAbiError, HostBindingSlot, build_host_abi
 from .report import Mismatch, NumSimReport
 from .transpiler import native_frontend
@@ -462,13 +462,28 @@ class Engine:
         assumptions: ExecutionAssumptions | None = None,
         outputs: Iterable[str] | Mapping[str, str] | None = None,
     ) -> NumSimResult:
-        execution = self._prepare_execution(
-            module,
-            inputs,
-            outputs=outputs,
-            assumptions=assumptions,
-        )
-        return self._execute_prepared(module, execution, subset=subset)
+        def execute(module: CompiledModule) -> NumSimResult:
+            execution = self._prepare_execution(
+                module,
+                inputs,
+                outputs=outputs,
+                assumptions=assumptions,
+            )
+            return self._execute_prepared(module, execution, subset=subset)
+
+        try:
+            return execute(module)
+        except NumSimExecutionError as error:
+            if "executor deadlock after" not in str(error):
+                raise
+            split = _lane_group_module(module)
+            if split is None:
+                raise
+            try:
+                return execute(split)
+            except NumSimError:
+                # The second build only settles a deadlock when it runs to the end.
+                raise error from error.__cause__
 
     def run_synccheck_phase(
         self,
@@ -1053,6 +1068,34 @@ def transpile(
         _analysis_capable=analysis_capable,
         _analysis_checker=_analysis_checker,
     )
+
+
+def _lane_group_module(module: CompiledModule) -> CompiledModule | None:
+    """The build that runs both sides of a branch that can wait in turns, if it differs."""
+
+    from .transpiler.compile_cache import compile_module_cached
+    from .transpiler.suspend_scaffold import lane_groups
+
+    if module.source is None:
+        return None
+    try:
+        with lane_groups():
+            _spec, generated = compile_module_cached(
+                module.source,
+                analysis_capable=module._analysis_capable,
+                analysis_checker=module._analysis_checker,
+            )
+            if "control::run_lane_groups(" not in generated:
+                return None
+            return transpile(
+                module.source,
+                cache_dir=module.cache_dir,
+                _default_generated_opt_level=module._generated_opt_level,
+                _analysis_capable=module._analysis_capable,
+                _analysis_checker=module._analysis_checker,
+            )
+    except NumSimError:
+        return None
 
 
 def dump_rust(module: CompiledModule) -> str:

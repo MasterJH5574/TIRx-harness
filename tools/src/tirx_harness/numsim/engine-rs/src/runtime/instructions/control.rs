@@ -1,6 +1,8 @@
 //! Engine implementation of v2 control-flow and scheduling operations.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::task::Poll;
 
 use super::EngineError;
 use crate::abi::v2::transport::{engine, Address, ExecCtx, LaneMask, Shared, SiteId, R};
@@ -280,6 +282,60 @@ fn branch_context_entry(
         parent.with_active_mask(selected)
     };
     Ok(ExecCtx::from_inner(child))
+}
+
+/// Split a warp into two lane groups; the wrapped engines run one group each.
+#[inline(never)]
+pub fn fork_lane_groups(warp: &mut super::Engine) -> Result<[super::Engine; 2], EngineError> {
+    engine(warp).fork_lane_groups().map_err(Into::into)
+}
+
+/// Run two lane groups of one warp in turns until both have ended.
+///
+/// PTX schedules the threads of a warp independently, so while one group waits
+/// the other one runs on. The warp is blocked only when both groups are.
+pub async fn run_lane_groups<T, E: From<EngineError>>(
+    warp: &mut super::Engine,
+    first: impl Future<Output = Result<T, E>>,
+    second: impl Future<Output = Result<T, E>>,
+) -> Result<[T; 2], E> {
+    let warp = engine(warp);
+    let (mut first, mut second) = (std::pin::pin!(first), std::pin::pin!(second));
+    let (mut first_end, mut second_end) = (None, None);
+    std::future::poll_fn(move |context| {
+        if first_end.is_none() {
+            warp.select_lane_group(0).map_err(EngineError::from)?;
+            if let Poll::Ready(end) = first.as_mut().poll(context) {
+                first_end = Some(end?);
+            }
+        }
+        if second_end.is_none() {
+            warp.select_lane_group(1).map_err(EngineError::from)?;
+            if let Poll::Ready(end) = second.as_mut().poll(context) {
+                second_end = Some(end?);
+            }
+        }
+        match (first_end.take(), second_end.take()) {
+            (Some(first), Some(second)) => Poll::Ready(Ok([first, second])),
+            (first, second) => {
+                (first_end, second_end) = (first, second);
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+/// End the split after `run_lane_groups`; `lanes` are the lanes of each group.
+#[inline(never)]
+pub fn join_lane_groups(
+    warp: &mut super::Engine,
+    groups: [super::Engine; 2],
+    lanes: [LaneMask; 2],
+) -> Result<(), EngineError> {
+    engine(warp)
+        .join_lane_groups(groups, lanes.map(LaneMask::into_inner))
+        .map_err(Into::into)
 }
 
 /// Enter one dynamic native `for` body occurrence.  The body ordinal is a

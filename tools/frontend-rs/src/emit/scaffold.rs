@@ -74,6 +74,9 @@ split_thresholds! {
     // Once the root function holds this many lines, every further root run becomes a helper,
     // whatever its length: no generated function grows without bound.
     root_budget_lines: usize = 1024, unsplit = usize::MAX;
+    // Not a size: 1 runs the two sides of a varying branch that can wait in
+    // turns (lane_groups.rs).
+    split_lane_groups: i64 = 0, unsplit = 0;
 }
 
 fn static_positive_for_extent(loop_stmt: &ForObj) -> Option<i64> {
@@ -156,7 +159,7 @@ fn contains_word(body: &str, name: &str) -> bool {
 }
 
 impl CapturedSplitBody {
-    fn into_helper(self, name: String, arguments: Vec<SplitArgument>) -> SplitHelper {
+    pub fn into_helper(self, name: String, arguments: Vec<SplitArgument>) -> SplitHelper {
         let is_async = self.effects.suspend_count > 0;
         // Keep the helper signature and every call derived from one argument
         // list. Unused borrowed runtime handles need neither a parameter nor
@@ -533,7 +536,7 @@ impl<'a> Emitter<'a> {
     // Helpers and calls.
     // ------------------------------------------------------------------
 
-    fn split_arguments(&self, effects: &SplitEffects) -> Option<Vec<SplitArgument>> {
+    pub fn split_arguments(&self, effects: &SplitEffects) -> Option<Vec<SplitArgument>> {
         if effects.unsafe_reason.is_some() {
             return None;
         }
@@ -653,7 +656,7 @@ impl<'a> Emitter<'a> {
 
     /// Capture generated lines and effects, restoring the parent emission frame
     /// even when the body returns an error. Partition rollback belongs to the caller.
-    fn capture_split<T>(
+    pub fn capture_split<T>(
         &mut self,
         arm_depth: usize,
         borrow_non_copy: bool,

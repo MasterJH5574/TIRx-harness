@@ -907,6 +907,14 @@ impl<'a> Emitter<'a> {
         }
         if let Some(sequence) = stmt.downcast_ref::<SeqStmtObj>() {
             let statements: Vec<Stmt> = sequence.seq.iter().cloned().collect();
+            if self.splits_lane_groups() && !self.contains_current_loop_transfer(stmt)? {
+                let snapshot = self.scope_snapshot();
+                self.control_depth += 1;
+                let result = self.emit_lane_group_sequence(&statements, previous_sequence_stmt);
+                self.control_depth -= 1;
+                self.restore_scope(snapshot);
+                return result;
+            }
             if self.control_depth == 0 {
                 return self.emit_root_sequence(&statements, previous_sequence_stmt);
             }
@@ -988,7 +996,17 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         if let Some(branch) = stmt.downcast_ref::<IfObj>() {
-            return self.emit_if(stmt, branch, previous_sequence_stmt);
+            if self.splits_lane_groups()
+                && self.emit_lane_group_stmt(
+                    std::slice::from_ref(stmt),
+                    0,
+                    previous_sequence_stmt,
+                )? > 0
+            {
+                return Ok(());
+            }
+            let condition = self.emit_condition(branch)?;
+            return self.emit_if(stmt, branch, condition, previous_sequence_stmt);
         }
         if let Some(assertion) = stmt.downcast_ref::<AssertStmtObj>() {
             return self.emit_assert(&node, assertion);
@@ -1223,12 +1241,8 @@ impl<'a> Emitter<'a> {
         result
     }
 
-    fn emit_if(
-        &mut self,
-        stmt: &Stmt,
-        branch: &IfObj,
-        initial_stmt: Option<&Stmt>,
-    ) -> AResult<()> {
+    /// Evaluate a branch condition: a uniform `bool` or, when varying, a mask.
+    pub fn emit_condition(&mut self, branch: &IfObj) -> AResult<RustValue> {
         let mut condition = self.emit_expr(&oref(branch.condition.clone()))?;
         if condition.rust_type != "bool" {
             if !is_integer_rust_type(&condition.rust_type) {
@@ -1268,6 +1282,16 @@ impl<'a> Emitter<'a> {
                 ..RustValue::mask(condition_mask)
             };
         }
+        Ok(condition)
+    }
+
+    pub fn emit_if(
+        &mut self,
+        stmt: &Stmt,
+        branch: &IfObj,
+        condition: RustValue,
+        initial_stmt: Option<&Stmt>,
+    ) -> AResult<()> {
         if condition.uniformity == Uniformity::Uniform {
             if self.try_emit_root_uniform_if_split(branch, &condition, initial_stmt)? {
                 return Ok(());

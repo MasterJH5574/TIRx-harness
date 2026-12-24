@@ -650,6 +650,8 @@ impl PhysicalMbarrierArrivePlan {
 pub struct PhysicalMbarrierWaitPlan {
     barrier_id: PhysicalBarrierId,
     warp_id: usize,
+    /// The lanes that wait: lane groups of one warp can wait at the same time.
+    lanes: WarpMask,
     requested_phase: u64,
     conditional: bool,
     acquire: bool,
@@ -824,6 +826,10 @@ impl PhysicalMbarrierWaitPlan {
         self.warp_id
     }
 
+    pub const fn lanes(self) -> WarpMask {
+        self.lanes
+    }
+
     pub const fn requested_phase(self) -> u64 {
         self.requested_phase
     }
@@ -879,6 +885,7 @@ impl PhysicalMbarrierWaitPlan {
                 self.barrier_id,
                 self.requested_phase,
                 self.warp_id,
+                self.lanes,
                 operation,
                 lanes,
             )?
@@ -1668,6 +1675,7 @@ pub fn plan_physical_mbarrier_wait(
     Ok(Some(PhysicalMbarrierWaitPlan {
         barrier_id,
         warp_id: context.global_warp_id(),
+        lanes: mask,
         requested_phase,
         conditional: false,
         acquire: true,
@@ -1710,6 +1718,7 @@ pub fn plan_physical_mbarrier_wait_lanes(
         plan: PhysicalMbarrierWaitPlan {
             barrier_id,
             warp_id: context.global_warp_id(),
+            lanes: wait_mask,
             requested_phase,
             conditional: false,
             acquire: true,
@@ -1760,6 +1769,7 @@ pub fn plan_physical_mbarrier_state_wait_lanes(
             PhysicalMbarrierWaitPlan {
                 barrier_id,
                 warp_id: context.global_warp_id(),
+                lanes: mask,
                 requested_phase: state & 1,
                 conditional: false,
                 acquire: true,
@@ -1945,6 +1955,7 @@ async fn wait_physical_mbarrier_impl(
             barrier,
             phase,
             context.global_warp_id(),
+            mask,
             None,
             Some(WaitingLanes::new(mask, mask, context.launch_mask())),
         )?

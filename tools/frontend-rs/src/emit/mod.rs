@@ -21,6 +21,7 @@ pub mod control;
 pub mod cuda_helper;
 pub mod diagnostics;
 pub mod expr;
+pub mod lane_groups;
 pub mod layout;
 pub mod matrix;
 pub mod matrix_variants;

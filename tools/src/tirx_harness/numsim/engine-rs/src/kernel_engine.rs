@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::runtime::tcgen_work::{TcgenLaneSpans, tcgen_batch_from_lane_spans};
 
 use crate::engine_mode::{
-    CachedGlobalReadAccess, CachedGlobalReadFinish, GlobalMemoryProgressSnapshot,
+    CachedGlobalReadAccess, CachedGlobalReadFinish, GlobalMemoryProgressSnapshot, LaneGroupChange,
     begin_global_memory_transaction,
 };
 use crate::memory::ReadSource;
@@ -50,6 +50,7 @@ use crate::runtime::{
     TcgenMmaPipelineClass, TcgenPipelineOperation, TcgenWorkIssue, TcgenWorkKind,
 };
 use crate::spaces::PhysicalSemanticProgressSnapshot;
+use crate::sync_causality::WHOLE_WARP_GROUP;
 use crate::{
     AnalysisGapEffect, AnalysisGapKind, AsyncGroupDomain, AsyncGroupIssueBatchEffect,
     AsyncGroupIssueEffect, AsyncPayloadEffect, CompletionActionEffect, CompletionEffect,
@@ -395,6 +396,10 @@ pub struct WarpEngine<M: EngineMode> {
     context: WarpContext,
     kernel: KernelEngine<M>,
     next_operation_sequence: u64,
+    /// Set while lane groups run in turns: they number their operations together.
+    shared_operation_sequence: Option<Arc<AtomicU64>>,
+    /// Which lane group of the warp this engine runs.
+    lane_group: u64,
     loop_frames: Vec<LoopFrame>,
     loop_frames_snapshot: Option<Arc<[LoopFrame]>>,
     native_while_loops: Vec<NativeWhileLoopState>,
@@ -459,6 +464,8 @@ impl<M: EngineMode> WarpEngine<M> {
             context,
             kernel,
             next_operation_sequence: 0,
+            shared_operation_sequence: None,
+            lane_group: WHOLE_WARP_GROUP,
             loop_frames: Vec::new(),
             loop_frames_snapshot: None,
             native_while_loops: Vec::new(),
@@ -468,6 +475,104 @@ impl<M: EngineMode> WarpEngine<M> {
             tcgen_issue_memo: Mutex::new(TcgenIssueMemo::default()),
             tcgen_collectors: [0; crate::WARP_SIZE],
         }
+    }
+
+    /// Two engines of this warp, one for each of two lane groups that run in turns.
+    ///
+    /// They share the launch state, the lane states kept there and the operation
+    /// numbers. `join_lane_groups` ends the split.
+    pub(crate) fn fork_lane_groups(&mut self) -> Result<[Self; 2], EngineError> {
+        if self
+            .pending_unobserved_physical_operation
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+        {
+            return Err(EngineError::message(
+                "a warp cannot split into lane groups inside a physical operation",
+            ));
+        }
+        let sequence = self
+            .shared_operation_sequence
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(self.next_operation_sequence)));
+        if self.lane_group > u64::MAX / 4 {
+            return Err(EngineError::message("lane groups are nested too deeply"));
+        }
+        self.observe_lane_groups(LaneGroupChange::Fork(self.lane_group))?;
+        let group = |part| Self {
+            lane_group: 2 * self.lane_group + part,
+            loop_frames: self.loop_frames.clone(),
+            shared_operation_sequence: Some(Arc::clone(&sequence)),
+            tcgen_collectors: self.tcgen_collectors,
+            ..Self::new(self.context, self.kernel.clone())
+        };
+        Ok([group(0), group(1)])
+    }
+
+    /// The part of this warp that runs next, between a fork and its join.
+    pub(crate) fn select_lane_group(&self, part: u64) -> Result<(), EngineError> {
+        self.observe_lane_groups(LaneGroupChange::Select(2 * self.lane_group + part))
+    }
+
+    fn observe_lane_groups(&self, change: LaneGroupChange) -> Result<(), EngineError> {
+        let sequence = self
+            .shared_operation_sequence
+            .as_ref()
+            .map_or(self.next_operation_sequence, |shared| shared.load(Ordering::Relaxed));
+        M::lane_groups(
+            self.kernel.mode_state(),
+            self.context.global_warp_id(),
+            change,
+            sequence,
+        )
+    }
+
+    /// Continue as one warp after both lane groups arrived here. `lanes` holds the
+    /// lanes each group ran; joining does not order one group before the other.
+    pub(crate) fn join_lane_groups(
+        &mut self,
+        groups: [Self; 2],
+        lanes: [WarpMask; 2],
+    ) -> Result<(), EngineError> {
+        for (group, lanes) in groups.iter().zip(lanes) {
+            if group.loop_frames != self.loop_frames || !group.native_while_loops.is_empty() {
+                return Err(EngineError::message(
+                    "a lane group ended inside a loop the other group did not enter",
+                ));
+            }
+            for lane in lanes {
+                self.tcgen_collectors[lane] = group.tcgen_collectors[lane];
+            }
+            if self.shared_operation_sequence.is_none() {
+                let sequence = group
+                    .shared_operation_sequence
+                    .as_ref()
+                    .expect("a lane group shares its operation numbers");
+                self.next_operation_sequence = sequence.load(Ordering::Relaxed);
+            }
+        }
+        *self
+            .tcgen_issue_memo
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = TcgenIssueMemo::default();
+        if groups
+            .iter()
+            .any(|group| group.local_engine_progress.load(Ordering::Relaxed) != 0)
+        {
+            self.record_local_engine_progress();
+        }
+        // What the groups polled is not carried over, so an enclosing `while` waits
+        // for any progress of the launch.
+        if let Some(observation) = self
+            .while_body_observations
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_mut()
+        {
+            observation.requires_engine_progress = true;
+        }
+        self.observe_lane_groups(LaneGroupChange::Join(self.lane_group))
     }
 
     pub(crate) const fn context(&self) -> WarpContext {
@@ -1025,6 +1130,15 @@ impl<M: EngineMode> WarpEngine<M> {
     }
 
     fn take_operation_sequence(&mut self) -> Result<u64, EngineError> {
+        if let Some(shared) = &self.shared_operation_sequence {
+            // One warp is one task, so its groups never number at the same time.
+            let sequence = shared.load(Ordering::Relaxed);
+            let next = sequence
+                .checked_add(1)
+                .ok_or_else(|| EngineError::message("per-warp operation sequence overflow"))?;
+            shared.store(next, Ordering::Relaxed);
+            return Ok(sequence);
+        }
         let sequence = self.next_operation_sequence;
         self.next_operation_sequence = self
             .next_operation_sequence

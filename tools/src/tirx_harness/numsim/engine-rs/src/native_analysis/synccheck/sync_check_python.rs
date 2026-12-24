@@ -164,6 +164,7 @@ where
         let verification = py.detach(|| {
             verify_fixed_sync_programs(
                 sync_state.transition_log(),
+                &sync_state.lane_group_spans(),
                 options.fixed_sync_search_limits,
                 max_workers,
             )
@@ -314,7 +315,8 @@ pub fn build_native_sync_check_phase_result(
                 }
                 FixedSyncVerificationIncomplete::ProgramBuild { .. }
                 | FixedSyncVerificationIncomplete::ProgramModel { .. }
-                | FixedSyncVerificationIncomplete::FirstFailureStop { .. } => None,
+                | FixedSyncVerificationIncomplete::FirstFailureStop { .. }
+                | FixedSyncVerificationIncomplete::LaneGroupOrder { .. } => None,
             })
     });
     let coverage_resource_limit = fixed_resource_limit
@@ -858,6 +860,10 @@ fn fixed_sync_verification_incomplete_to_py<'py>(
     value.set_item("kind", "analysis_incomplete")?;
     value.set_item("message", reason.to_string())?;
     match reason {
+        FixedSyncVerificationIncomplete::LaneGroupOrder { operation } => {
+            value.set_item("reason", "lane_group_order")?;
+            value.set_item("operation", dynamic_op_to_py(py, operation)?)?;
+        }
         FixedSyncVerificationIncomplete::ProgramBuild { source } => {
             value.set_item("reason", "fixed_sync_program_build")?;
             value.set_item("source", source.to_string())?;
