@@ -8683,6 +8683,28 @@ impl RaceShadow {
         Ok(clock)
     }
 
+    /// Publish the clock `preview_advance_async_actor` computed for `token`
+    /// at the current revision: nothing changed since, so advancing the actor
+    /// again would only rebuild the same clock.
+    pub(crate) fn commit_previewed_async_actor(
+        &mut self,
+        token: &AsyncTokenId,
+        previewed: &RaceVectorClock,
+    ) -> Result<(), RaceShadowError> {
+        debug_assert_eq!(
+            self.preview_advance_async_actor(token).as_ref(),
+            Ok(previewed)
+        );
+        *self
+            .active_async_actor_clocks
+            .get_mut(token)
+            .ok_or_else(|| RaceShadowError::MissingAsyncActor {
+                token: token.clone(),
+            })? = previewed.clone();
+        self.bump_revision();
+        Ok(())
+    }
+
     pub(crate) fn apply_implicit_async_completion(
         &mut self,
         token: &AsyncTokenId,

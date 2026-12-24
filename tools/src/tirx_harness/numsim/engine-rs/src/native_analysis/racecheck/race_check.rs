@@ -6912,19 +6912,14 @@ impl RaceCheckLaunchState {
                 action.id().get()
             )));
         }
-        let token_clocks = if state.shadow.revision() == staged.shadow_revision
-            && staged.token_clocks.iter().all(|(token, expected)| {
+        // Every change of an actor's clock changes the revision, so at the
+        // staged revision the staged clocks are the actors' next clocks.
+        let token_clocks = if state.shadow.revision() == staged.shadow_revision {
+            for (token, previewed) in staged.token_clocks.iter() {
                 state
                     .shadow
-                    .preview_advance_async_actor(token)
-                    .is_ok_and(|clock| clock == *expected)
-            }) {
-            for (token, expected) in staged.token_clocks.iter() {
-                let committed = state
-                    .shadow
-                    .advance_async_actor(token)
+                    .commit_previewed_async_actor(token, previewed)
                     .map_err(|error| EngineError::message(error.to_string()))?;
-                debug_assert_eq!(&committed, expected);
             }
             let review_findings = state
                 .shadow
