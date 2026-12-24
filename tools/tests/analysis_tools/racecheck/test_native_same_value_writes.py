@@ -163,6 +163,12 @@ def assert_noted(result, constant=False):
     assert {note["constant"] for note in notes} == {constant}
     assert "[NOTE] unordered write/write" in report.format()
     assert "the two writes store the same value" in report.format()
+    # Only a literal is equal on any input: the report says that other writes are undecided.
+    assert (report.note is None) == constant
+    assert report.to_dict().get("note") == report.note
+    if not constant:
+        assert "does not cover unordered writes" in report.note
+        assert report.format().splitlines()[1] == report.note
 
 
 def assert_refused(result, differ=False):
