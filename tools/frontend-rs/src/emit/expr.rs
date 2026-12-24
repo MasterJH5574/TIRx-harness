@@ -656,6 +656,7 @@ impl<'a> Emitter<'a> {
         b: &ObjectRef,
         lhs: &RustValue,
         rhs: &RustValue,
+        promoted: bool,
     ) -> AResult<(String, String, String)> {
         let lhs_dtype = dtype_of(a)?;
         let rhs_dtype = dtype_of(b)?;
@@ -668,7 +669,11 @@ impl<'a> Emitter<'a> {
                 "{result_dtype} has a packed storage ABI but no ordinary vector arithmetic ABI"
             ));
         }
-        let target_type = expr_rust_type(self.ctx.schema, &result_dtype)?;
+        let target_type = if promoted {
+            "i32".to_owned()
+        } else {
+            expr_rust_type(self.ctx.schema, &result_dtype)?
+        };
         if target_type == "bool" {
             return unsupported("Boolean arithmetic is not implemented");
         }
@@ -858,10 +863,12 @@ impl<'a> Emitter<'a> {
     /// branch, as C code generation assigns each branch to a result variable
     /// of that type.
     fn emit_branch(&mut self, expr: &ObjectRef, dtype: Option<&str>) -> AResult<RustValue> {
-        let value = self.emit_expr(expr)?;
         match dtype {
-            Some(dtype) => self.coerce_dtype(value, dtype, "branch"),
-            None => Ok(value),
+            Some(dtype) => {
+                let value = self.emit_c_expr(expr)?;
+                self.coerce_dtype(value, dtype, "branch")
+            }
+            None => self.emit_expr(expr),
         }
     }
 
@@ -1247,7 +1254,26 @@ impl<'a> Emitter<'a> {
         self.instrument(expr, "TensorLoad", &[], value)
     }
 
+    /// `util::is_c_promoted` of kernel code. LLVM computes a host expression
+    /// in its own dtype.
+    pub fn is_c_promoted(&self, expr: &ObjectRef) -> bool {
+        self.integer_error_context != "python" && util::is_c_promoted(expr)
+    }
+
+    /// The expression converted to its dtype, as an assignment, a typed operand
+    /// or a typed variable does.
     pub fn emit_expr(&mut self, expr: &ObjectRef) -> AResult<RustValue> {
+        let value = self.emit_c_expr(expr)?;
+        if value.rust_type == "i32" && self.is_c_promoted(expr) {
+            return self.coerce_dtype(value, &dtype_of(expr)?, "narrowed");
+        }
+        Ok(value)
+    }
+
+    /// The expression as C evaluates it: a promoted 8- or 16-bit expression
+    /// (`is_c_promoted`) stays the `int` (`i32`) that an enclosing
+    /// operator, comparison or `Cast` reads.
+    pub(super) fn emit_c_expr(&mut self, expr: &ObjectRef) -> AResult<RustValue> {
         if self.diagnostics.invalid_values.contains(expr) {
             return Err(util::Failure::Recorded);
         }
@@ -1332,7 +1358,7 @@ impl<'a> Emitter<'a> {
             let key = oref(let_expr.var.clone());
             let previous = self.variables.get(&key).cloned();
             self.variables.set(key.clone(), binding);
-            let result = self.emit_expr(&oref(let_expr.body.clone()));
+            let result = self.emit_c_expr(&oref(let_expr.body.clone()));
             match previous {
                 None => {
                     self.variables.remove(&key);
@@ -1361,7 +1387,10 @@ impl<'a> Emitter<'a> {
             return self.emit_buffer_load_expr(expr, load);
         }
         if let Some(cast) = expr.downcast_ref::<CastObj>() {
-            let value = self.emit_expr(&oref(cast.value.clone()))?;
+            let value = self.emit_c_expr(&oref(cast.value.clone()))?;
+            if self.is_c_promoted(expr) {
+                return Ok(value);
+            }
             let target_dtype = dtype_of(expr)?;
             let result = self.coerce_dtype(value.clone(), &target_dtype, "cast")?;
             return self.instrument(expr, "Cast", &[&value], result);
@@ -1372,10 +1401,15 @@ impl<'a> Emitter<'a> {
         if self.ctx.schema.integer_binary_node_kinds.contains(kind) {
             let (a, b) = topology_operands(expr).expect("binary node");
             let lower = kind.to_lowercase();
-            let lhs = self.emit_expr(&a)?;
-            let lhs = self.materialize(lhs, &format!("{lower}_lhs"))?;
-            let rhs = self.emit_expr(&b)?;
-            let rhs = self.materialize(rhs, &format!("{lower}_rhs"))?;
+            let mut lhs = self.emit_c_expr(&a)?;
+            lhs = self.materialize(lhs, &format!("{lower}_lhs"))?;
+            let mut rhs = self.emit_c_expr(&b)?;
+            rhs = self.materialize(rhs, &format!("{lower}_rhs"))?;
+            let promoted = self.is_c_promoted(expr);
+            if promoted {
+                lhs = self.coerce_value(lhs, "i32", "promoted")?;
+                rhs = self.coerce_value(rhs, "i32", "promoted")?;
+            }
             if let Some(pointer_result) = self.emit_pointer_arithmetic(kind, &lhs, &rhs)? {
                 return Ok(pointer_result);
             }
@@ -1385,7 +1419,12 @@ impl<'a> Emitter<'a> {
                 return self.instrument(expr, kind, &[&lhs, &rhs], result);
             }
             let (lhs_code, rhs_code, rust_type) =
-                self.binary_numeric_operands(expr, &a, &b, &lhs, &rhs)?;
+                self.binary_numeric_operands(expr, &a, &b, &lhs, &rhs, promoted)?;
+            let kind = if promoted {
+                util::c_promoted_kind(kind, expr, &b)
+            } else {
+                kind
+            };
             let uniformity = join_uniformity([lhs.uniformity, rhs.uniformity]);
             let (code, requires_statement) = if is_integer_rust_type(&rust_type) {
                 render_integer_binary(
@@ -1435,8 +1474,8 @@ impl<'a> Emitter<'a> {
                 _ => "!=",
             };
             let (a, b) = topology_operands(expr).expect("comparison node");
-            let lhs = self.emit_expr(&a)?;
-            let rhs = self.emit_expr(&b)?;
+            let lhs = self.emit_c_expr(&a)?;
+            let rhs = self.emit_c_expr(&b)?;
             if let Some(pointer_result) =
                 self.emit_pointer_zero_comparison(kind, &a, &b, &lhs, &rhs)?
             {
@@ -1452,7 +1491,11 @@ impl<'a> Emitter<'a> {
                     "{lhs_dtype} has a packed storage ABI but no ordinary vector comparison ABI"
                 ));
             }
-            let operand_type = expr_rust_type(self.ctx.schema, &lhs_dtype)?;
+            let operand_type = if self.is_c_promoted(&a) || self.is_c_promoted(&b) {
+                "i32".to_owned()
+            } else {
+                expr_rust_type(self.ctx.schema, &lhs_dtype)?
+            };
             let lhs = self.observe_pointer_bits(lhs);
             let rhs = self.observe_pointer_bits(rhs);
             let (lhs_code, rhs_code) = if operand_type == "bool"
@@ -1517,14 +1560,19 @@ impl<'a> Emitter<'a> {
             if true_dtype != result_dtype || false_dtype != result_dtype {
                 return unsupported("Mixed-dtype Select branches require an explicit TIRx Cast");
             }
-            let result_type = expr_rust_type(self.ctx.schema, &result_dtype)?;
+            let promoted = self.is_c_promoted(expr);
+            let result_type = if promoted {
+                "i32".to_owned()
+            } else {
+                expr_rust_type(self.ctx.schema, &result_dtype)?
+            };
             let (result, condition, selected) = self.emit_conditional(
                 &condition_expr,
                 &true_expr,
                 &false_expr,
                 &result_type,
                 "select",
-                None,
+                promoted.then_some("int32"),
             )?;
             return self.instrument(expr, "Select", &[&condition, &selected], result);
         }

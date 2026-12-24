@@ -1439,7 +1439,7 @@ impl<'a> Emitter<'a> {
                 pointer.rust_type
             ));
         }
-        let offset = self.emit_expr(call.byte_offset.as_ref().expect("byte offset"))?;
+        let offset = self.emit_c_expr(call.byte_offset.as_ref().expect("byte offset"))?;
         let offset = self.as_i64(offset)?;
         let offset = self.as_warp_value(offset);
         let result = self.temp("ptr_byte_offset");

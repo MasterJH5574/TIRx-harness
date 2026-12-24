@@ -1,6 +1,7 @@
 //! Generation-side layout helpers: physical element offsets and owner
 //! coordinates.
 
+use tvm_tirx::ir::prim::Cast;
 use tvm_tirx::ir::{Expr, Var};
 
 use tvm_tirx::tvm_ffi::{Map, String as FfiString};
@@ -8,8 +9,28 @@ use crate::analyze::util::int_const;
 use crate::analyze::util::TensorVarExt;
 
 use super::super::analyze::layout::{buffer_layout, expr_any, int_any, layout_signature, op_binary};
-use super::super::analyze::util::{buffer_name, ffi_text, unsupported, AResult};
+use super::super::analyze::util::{
+    buffer_name, dtype_text, ffi_text, prim_dtype, prim_expr, prim_type, unsupported, AResult,
+};
 use super::Emitter;
+
+/// The indices as code generation widens them: an 8- or 16-bit index becomes
+/// `int` before the layout uses it, so `x + y` on `uint16` may exceed 65535.
+fn int_indices(indices: &[Expr]) -> AResult<Vec<Expr>> {
+    indices
+        .iter()
+        .map(|index| {
+            let narrow = prim_dtype(&index.ty).is_some_and(|dtype| {
+                matches!(dtype_text(dtype).as_str(), "int8" | "int16" | "uint8" | "uint16")
+            });
+            if !narrow {
+                return Ok(index.clone());
+            }
+            let index = crate::analyze::util::primitive(index)?;
+            prim_expr(Cast::new(prim_type("int32")?, index, tvm_tirx::ir::UNKNOWN_LOC)?)
+        })
+        .collect()
+}
 
 impl<'a> Emitter<'a> {
     fn mapped_axes(
@@ -51,6 +72,7 @@ impl<'a> Emitter<'a> {
     ) -> AResult<Expr> {
         let info = self.ctx.inspect_layout(buffer, &self.bindings)?;
         self.check_index_count(buffer, indices)?;
+        let indices = &int_indices(indices)?;
         let mut offset: Expr;
         if let Some(strides) = &info.explicit_strides {
             offset = int_const("int64", 0)?.into();
@@ -98,7 +120,7 @@ impl<'a> Emitter<'a> {
         indices: &[Expr],
     ) -> AResult<Vec<(String, Expr)>> {
         self.check_index_count(buffer, indices)?;
-        let mapped = self.mapped_axes(buffer, indices)?;
+        let mapped = self.mapped_axes(buffer, &int_indices(indices)?)?;
         let unsupported_axes: Vec<String> = mapped
             .iter()
             .map(|(axis, _)| axis.clone())
