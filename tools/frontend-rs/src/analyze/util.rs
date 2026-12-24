@@ -293,6 +293,75 @@ pub fn bitwise_expr(node: &ObjectRef) -> Option<(&'static str, Vec<ObjectRef>)> 
         .map(|value| ("bitwise_not", vec![oref(value.a.clone())]))
 }
 
+/// Whether C computes this 8- or 16-bit integer expression as an `int` that its
+/// dtype may not hold.
+///
+/// TIRx keeps the operands' dtype, but CUDA code generation prints the bare C
+/// operator, whose narrow operands are promoted to `int` (C11 6.3.1.1): for a
+/// `uint16` x, `x << 16` keeps its high half until the value is converted.
+/// Operators whose result always fits the dtype are left out; they matter only
+/// when an operand is itself such an expression.
+pub fn is_c_promoted(node: &ObjectRef) -> bool {
+    let narrow = |node: &ObjectRef| {
+        expr_type(node)
+            .and_then(|ty| prim_dtype(&ty))
+            .map(dtype_text)
+            .filter(|dtype| matches!(dtype.as_str(), "int8" | "int16" | "uint8" | "uint16"))
+    };
+    let Some(dtype) = narrow(node) else {
+        return false;
+    };
+    let any = |operands: &[ObjectRef]| operands.iter().any(is_c_promoted);
+    if let Some((name, operands)) = bitwise_expr(node) {
+        return match name {
+            "shift_left" | "bitwise_not" => true,
+            // Rust masks a count of the operand's own width or more.
+            "shift_right" => {
+                let bits = if dtype.ends_with('8') { 8 } else { 16 };
+                !int_imm(&operands[1]).is_some_and(|n| (0..bits).contains(&n)) || any(&operands)
+            }
+            _ => any(&operands),
+        };
+    }
+    if let Some(value) = node.downcast_ref::<CastObj>() {
+        // Code generation prints no conversion to the value's own dtype.
+        let value = oref(value.value.clone());
+        return narrow(&value).as_ref() == Some(&dtype) && is_c_promoted(&value);
+    }
+    if let Some(value) = node.downcast_ref::<SelectObj>() {
+        return any(&[oref(value.true_value.clone()), oref(value.false_value.clone())]);
+    }
+    if let Some(value) = node.downcast_ref::<LetObj>() {
+        return is_c_promoted(&oref(value.body.clone()));
+    }
+    match (kind(node), super::topology_operands(node)) {
+        (Some("Add" | "Sub" | "Mul"), Some(_)) => true,
+        (Some("Div" | "Mod" | "FloorDiv" | "FloorMod"), Some((a, b))) => {
+            // -128 / -1 leaves int8.
+            dtype.starts_with("int") || any(&[a, b])
+        }
+        (Some("Min" | "Max"), Some((a, b))) => any(&[a, b]),
+        _ => false,
+    }
+}
+
+/// The operator code generation prints for a promoted `kind`. An unsigned floor
+/// division is lowered to `/` and `%`, which truncate a promoted negative
+/// dividend toward zero, or by a power of two to `>>` and `&`, which floor it.
+pub fn c_promoted_kind(kind: &'static str, node: &ObjectRef, divisor: &ObjectRef) -> &'static str {
+    let unsigned = expr_type(node)
+        .and_then(|ty| prim_dtype(&ty))
+        .is_some_and(|dtype| dtype_text(dtype).starts_with("uint"));
+    if !unsigned || int_imm(divisor).is_some_and(|n| n > 0 && n & (n - 1) == 0) {
+        return kind;
+    }
+    match kind {
+        "FloorDiv" => "Div",
+        "FloorMod" => "Mod",
+        _ => kind,
+    }
+}
+
 pub fn kind_or_bail(node: &ObjectRef) -> AResult<&'static str> {
     match kind(node) {
         Some(name) => Ok(name),

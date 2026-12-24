@@ -13,8 +13,8 @@ use super::raw_memory::{decoded_load_parts, decoded_load_semantics};
 use super::{abi, Emitter, RustValue, Uniformity};
 use crate::analyze::buffers::call_op_name;
 use crate::analyze::util::{
-    as_buffer, buffer_name, buffer_scope, dtype_of, dtype_text, expr_type, int_const, kind_or_bail,
-    oref, prim_dtype, same, static_int, static_string, unsupported, AResult, TensorVarExt,
+    as_buffer, buffer_name, buffer_scope, c_promoted_kind, dtype_of, dtype_text, expr_type,
+    int_const, is_c_promoted, kind_or_bail, oref, prim_dtype, same, static_int, static_string, unsupported, AResult, TensorVarExt,
 };
 use crate::decode::ptx::{decode_call, DecodedPtx};
 use crate::decode::Decoded;
@@ -313,7 +313,34 @@ impl<'a, 'b> Predicate<'a, 'b> {
         ))
     }
 
+    /// The predicate term converted to its dtype.
     fn emit(&mut self, node: &ObjectRef) -> AResult<String> {
+        let code = self.emit_c(node)?;
+        if is_c_promoted(node) {
+            let rust = expr_rust_type(self.emitter.ctx.schema, &dtype_of(node)?)?;
+            return Ok(format!("({code} as {rust})"));
+        }
+        Ok(code)
+    }
+
+    /// Operands of one C operator, as `int` when it promotes them.
+    fn emit_operands(&mut self, operands: &[ObjectRef], promoted: bool) -> AResult<Vec<String>> {
+        operands
+            .iter()
+            .map(|operand| {
+                let code = self.emit_c(operand)?;
+                Ok(if promoted {
+                    format!("({code} as i32)")
+                } else {
+                    code
+                })
+            })
+            .collect()
+    }
+
+    /// The predicate term as C evaluates it (`Emitter::emit_c_expr`).
+    fn emit_c(&mut self, node: &ObjectRef) -> AResult<String> {
+        let promoted = is_c_promoted(node);
         let dtype = dtype_of(node)?;
         let rust = expr_rust_type(self.emitter.ctx.schema, &dtype)?;
         if let Some(load) = node.downcast_ref::<TensorLoadObj>() {
@@ -357,8 +384,10 @@ impl<'a, 'b> Predicate<'a, 'b> {
         }
         if let Some(cast) = node.downcast_ref::<CastObj>() {
             let value = oref(cast.value.clone());
-            let operand = self.emit(&value)?;
-            return Ok(if dtype == "bool" {
+            let operand = self.emit_c(&value)?;
+            return Ok(if promoted {
+                operand
+            } else if dtype == "bool" {
                 if dtype_of(&value)? == "bool" {
                     operand
                 } else {
@@ -376,16 +405,23 @@ impl<'a, 'b> Predicate<'a, 'b> {
             .contains(kind)
         {
             let (a, b) = crate::analyze::topology_operands(node).expect("integer binary node");
-            let a = self.emit(&a)?;
-            let b = self.emit(&b)?;
-            return Ok(render_integer_binary(kind, &a, &b, &rust, false, "engine", None)?.0);
+            let codes = self.emit_operands(&[a, b.clone()], promoted)?;
+            let (kind, rust) = if promoted {
+                (c_promoted_kind(kind, node, &b), "i32")
+            } else {
+                (kind, rust.as_str())
+            };
+            return Ok(
+                render_integer_binary(kind, &codes[0], &codes[1], rust, false, "engine", None)?.0,
+            );
         }
         macro_rules! binary {
             ($ty:ty, $format:literal) => {
                 if let Some(binary) = node.downcast_ref::<$ty>() {
-                    let a = self.emit(&oref(binary.a.clone()))?;
-                    let b = self.emit(&oref(binary.b.clone()))?;
-                    return Ok(format!($format, a, b));
+                    let operands = [oref(binary.a.clone()), oref(binary.b.clone())];
+                    let promoted = operands.iter().any(is_c_promoted);
+                    let codes = self.emit_operands(&operands, promoted)?;
+                    return Ok(format!($format, codes[0], codes[1]));
                 }
             };
         }
@@ -401,18 +437,18 @@ impl<'a, 'b> Predicate<'a, 'b> {
             return Ok(format!("(!{})", self.emit(&oref(not.a.clone()))?));
         }
         if let Some(select) = node.downcast_ref::<SelectObj>() {
+            let condition = self.emit(&oref(select.condition.clone()))?;
+            let branches = self.emit_operands(
+                &[oref(select.true_value.clone()), oref(select.false_value.clone())],
+                promoted,
+            )?;
             return Ok(format!(
-                "(if {} {{ {} }} else {{ {} }})",
-                self.emit(&oref(select.condition.clone()))?,
-                self.emit(&oref(select.true_value.clone()))?,
-                self.emit(&oref(select.false_value.clone()))?,
+                "(if {condition} {{ {} }} else {{ {} }})",
+                branches[0], branches[1],
             ));
         }
         if let Some((name, operands)) = crate::analyze::util::bitwise_expr(node) {
-            let codes = operands
-                .iter()
-                .map(|operand| self.emit(operand))
-                .collect::<AResult<Vec<_>>>()?;
+            let codes = self.emit_operands(&operands, promoted)?;
             return Ok(format!("({})", render_bitwise(name, &codes)));
         }
         if let Some(call) = node.downcast_ref::<CallObj>() {

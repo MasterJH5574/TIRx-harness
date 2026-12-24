@@ -1155,9 +1155,14 @@ impl<'a> Emitter<'a> {
         if result_type != "bool" && !is_integer_rust_type(&result_type) {
             return unsupported("Bitwise operations require a scalar boolean or integer dtype");
         }
+        let result_type = if self.is_c_promoted(expr) {
+            "i32".to_owned()
+        } else {
+            result_type
+        };
         let mut arguments = Vec::new();
         for (index, operand) in operands.iter().enumerate() {
-            let value = self.emit_expr(operand)?;
+            let value = self.emit_c_expr(operand)?;
             let value = self.observe_pointer_bits(value);
             // Shared warp helpers require a typed u32 shift-count operand.
             let target = if matches!(name, "shift_left" | "shift_right") && index == 1 {
