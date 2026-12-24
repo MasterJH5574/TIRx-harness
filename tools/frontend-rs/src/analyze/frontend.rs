@@ -4,15 +4,20 @@ use crate::analyze::util::{
     enum_name, function_body, is_tensor_var, json_object, json_strings, tensor_var, TensorVarExt,
 };
 
-use tvm_tirx::ir::{Expr, FloatImmObj, IntImm, IntImmObj, PrimType, StringImm, StringImmObj, VarObj};
+use tvm_tirx::ir::{
+    Expr, FloatImmObj, IntImm, IntImmObj, PrimExpr, PrimType, StringImm, StringImmObj, VarObj,
+};
 use tvm_tirx::ir::{CallObj, PtrTypeObj, TensorLoadObj, Var};
 use tvm_tirx::ir::prim::{Cast, CastObj, RampObj, ShuffleObj};
 use tvm_tirx::ir::{
-    Evaluate, EvaluateObj, ForObj, IfObj, RegionStmtObj, SeqStmtObj, Stmt, TensorStoreObj, WhileObj,
+    Evaluate, EvaluateObj, ForObj, IfObj, RegionStmtObj, SeqStmtObj, Stmt, TensorStore,
+    TensorStoreObj, WhileObj,
 };
 use tvm_tirx::tirx::Function;
 use tvm_tirx::tvm_ffi::object::ObjectRef;
-use tvm_tirx::tvm_ffi::{self, structural_map, Any, ObjectRefCore, String as FfiString, WalkOrder};
+use tvm_tirx::tvm_ffi::{
+    self, structural_map, Any, Array, ObjectRefCore, String as FfiString, WalkOrder,
+};
 
 use super::buffers::{call_op_name, BufferBindings};
 use super::expression_bindings::ExpressionBindings;
@@ -50,23 +55,17 @@ fn is_supported_buffer_dtype(ctx: &Ctx, buffer: &Var) -> bool {
 /// The characters of a source entry's text; a longer text ends in `...`.
 const NODE_TEXT_CHARS: usize = 1000;
 
-/// The written-out expressions up to which a node is printed whole.
-const WHOLE_TEXT_EXPRESSIONS: usize = 4096;
-
 /// The operand that stands for an expression which `leading_text` leaves out.
 const LEFT_OUT: i64 = 1_987_654_321;
 
 /// The printed text of `node`, exact in the characters a source entry keeps.
 ///
 /// The IR keeps a value that is used many times once, but the printer writes it
-/// out at each use. Of a node with more than `WHOLE_TEXT_EXPRESSIONS` written-out
-/// expressions, only the first ones and the first use of every other value are
-/// printed: the names, which the printer declares in the order of their first
-/// use, stay as in the whole text.
+/// out at each use. Of a node with many written-out expressions, only the first
+/// ones and the first use of every other value are printed: the names, which the
+/// printer declares in the order of their first use, stay as in the whole text.
+/// Vector values are always printed whole.
 pub fn leading_text(node: &ObjectRef) -> AResult<String> {
-    if without_repeats(node, WHOLE_TEXT_EXPRESSIONS)?.is_none() {
-        return repr_text(node);
-    }
     let marker = LEFT_OUT.to_string();
     let mut whole = NODE_TEXT_CHARS;
     while let Some(shortened) = without_repeats(node, whole)? {
@@ -82,35 +81,57 @@ pub fn leading_text(node: &ObjectRef) -> AResult<String> {
 
 /// `node` with every scalar expression after the first `whole` ones left out
 /// where the same expression came before; `None` if nothing is left out.
-///
-/// The operand put in its place is neither a constant nor an address, so the
-/// printer writes the expression around it as it would with the whole operand.
 fn without_repeats(node: &ObjectRef, whole: usize) -> AResult<Option<ObjectRef>> {
-    let mut seen = IdSet::default();
-    let mut count = 0usize;
-    let mut left_out = false;
-    let mapped = structural_map(
-        node.clone(),
-        |expr: Expr| -> tvm_ffi::Result<Any> {
-            count += 1;
-            let object = oref(expr.clone());
-            let scalar = prim_dtype(&expr.ty).filter(|dtype| dtype.lanes == 1);
-            if scalar.is_none()
-                || !is_compound(&object)
-                || is_ptx_address(&object)
-                || seen.add(object)
-                || count <= whole
-            {
-                return Ok(expr.into());
-            }
-            left_out = true;
-            let value = IntImm::new(PrimType::int(32), LEFT_OUT, tvm_tirx::ir::UNKNOWN_LOC)?;
-            let ty = PrimType::try_from(Any::from(expr.ty.clone()))?;
-            Ok(Cast::new(ty, value, tvm_tirx::ir::UNKNOWN_LOC)?.into())
-        },
-        WalkOrder::PreOrder,
-    )?;
-    Ok(if left_out { Some(mapped.try_into()?) } else { None })
+    let mut repeats = Repeats { whole, seen: IdSet::default(), count: 0, left_out: false };
+    let mapped = if let Some(store) = node.downcast_ref::<TensorStoreObj>() {
+        // The printer visits the stored value before the indices.
+        let value: PrimExpr = repeats.leave_out(oref(store.value.clone()))?.try_into()?;
+        let mut index = |index: PrimExpr| -> AResult<PrimExpr> {
+            Ok(repeats.leave_out(oref(index))?.try_into()?)
+        };
+        let indices = store.indices.iter().map(|value| index(value.clone()));
+        let indices = indices.collect::<AResult<Array<PrimExpr>>>()?;
+        let loc = tvm_tirx::ir::UNKNOWN_LOC;
+        oref(TensorStore::from_fields(loc, store.dest.clone(), indices, value))
+    } else {
+        repeats.leave_out(node.clone())?.try_into()?
+    };
+    Ok(repeats.left_out.then_some(mapped))
+}
+
+/// The expressions met so far on the way through a node.
+struct Repeats {
+    whole: usize,
+    seen: IdSet,
+    count: usize,
+    left_out: bool,
+}
+
+impl Repeats {
+    fn leave_out(&mut self, root: ObjectRef) -> AResult<Any> {
+        Ok(structural_map(root, |expr: Expr| self.operand(expr), WalkOrder::PreOrder)?)
+    }
+
+    /// `expr`, or the operand that stands for it. That operand is neither a
+    /// constant nor an address, so the printer writes the expression around it
+    /// as it would with the whole operand.
+    fn operand(&mut self, expr: Expr) -> tvm_ffi::Result<Any> {
+        self.count += 1;
+        let object = oref(expr.clone());
+        let scalar = prim_dtype(&expr.ty).filter(|dtype| dtype.lanes == 1);
+        if scalar.is_none()
+            || !is_compound(&object)
+            || is_ptx_address(&object)
+            || self.seen.add(object)
+            || self.count <= self.whole
+        {
+            return Ok(expr.into());
+        }
+        self.left_out = true;
+        let value = IntImm::new(PrimType::int(32), LEFT_OUT, tvm_tirx::ir::UNKNOWN_LOC)?;
+        let ty = PrimType::try_from(Any::from(expr.ty.clone()))?;
+        Ok(Cast::new(ty, value, tvm_tirx::ir::UNKNOWN_LOC)?.into())
+    }
 }
 
 /// `T.ptx.addr(base, offset)`, which the printer spells by its user.

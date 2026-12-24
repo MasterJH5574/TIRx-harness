@@ -3,7 +3,8 @@
 import pytest
 
 import tirx_kernels.tirx_lite as txl
-from tests.numsim.support.manifest import kernel_manifest
+from tests.numsim.support.manifest import device_kernel, kernel_manifest
+from tvm_tirx import ir, tirx
 
 
 def doubled(value, times):
@@ -80,3 +81,14 @@ def test_condition_of_a_branch_is_kept_with_its_body_left_out():
         if entry.kind in ("If", "IfThenElse")
     ]
     assert len(text) == 1000 and "1987654321" not in text
+
+
+def test_names_of_a_stored_value_are_declared_before_those_of_the_index():
+    output = tirx.Var("output", tirx.TensorType((4096,), "int32"))
+    x, d, other_x = (tirx.Var(name, "int32") for name in ("x", "d", "x"))
+    value = doubled(x, 10)
+    for stored in (d + value, value + other_x):
+        store = ir.TensorStore(output, [value % 4096], stored)
+        kernel = device_kernel(store, (output, x, d, other_x))
+        (text,) = [e.text for e in kernel_manifest(kernel).source_map if e.kind == "TensorStore"]
+        assert text == str(store).strip()[:997] + "..."
