@@ -717,6 +717,74 @@ impl<const CHUNK: usize> EpochChunks<CHUNK> {
             self.chunks = chunks.into();
         }
     }
+
+    /// The per-slot minimum of `self` and every one of `others`.
+    ///
+    /// Thousands of async actors can be live at once and mostly share chunks,
+    /// so a chunk already compared is skipped by identity, and a chunk whose
+    /// minimum has reached zero is not looked at again.
+    fn minimum<'a>(&'a self, others: impl Iterator<Item = &'a Self>) -> Self {
+        struct Lowest<'a, const CHUNK: usize> {
+            index: usize,
+            epochs: [u64; CHUNK],
+            // `epochs` is still the content of this chunk of `self`.
+            unchanged: Option<&'a Arc<EpochChunk<CHUNK>>>,
+            seen: &'a Arc<EpochChunk<CHUNK>>,
+        }
+        let mut lowest = self
+            .chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, chunk)| {
+                let chunk = chunk.as_ref().filter(|chunk| !chunk.is_zero())?;
+                Some(Lowest {
+                    index,
+                    epochs: chunk.epochs,
+                    unchanged: Some(chunk),
+                    seen: chunk,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut previous = self;
+        for other in others {
+            if lowest.is_empty() {
+                break;
+            }
+            if other.shares_storage_with(previous) {
+                continue;
+            }
+            previous = other;
+            lowest.retain_mut(|own| {
+                let Some(theirs) = other.chunks.get(own.index).and_then(Option::as_ref) else {
+                    return false;
+                };
+                if Arc::ptr_eq(theirs, own.seen) {
+                    return true;
+                }
+                own.seen = theirs;
+                let mut lowered = false;
+                for (slot, epoch) in own.epochs.iter_mut().zip(theirs.epochs.iter()) {
+                    lowered |= *epoch < *slot;
+                    *slot = (*slot).min(*epoch);
+                }
+                if lowered {
+                    own.unchanged = None;
+                }
+                !lowered || own.epochs.iter().any(|epoch| *epoch != 0)
+            });
+        }
+        let mut chunks = vec![None; self.chunks.len()];
+        for own in lowest {
+            chunks[own.index] = Some(match own.unchanged {
+                Some(chunk) => Arc::clone(chunk),
+                None => EpochChunk::new(own.epochs),
+            });
+        }
+        Self {
+            chunks: chunks.into(),
+            len: self.len,
+        }
+    }
 }
 
 /// Happens-before timestamp used by the native physical race shadow.
@@ -8528,6 +8596,22 @@ impl RaceShadow {
         Ok(clock)
     }
 
+    /// Whether `fork_async_token_after_clock` can give `token` a clock, for an
+    /// issue path that needs no clock before the numeric operation.
+    pub(crate) fn validate_async_token_fork(
+        &self,
+        warp_id: usize,
+        token: &AsyncTokenId,
+    ) -> Result<(), RaceShadowError> {
+        self.local_warp_id(warp_id)?;
+        if self.active_async_actor_clocks.contains_key(token) {
+            return Err(RaceShadowError::DuplicateAsyncActor {
+                token: token.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// Compute the exact clock a new async actor would receive without
     /// publishing it. Transactional issue paths use this to validate all
     /// memory effects once before the numeric operation, then publish the same
@@ -8613,6 +8697,28 @@ impl RaceShadow {
         let clock = clock.clone();
         self.bump_revision();
         Ok(clock)
+    }
+
+    /// Publish the clock `preview_advance_async_actor` computed for `token`
+    /// at the current revision: nothing changed since, so advancing the actor
+    /// again would only rebuild the same clock.
+    pub(crate) fn commit_previewed_async_actor(
+        &mut self,
+        token: &AsyncTokenId,
+        previewed: &RaceVectorClock,
+    ) -> Result<(), RaceShadowError> {
+        debug_assert_eq!(
+            self.preview_advance_async_actor(token).as_ref(),
+            Ok(previewed)
+        );
+        *self
+            .active_async_actor_clocks
+            .get_mut(token)
+            .ok_or_else(|| RaceShadowError::MissingAsyncActor {
+                token: token.clone(),
+            })? = previewed.clone();
+        self.bump_revision();
+        Ok(())
     }
 
     pub(crate) fn apply_implicit_async_completion(
@@ -9518,7 +9624,11 @@ impl RaceShadow {
 
     fn note_memory_safe_point(&mut self) {
         self.safe_points_since_gc = self.safe_points_since_gc.saturating_add(1);
-        if self.safe_points_since_gc >= AUTOMATIC_GC_SAFE_POINT_INTERVAL {
+        // A pass reads every live actor's clock, so with many copies in flight
+        // it waits for as many safe points as there are actors.
+        if self.safe_points_since_gc
+            >= AUTOMATIC_GC_SAFE_POINT_INTERVAL.max(self.active_async_actor_clocks.len())
+        {
             self.gc_dominated_frontier();
         } else if self.async_clock_registry.reclaim_due() {
             self.reclaim_async_slots();
@@ -9527,19 +9637,24 @@ impl RaceShadow {
 }
 
 fn minimum_actor_clock<'a>(
-    mut actor_clocks: impl Iterator<Item = &'a RaceVectorClock>,
+    actor_clocks: impl Iterator<Item = &'a RaceVectorClock> + Clone,
     warp_count: usize,
     async_registry: Arc<AsyncClockRegistry>,
 ) -> RaceVectorClock {
-    let Some(first) = actor_clocks.next() else {
+    let mut others = actor_clocks;
+    let Some(first) = others.next() else {
         return RaceVectorClock::zero(warp_count, async_registry);
     };
     debug_assert_eq!(first.warp_count(), warp_count);
     let mut minimum = first.clone();
-    for clock in actor_clocks {
+    minimum.components = first
+        .components
+        .minimum(others.clone().map(|clock| &clock.components));
+    minimum.async_components = first
+        .async_components
+        .minimum(others.clone().map(|clock| &clock.async_components));
+    for clock in others {
         debug_assert_eq!(clock.warp_count(), warp_count);
-        minimum.components.meet(&clock.components);
-        minimum.async_components.meet(&clock.async_components);
         let proxy_lane_mask = clock.proxy_lane_mask();
         if let Some(candidate) = clock.proxy_bridges() {
             if let Some(current) = minimum.proxy_bridges_mut() {
@@ -11083,6 +11198,44 @@ mod tests {
         }
         let order = order.with_incoming(0, &empty, None);
         assert!(!order.observes(0, 1, 3, stamp));
+    }
+
+    #[test]
+    fn minimum_over_clocks_equals_the_pairwise_minimum() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for round in 0..200 {
+            let mut clocks = vec![AsyncEpochs::zeros(next(300) as usize)];
+            for _ in 0..next(40) {
+                // Mostly small steps from an earlier clock, so chunks are shared.
+                let mut clock = clocks[next(clocks.len() as u64) as usize].clone();
+                for _ in 0..next(4) {
+                    clock.write(next(320) as usize, next(5));
+                }
+                if next(8) == 0 {
+                    for index in 0..320 {
+                        clock.write(index, 1 + next(5));
+                    }
+                }
+                clocks.push(clock);
+            }
+            let first = next(clocks.len() as u64) as usize;
+            clocks.swap(0, first);
+            let mut pairwise = clocks[0].clone();
+            for clock in &clocks[1..] {
+                pairwise.meet(clock);
+            }
+            let minimum = clocks[0].minimum(clocks[1..].iter());
+            assert_eq!(minimum.len(), pairwise.len(), "round {round}");
+            for index in 0..=320 {
+                assert_eq!(minimum.get(index), pairwise.get(index), "round {round}");
+            }
+        }
     }
 
     #[test]
@@ -14079,6 +14232,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn automatic_gc_waits_for_as_many_safe_points_as_live_actors() {
+        let mut shadow = RaceShadow::new(1);
+        let actors = AUTOMATIC_GC_SAFE_POINT_INTERVAL + 100;
+        for sequence in 0..actors {
+            let issue = operation(0, sequence as u64, 80, 1);
+            let token = AsyncTokenId::new(issue.id().clone(), 0);
+            shadow.fork_async_token(0, &token).unwrap();
+        }
+        shadow.safe_points_since_gc = 0;
+        for _ in 1..actors {
+            shadow.note_memory_safe_point();
+        }
+        assert_eq!(shadow.safe_points_since_gc, actors - 1);
+        shadow.note_memory_safe_point();
+        assert_eq!(shadow.safe_points_since_gc, 0);
     }
 
     #[test]

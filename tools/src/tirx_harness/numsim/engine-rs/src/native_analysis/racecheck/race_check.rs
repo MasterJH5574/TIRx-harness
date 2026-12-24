@@ -4385,19 +4385,13 @@ impl RaceCheckLaunchState {
                     issue.token()
                 )));
             }
-            let lane_order = state
+            state
                 .lane_shadow
                 .race_lane_order(operation.id().global_warp_id())
                 .map_err(EngineError::message)?;
             state
                 .shadow
-                .preview_async_token_after_clock(
-                    operation.id().global_warp_id(),
-                    operation.active_mask(),
-                    issue.token(),
-                    None,
-                    Some(&lane_order),
-                )
+                .validate_async_token_fork(operation.id().global_warp_id(), issue.token())
                 .map_err(|error| EngineError::message(error.to_string()))?;
             state.staged_async_group_issues.insert(
                 operation.id().clone(),
@@ -4439,20 +4433,14 @@ impl RaceCheckLaunchState {
                     operation.id()
                 )));
             }
+            state
+                .lane_shadow
+                .race_lane_order(operation.id().global_warp_id())
+                .map_err(EngineError::message)?;
             for member in batch.members() {
-                let lane_order = state
-                    .lane_shadow
-                    .race_lane_order(operation.id().global_warp_id())
-                    .map_err(EngineError::message)?;
                 state
                     .shadow
-                    .preview_async_token_after_clock(
-                        operation.id().global_warp_id(),
-                        member.operation().active_mask(),
-                        member.token(),
-                        None,
-                        Some(&lane_order),
-                    )
+                    .validate_async_token_fork(operation.id().global_warp_id(), member.token())
                     .map_err(|error| EngineError::message(error.to_string()))?;
             }
             state.staged_async_group_issues.insert(
@@ -6912,19 +6900,14 @@ impl RaceCheckLaunchState {
                 action.id().get()
             )));
         }
-        let token_clocks = if state.shadow.revision() == staged.shadow_revision
-            && staged.token_clocks.iter().all(|(token, expected)| {
+        // Every change of an actor's clock changes the revision, so at the
+        // staged revision the staged clocks are the actors' next clocks.
+        let token_clocks = if state.shadow.revision() == staged.shadow_revision {
+            for (token, previewed) in staged.token_clocks.iter() {
                 state
                     .shadow
-                    .preview_advance_async_actor(token)
-                    .is_ok_and(|clock| clock == *expected)
-            }) {
-            for (token, expected) in staged.token_clocks.iter() {
-                let committed = state
-                    .shadow
-                    .advance_async_actor(token)
+                    .commit_previewed_async_actor(token, previewed)
                     .map_err(|error| EngineError::message(error.to_string()))?;
-                debug_assert_eq!(&committed, expected);
             }
             let review_findings = state
                 .shadow
