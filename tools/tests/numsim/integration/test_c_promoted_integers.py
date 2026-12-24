@@ -170,9 +170,40 @@ def test_shifted_bf16_bits_are_the_float(tmp_path):
     np.testing.assert_array_equal(output, values)
 
 
+@txl.kernel(check_ir=False)
+def wide_index(
+    source: txl.Tensor((32,), "uint16"),
+    out: txl.Tensor((80032,), "int32"),
+    table: txl.Tensor((2, 80032), "int32"),
+):
+    txl.device_entry(launch=txl.cuda.LaunchConfig(grid=1, block=32))
+    t = txl.thread_id()
+    x = txl.local_scalar("uint16")
+    txl.assign(x, source[t])
+    txl.assign(out[x + x], t + 1)
+    txl.assign(table[1, x + x], out[x + x] + 1)
+    txl.ptx.st.global_.b32(table.ptr_to([0, x << 1]), txl.uint32(t + 3))
+
+
+def test_a_tensor_index_is_an_int(tmp_path):
+    """`x + x` of 40000 is element 80000, not 14464."""
+    source = np.arange(39984, 40016, dtype=np.uint16)
+    lane = np.arange(32)
+    out, table = np.zeros(80032, np.int32), np.zeros((2, 80032), np.int32)
+    inputs = {"source": source, "out": out, "table": table}
+    module = numsim.transpile(wide_index.func, cache_dir=tmp_path)
+    got = numsim.Engine().run(module, inputs, outputs=("out", "table")).outputs
+    element = 2 * source.astype(np.int64)
+    out[element] = lane + 1
+    table[1, element] = lane + 2
+    table[0, element] = lane + 3
+    np.testing.assert_array_equal(got["out"], out)
+    np.testing.assert_array_equal(got["table"], table)
+
+
 def _two_writers(path, other):
     @txl.kernel(check_ir=False)
-    def kernel(base: txl.Tensor((64,), "uint16"), out: txl.Tensor((16400,), "uint32")):
+    def kernel(base: txl.Tensor((64,), "uint16"), out: txl.Tensor((66000,), "uint32")):
         txl.device_entry(launch=txl.cuda.LaunchConfig(grid=1, block=64))
         t = txl.thread_id()
         x = txl.local_scalar("uint16")
@@ -180,6 +211,8 @@ def _two_writers(path, other):
         with txl.if_(t == 0), txl.then_():
             if path == "index":
                 txl.assign(out[(x << 8) >> 8], 1)
+            elif path == "wide_index":
+                txl.assign(out[x + x], 1)
             else:
                 txl.ptx.st.global_.b32(txl.ptx.addr(out.ptr_to([0]), x << 4), txl.uint32(1))
         with txl.if_(t == 32), txl.then_():
@@ -191,11 +224,15 @@ def _two_writers(path, other):
 @pytest.mark.parametrize(
     ("path", "value", "written", "reduced"),
     # The element written in C, and the one the same expression names in uint16.
-    [("index", 257, 257, 1), ("byte_offset", 0x1000, 0x4000, 0)],
+    [
+        ("index", 257, 257, 1),
+        ("wide_index", 32900, 65800, 264),
+        ("byte_offset", 0x1000, 0x4000, 0),
+    ],
 )
 def test_racecheck_uses_the_promoted_address(path, value, written, reduced):
     def verdict(other):
-        inputs = {"base": np.full(64, value, np.uint16), "out": np.zeros(16400, np.uint32)}
+        inputs = {"base": np.full(64, value, np.uint16), "out": np.zeros(66000, np.uint32)}
         return racecheck(_two_writers(path, other), inputs).verdict
 
     assert verdict(reduced) == "clean"
