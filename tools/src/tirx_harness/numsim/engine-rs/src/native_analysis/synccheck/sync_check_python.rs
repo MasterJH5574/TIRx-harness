@@ -1722,13 +1722,24 @@ pub(crate) fn engine_error_to_py<'py>(
     value.set_item("message", error.to_string())?;
     if let Some(operation) = error.operation_context() {
         value.set_item("operation", dynamic_op_to_py(py, operation.id())?)?;
+    } else if let Some((operation, related)) = error.synchronization_operations().split_first() {
+        value.set_item("operation", dynamic_op_to_py(py, operation)?)?;
+        if !related.is_empty() {
+            value.set_item(
+                "related_operations",
+                related
+                    .iter()
+                    .map(|operation| dynamic_op_to_py(py, operation))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )?;
+        }
     }
     Ok(value)
 }
 
 const MAX_RETAINED_DEADLOCK_OPERATIONS: usize = 64;
 
-fn engine_error_to_py_with_sync_evidence<'py>(
+pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
     py: Python<'py>,
     error: &EngineError,
     result: &SyncCheckResult,

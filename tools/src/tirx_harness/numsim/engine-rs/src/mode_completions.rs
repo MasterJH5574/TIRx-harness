@@ -372,10 +372,14 @@ fn add_progress(total: &mut CompletionProgress, progress: CompletionProgress) {
 }
 
 fn mode_completion_error(error: EngineError) -> SynchronizationError {
+    let operation = error
+        .operation_context()
+        .map(|operation| operation.id().clone());
     SynchronizationError::CompletionSourceOperationFailed {
         source_name: "mode-aware-completions",
         details: error.to_string(),
     }
+    .at_operations(operation)
 }
 
 fn deferred_action_global_spans(action: &MbarrierCompletionAction) -> Vec<crate::PhysicalByteSpan> {
@@ -408,6 +412,34 @@ mod tests {
         AsyncGroupHub, LaunchTopology, NumSimMode, PhysicalBarrierHub, PhysicalBarrierId,
         SetmaxnregHub,
     };
+
+    #[test]
+    fn a_failed_completion_keeps_the_operation_it_is_about() {
+        let id = crate::DynamicOpId::new(0, 3, 7, crate::StaticOpId::new(29), []);
+        let operation = crate::OperationContext::new(
+            id.clone(),
+            crate::OperationKind::AsyncIssue,
+            crate::WarpMask::EMPTY,
+        );
+        let plain = mode_completion_error(EngineError::message("before completion: refused"));
+        assert!(plain.operations().is_empty());
+        let located = mode_completion_error(
+            EngineError::message("refused")
+                .with_located_operation(&operation)
+                .with_context("before completion: "),
+        );
+        assert_eq!(located.operations(), [id]);
+        assert_eq!(located.to_string(), plain.to_string());
+        let error = EngineError::completion_failed("mode-aware-completions", located);
+        assert_eq!(error.synchronization_operations().len(), 1);
+        assert_eq!(
+            crate::executor::engine_error_kind(&error),
+            crate::executor::engine_error_kind(&EngineError::completion_failed(
+                "mode-aware-completions",
+                plain,
+            )),
+        );
+    }
 
     #[test]
     fn deferred_mbarrier_completion_wakes_semantic_progress_pollers() {

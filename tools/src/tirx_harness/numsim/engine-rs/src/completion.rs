@@ -1032,6 +1032,32 @@ pub enum SynchronizationError {
         source_name: &'static str,
         details: String,
     },
+    /// `source`, with the kernel operations it is about. The kind and the
+    /// message are those of `source`; the report names the operations' sites.
+    AtOperations {
+        operations: Box<[DynamicOpId]>,
+        source: Box<SynchronizationError>,
+    },
+}
+
+impl SynchronizationError {
+    pub(crate) fn at_operations(self, operations: impl IntoIterator<Item = DynamicOpId>) -> Self {
+        let operations = operations.into_iter().collect::<Box<[_]>>();
+        if operations.is_empty() {
+            return self;
+        }
+        Self::AtOperations {
+            operations,
+            source: Box::new(self),
+        }
+    }
+
+    pub(crate) fn operations(&self) -> &[DynamicOpId] {
+        match self {
+            Self::AtOperations { operations, .. } => operations,
+            _ => &[],
+        }
+    }
 }
 
 impl fmt::Display for SynchronizationError {
@@ -1264,6 +1290,7 @@ impl fmt::Display for SynchronizationError {
                 f,
                 "completion source {source_name} is not quiescent at kernel exit: {details}"
             ),
+            Self::AtOperations { source, .. } => source.fmt(f),
         }
     }
 }

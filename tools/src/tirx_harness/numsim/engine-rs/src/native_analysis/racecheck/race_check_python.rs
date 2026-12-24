@@ -9,8 +9,9 @@ use crate::race_shadow::{
 };
 use crate::runtime::{ExecutionPolicy, LaunchSelection};
 use crate::sync_check_python::{
-    analysis_scope_to_py, dynamic_op_to_py, engine_error_is_incomplete, engine_error_to_py,
-    engine_incomplete_to_py, execution_stats_to_py, has_cluster_barrier_warp_exit_incomplete,
+    analysis_scope_to_py, dynamic_op_to_py, engine_error_is_incomplete,
+    engine_error_to_py_with_sync_evidence, engine_incomplete_to_py, execution_stats_to_py,
+    has_cluster_barrier_warp_exit_incomplete,
     physical_barrier_to_py, reported_sync_execution_error, set_optional_usize,
     setmaxnreg_deadlock_is_partial_domain_incomplete, sync_incomplete_to_py, sync_result_to_py,
     topology_to_py,
@@ -276,7 +277,12 @@ pub fn build_native_race_check_phase_result(
         execution_stats_to_py(py, Some(&execution.stats), &execution_profile)?,
     )?;
     match report_execution_error {
-        Some(error) => output.set_item("execution_error", engine_error_to_py(py, error)?)?,
+        Some(error) => {
+            let value = engine_error_to_py_with_sync_evidence(py, error, result.sync())?;
+            // The waits are bounded; the message stays the engine's own.
+            value.set_item("message", error.to_string())?;
+            output.set_item("execution_error", value)?;
+        }
         None => output.set_item("execution_error", py.None())?,
     }
 

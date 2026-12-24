@@ -9,7 +9,8 @@ use crate::completion_action_id::{pair, CompletionActionNamespace};
 use crate::memory::publish_deferred_global_writes;
 use crate::{
     AsyncTokenId, AwaitedOperation, BlockedOperation, CompletionProgress, CompletionSource,
-    DeferredGlobalWrite, EngineError, LaunchTopology, MemoryAccessSemantics, OccurrenceKey,
+    DeferredGlobalWrite, DynamicOpId, EngineError, LaunchTopology, MemoryAccessSemantics,
+    OccurrenceKey,
     OperationContext, ParticipantState, PhysicalAccessBatch, PhysicalAccessKind,
     PhysicalAccessSpace, PhysicalCompletionAction, ProfileKind, ProfileTimer, ScopeInstance,
     SynchronizationError, WarpContext, WarpMask, WARP_SIZE,
@@ -1842,6 +1843,29 @@ impl AsyncGroupHub {
         Ok(None)
     }
 
+    /// The first dynamic issue of every source operation whose issues were never
+    /// committed. Issues without an exact effect carry no operation.
+    fn uncommitted_operations(&self) -> Vec<DynamicOpId> {
+        let mut operations = BTreeMap::new();
+        for state in &self.warps {
+            let Ok(state) = state.lock() else { continue };
+            for lane_state in &state.lanes {
+                for domain in AsyncGroupDomain::ALL {
+                    for issue in &lane_state.domain(domain).open_issues {
+                        let Some(effect) = &issue.effect else {
+                            continue;
+                        };
+                        let operation = effect.operation().id();
+                        operations
+                            .entry(operation.source_op_id())
+                            .or_insert_with(|| operation.clone());
+                    }
+                }
+            }
+        }
+        operations.into_values().collect()
+    }
+
     fn quiescence_details(&self) -> Result<Vec<String>, String> {
         let mut details = Vec::new();
         for (warp_id, state) in self.warps.iter().enumerate() {
@@ -1965,7 +1989,8 @@ impl CompletionSource for AsyncGroupHub {
         Err(SynchronizationError::CompletionSourceNotQuiescent {
             source_name: self.source_name(),
             details: details.join("; "),
-        })
+        }
+        .at_operations(self.uncommitted_operations()))
     }
 }
 

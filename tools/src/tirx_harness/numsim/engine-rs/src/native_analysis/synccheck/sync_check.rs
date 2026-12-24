@@ -2971,6 +2971,11 @@ impl SyncCheckLaunchState {
                 ) {
                     return Err(EngineError::message(format!(
                         "synccheck waiter for completion action {action:?} did not register generation {generation}: {registered:?}",
+                    ))
+                    .with_located_operation(&OperationContext::new(
+                        issue_operation,
+                        OperationKind::AsyncIssue,
+                        WarpMask::EMPTY,
                     )));
                 }
             }
@@ -3026,7 +3031,7 @@ impl SyncCheckLaunchState {
             return Ok(());
         }
         let prepared = Self::prepare_completion(&mut state, action)
-            .map_err(|error| EngineError::message(format!("before completion: {error}")))?;
+            .map_err(|error| error.with_context("before completion: "))?;
         let revision = state.revision;
         state.staged_completions.insert(
             action.id(),

@@ -1005,6 +1005,17 @@ impl EngineError {
         }
     }
 
+    /// The kernel operations a synchronization error is about.
+    pub(crate) fn synchronization_operations(&self) -> &[crate::DynamicOpId] {
+        match self.kind() {
+            EngineErrorKind::Synchronization(source)
+            | EngineErrorKind::CompletionFailed { source, .. } => source.operations(),
+            EngineErrorKind::Context { source, .. }
+            | EngineErrorKind::WarpFailed { source, .. } => source.synchronization_operations(),
+            _ => &[],
+        }
+    }
+
     pub(crate) fn cluster_barrier_participant_exit_evidence(
         &self,
     ) -> Box<[ClusterBarrierParticipantExitEvidence]> {
@@ -1340,6 +1351,7 @@ pub(crate) fn synchronization_error_kind(error: &SynchronizationError) -> &'stat
         SynchronizationError::CompletionSourceNotQuiescent { .. } => {
             "completion_source_not_quiescent"
         }
+        SynchronizationError::AtOperations { source, .. } => synchronization_error_kind(source),
     }
 }
 
