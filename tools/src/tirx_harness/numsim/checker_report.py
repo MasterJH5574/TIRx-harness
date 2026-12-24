@@ -225,6 +225,24 @@ class RaceReport(NativeCheckerReport):
         """
         return list(self.native_payload.get("same_value_writes", ()))
 
+    @property
+    def note(self) -> str | None:
+        """What the verdict leaves open: equal writes whose values the inputs may decide."""
+        undecided = [write for write in self.same_value_writes if not write.get("constant")]
+        if not undecided:
+            return None
+        return (
+            "This verdict does not cover unordered writes to one address that stored equal "
+            f"values on these inputs (pairs of statements: {len(undecided)}). On inputs where "
+            "the values differ, such writes are a data race."
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        result = super().to_dict()
+        if self.note is not None:
+            result["note"] = self.note
+        return result
+
     def _collect_findings(self) -> list[Finding]:
         if self._findings_cache is not None:
             return list(self._findings_cache)
@@ -332,6 +350,8 @@ class RaceReport(NativeCheckerReport):
     def format(self) -> str:
         findings = self.findings
         lines = [f"=== racecheck {self.verdict.upper()} ==="]
+        if self.note is not None:
+            lines.append(self.note)
         lines.extend(self._finding_lines(findings))
         access_count = self.native_payload.get("access_count", 0)
         phase = self.native_payload.get("phase", {})
