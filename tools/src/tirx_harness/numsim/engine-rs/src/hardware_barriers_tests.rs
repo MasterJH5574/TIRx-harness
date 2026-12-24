@@ -615,6 +615,119 @@ fn physical_completions_can_be_selected_individually_in_stable_order() {
     hub.validate_quiescent().unwrap();
 }
 
+/// One barrier in each of the first, a middle and the last of 16 stripes.
+fn barriers_in_scan_order() -> [PhysicalBarrierId; 3] {
+    let mut ids = (0..16)
+        .map(|index| PhysicalBarrierId::new(11, 8 * index, 0))
+        .collect::<Vec<_>>();
+    ids.sort_by_key(|&id| PhysicalBarrierHub::publication_stripe(id));
+    ids.dedup_by_key(|id| PhysicalBarrierHub::publication_stripe(*id));
+    [ids[0], ids[ids.len() / 2], ids[ids.len() - 1]]
+}
+
+#[test]
+fn a_completion_scan_returns_no_action_without_the_ones_queued_before_it() {
+    let [visited, middle, unvisited] = barriers_in_scan_order();
+    let hub = PhysicalBarrierHub::new();
+    for id in [visited, middle, unvisited] {
+        hub.init(id, 1).unwrap();
+    }
+
+    let seen = std::thread::scope(|scope| {
+        let stop = hub.lock_shards([middle]);
+        let scan = scope.spawn(|| hub.pending_completion_actions());
+        // Let the scan pass `visited` and block on `middle`. A slower scan
+        // sees both actions or neither, which is right as well.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        hub.enqueue_arrival_completion(visited, 0, 1).unwrap();
+        hub.enqueue_arrival_completion(unvisited, 0, 1).unwrap();
+        drop(stop);
+        scan.join().unwrap()
+    });
+
+    let queued = hub.pending_completion_actions();
+    assert_eq!(
+        queued
+            .iter()
+            .map(|action| action.barrier_id())
+            .collect::<Vec<_>>(),
+        [visited, unvisited]
+    );
+    assert!(
+        seen.is_empty() || seen == queued,
+        "the scan returned {seen:?} of {queued:?}"
+    );
+}
+
+#[test]
+fn concurrent_completion_scans_return_a_prefix_of_the_queue() {
+    let ids = (0..64)
+        .map(|index| PhysicalBarrierId::new(1 + index as u64 % 5, 8 * index, 0))
+        .collect::<Vec<_>>();
+    let queue = |hub: &PhysicalBarrierHub| {
+        hub.pending_completion_actions()
+            .iter()
+            .map(|action| action.id())
+            .collect::<Vec<_>>()
+    };
+    for round in 1..=200_u64 {
+        let hub = PhysicalBarrierHub::new();
+        for &id in &ids {
+            hub.init(id, 1_000_000).unwrap();
+        }
+        let done = AtomicBool::new(false);
+        let scans = std::thread::scope(|scope| {
+            let (hub, ids, done, queue) = (&hub, &ids, &done, &queue);
+            let scanner = scope.spawn(move || {
+                let mut scans = Vec::new();
+                while !done.load(Ordering::Acquire) {
+                    scans.push(queue(hub));
+                }
+                scans
+            });
+            let producers = (0..3_usize)
+                .map(|warp| {
+                    scope.spawn(move || {
+                        let mut state = 0x9e37_79b9_u64.wrapping_mul(warp as u64 + 1 + round) | 1;
+                        for step in 0..60 {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            let first = (state >> 9) as usize % 64;
+                            let second = (first + 7) % 64;
+                            let own = hub
+                                .enqueue_arrival_completions(&[
+                                    (ids[first], warp, 1),
+                                    (ids[second], warp, 1),
+                                ])
+                                .unwrap();
+                            // The pump after an enqueue finds the new actions.
+                            if step % 16 == 0 {
+                                let scan = queue(hub);
+                                assert!(own.iter().all(|action| scan.contains(&action.id())));
+                            }
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            let results = producers
+                .into_iter()
+                .map(|producer| producer.join())
+                .collect::<Vec<_>>();
+            done.store(true, Ordering::Release);
+            for result in results {
+                result.unwrap();
+            }
+            scanner.join().unwrap()
+        });
+        let all = queue(&hub);
+        assert_eq!(all.len(), hub.pending_completion_count());
+        for scan in scans {
+            assert!(all.starts_with(&scan), "a scan missed an earlier action");
+        }
+    }
+}
+
 #[test]
 fn multi_target_completion_enqueue_is_transactional_and_stably_numbered() {
     let hub = PhysicalBarrierHub::new();

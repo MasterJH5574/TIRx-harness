@@ -299,8 +299,11 @@ impl PhysicalBarrierHub {
     }
 
     /// Reserve `count` consecutive completion action IDs and return the first.
+    ///
+    /// The caller holds the stripes the actions go to until they are queued.
+    /// `pending_completion_actions` relies on it.
     fn allocate_action_ids(&self, count: u64) -> Result<u64, SynchronizationError> {
-        let first = self.next_completion_action_id.fetch_add(count, Ordering::Relaxed);
+        let first = self.next_completion_action_id.fetch_add(count, Ordering::Release);
         first
             .checked_add(count)
             .filter(|end| u128::from(*end) <= CompletionActionNamespace::PhysicalBarrier.capacity())
@@ -1751,8 +1754,15 @@ impl PhysicalBarrierHub {
     ///
     /// Stripes are visited one at a time; the completion pump re-validates
     /// enablement when it applies an action, so the snapshot need not be
-    /// atomic across barriers.
+    /// atomic across barriers. It must not contain an action without every
+    /// earlier one, though: a warp may queue one in a stripe already visited
+    /// and the next in a stripe still to come, and applying only the second
+    /// would reverse their order. So the scan covers the IDs reserved before
+    /// it began. Their stripes were locked when they were reserved, hence each
+    /// is queued by the time its stripe is visited; later ones wait for the
+    /// next pump.
     pub(crate) fn pending_completion_actions(&self) -> Vec<PhysicalCompletionAction> {
+        let end = self.next_completion_action_id.load(Ordering::Acquire);
         let mut actions = Vec::new();
         self.for_each_shard(|shard| {
             actions.extend(
@@ -1768,6 +1778,7 @@ impl PhysicalBarrierHub {
                     .copied(),
             );
         });
+        actions.retain(|action| action.id().get() < end);
         actions.sort_unstable_by_key(|action| action.id());
         actions
     }
