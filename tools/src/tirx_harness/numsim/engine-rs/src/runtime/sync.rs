@@ -7,7 +7,7 @@ use crate::{
     NamedBarrierId, PhysicalBarrierHub, PhysicalBarrierId, PhysicalCompletionAction,
     MemoryAccessSemantics, PhysicalByteSpan, PhysicalCompletionActionId,
     PhysicalMbarrierArrivalOutcome,
-    SynchronizationError, WarpContext,
+    SynchronizationError, WaitingLanes, WarpContext,
     WarpMask, WarpValue, WARP_SIZE,
 };
 
@@ -850,15 +850,16 @@ impl PhysicalMbarrierWaitPlan {
         self,
         mbarriers: &Arc<PhysicalBarrierHub>,
     ) -> Result<PhysicalMbarrierWaitOutcome, EngineError> {
-        self.apply_with_optional_operation(mbarriers, None).await
+        self.apply_with_optional_operation(mbarriers, None, None).await
     }
 
     pub(crate) async fn apply_with_operation(
         self,
         mbarriers: &Arc<PhysicalBarrierHub>,
         operation: Option<&DynamicOpId>,
+        lanes: WaitingLanes,
     ) -> Result<PhysicalMbarrierWaitOutcome, EngineError> {
-        self.apply_with_optional_operation(mbarriers, operation.cloned())
+        self.apply_with_optional_operation(mbarriers, operation.cloned(), Some(lanes))
             .await
     }
 
@@ -866,6 +867,7 @@ impl PhysicalMbarrierWaitPlan {
         self,
         mbarriers: &Arc<PhysicalBarrierHub>,
         operation: Option<DynamicOpId>,
+        lanes: Option<WaitingLanes>,
     ) -> Result<PhysicalMbarrierWaitOutcome, EngineError> {
         if self.conditional {
             return Err(EngineError::message(
@@ -878,6 +880,7 @@ impl PhysicalMbarrierWaitPlan {
                 self.requested_phase,
                 self.warp_id,
                 operation,
+                lanes,
             )?
             .await?;
         Ok(PhysicalMbarrierWaitOutcome::new(completed_generation))
@@ -1938,7 +1941,13 @@ async fn wait_physical_mbarrier_impl(
     }
     let (barrier, phase) = pending[0];
     mbarriers
-        .wait(barrier, phase, context.global_warp_id())?
+        .wait_with_operation(
+            barrier,
+            phase,
+            context.global_warp_id(),
+            None,
+            Some(WaitingLanes::new(mask, mask, context.launch_mask())),
+        )?
         .await
         .map_err(EngineError::from)?;
     Ok(())

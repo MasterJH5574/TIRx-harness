@@ -368,10 +368,16 @@ fn physical_barrier_blocked_operation_preserves_exact_wait_identity() {
     hub.arrive(physical_id(), 0, 1).unwrap();
     let operation = DynamicOpId::new(0, 7, 19, StaticOpId::new(313), []);
     let expected = operation.clone();
+    // Lane 0 waits here, lane 1 for another barrier, and 8 lanes were launched.
+    let lanes = crate::WaitingLanes::new(
+        WarpMask::from_bits(0b1),
+        WarpMask::from_bits(0b11),
+        WarpMask::from_bits(0xff),
+    );
     let task = {
         let hub = Arc::clone(&hub);
         WarpTask::new(7, async move {
-            hub.wait_with_operation(physical_id(), 0, 7, Some(operation))?
+            hub.wait_with_operation(physical_id(), 0, 7, Some(operation), Some(lanes))?
                 .await?;
             Ok(())
         })
@@ -391,6 +397,8 @@ fn physical_barrier_blocked_operation_preserves_exact_wait_identity() {
     assert_eq!(blocked_operations.len(), 1);
     assert_eq!(blocked_operations[0].operation(), Some(&expected));
     assert_eq!(blocked_operations[0].key, physical_id().occurrence_key());
+    assert_eq!(blocked_operations[0].lanes(), Some(lanes));
+    assert_eq!(lanes.held_back(), WarpMask::from_bits(0xfc));
 }
 
 #[test]

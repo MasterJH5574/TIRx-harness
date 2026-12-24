@@ -4211,6 +4211,9 @@ impl<M: EngineMode> WarpEngine<M> {
         let operation = self
             .checked_effect_operation(operation, OperationKind::Barrier)?
             .ok_or_else(|| EngineError::message("mbarrier wait requires an operation context"))?;
+        // The barriers are awaited one after the other, so a lane whose own barrier
+        // has completed can also be suspended here. `WaitingLanes` counts it as
+        // waiting and does not name it.
         for entry in plans.iter().copied() {
             let plan = entry.plan();
             let lane_operation = operation.clone().with_active_mask(entry.wait_mask());
@@ -4222,7 +4225,11 @@ impl<M: EngineMode> WarpEngine<M> {
                 },
             )?;
             let outcome = plan
-                .apply_with_operation(&self.kernel.services().mbarriers(), Some(operation.id()))
+                .apply_with_operation(
+                    &self.kernel.services().mbarriers(),
+                    Some(operation.id()),
+                    crate::WaitingLanes::new(entry.wait_mask(), mask, self.context.launch_mask()),
+                )
                 .await?;
             self.after_effect(
                 Some(&lane_operation),
