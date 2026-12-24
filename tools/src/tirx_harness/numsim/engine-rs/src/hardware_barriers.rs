@@ -2280,6 +2280,17 @@ pub enum PhysicalCompletionBatchCommitError {
     Publication(EngineError),
 }
 
+impl PhysicalCompletionBatchCommitError {
+    /// The same message as an engine error that keeps the failed operation.
+    pub(crate) fn into_engine_error(self) -> EngineError {
+        match self {
+            Self::Barrier(error) => EngineError::message(error.to_string()),
+            Self::Mutation(error) => error.with_context("deferred payload mutation failed: "),
+            Self::Publication(error) => error.with_context("completion publication failed: "),
+        }
+    }
+}
+
 impl fmt::Display for PhysicalCompletionBatchCommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

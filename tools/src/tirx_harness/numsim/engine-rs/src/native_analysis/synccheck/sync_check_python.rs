@@ -1705,6 +1705,8 @@ pub(crate) fn execution_stats_to_py<'py>(
     Ok(value)
 }
 
+const MAX_RETAINED_ERROR_OPERATIONS: usize = 64;
+
 pub(crate) fn engine_error_to_py<'py>(
     py: Python<'py>,
     error: &EngineError,
@@ -1729,15 +1731,15 @@ pub(crate) fn engine_error_to_py<'py>(
                 "related_operations",
                 related
                     .iter()
+                    .take(MAX_RETAINED_ERROR_OPERATIONS)
                     .map(|operation| dynamic_op_to_py(py, operation))
                     .collect::<PyResult<Vec<_>>>()?,
             )?;
+            value.set_item("related_operation_count", related.len())?;
         }
     }
     Ok(value)
 }
-
-const MAX_RETAINED_DEADLOCK_OPERATIONS: usize = 64;
 
 pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
     py: Python<'py>,
@@ -1748,8 +1750,8 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
         return engine_error_to_py(py, error);
     };
 
-    let bounded = blocked_operations.len() > MAX_RETAINED_DEADLOCK_OPERATIONS
-        || blocked_warps.len() > MAX_RETAINED_DEADLOCK_OPERATIONS;
+    let bounded = blocked_operations.len() > MAX_RETAINED_ERROR_OPERATIONS
+        || blocked_warps.len() > MAX_RETAINED_ERROR_OPERATIONS;
     let value = if bounded {
         let value = PyDict::new(py);
         value.set_item("kind", engine_error_kind(error))?;
@@ -1778,7 +1780,7 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
     let mut described_warps = BTreeSet::new();
     for blocked in blocked_operations
         .iter()
-        .take(MAX_RETAINED_DEADLOCK_OPERATIONS)
+        .take(MAX_RETAINED_ERROR_OPERATIONS)
     {
         let item = PyDict::new(py);
         item.set_item("warp_id", blocked.warp_id)?;
@@ -1799,13 +1801,13 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
         "retained_blocked_operation_count",
         blocked_operations
             .len()
-            .min(MAX_RETAINED_DEADLOCK_OPERATIONS),
+            .min(MAX_RETAINED_ERROR_OPERATIONS),
     )?;
     value.set_item(
         "omitted_blocked_operation_count",
         blocked_operations
             .len()
-            .saturating_sub(MAX_RETAINED_DEADLOCK_OPERATIONS),
+            .saturating_sub(MAX_RETAINED_ERROR_OPERATIONS),
     )?;
 
     // An engine-level stuttering-loop checkpoint is scheduler state, not a
@@ -1831,7 +1833,7 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
         if representative.is_none() && value.get_item("operation")?.is_none() {
             value.set_item("operation", dynamic_op_to_py(py, operation)?)?;
         }
-        if retained_stalled >= MAX_RETAINED_DEADLOCK_OPERATIONS {
+        if retained_stalled >= MAX_RETAINED_ERROR_OPERATIONS {
             continue;
         }
         let item = PyDict::new(py);
@@ -2426,7 +2428,7 @@ mod tests {
 
     #[test]
     fn large_deadlock_payload_is_bounded_and_source_anchored() {
-        let count = MAX_RETAINED_DEADLOCK_OPERATIONS + 7;
+        let count = MAX_RETAINED_ERROR_OPERATIONS + 7;
         let blocked = (0..count)
             .map(|warp_id| {
                 let operation = DynamicOpId::new(0, warp_id, 17, StaticOpId::new(313), []);
@@ -2485,7 +2487,7 @@ mod tests {
                     .cast::<PyList>()
                     .unwrap()
                     .len(),
-                MAX_RETAINED_DEADLOCK_OPERATIONS
+                MAX_RETAINED_ERROR_OPERATIONS
             );
             assert!(value.get_item("operation").unwrap().is_some());
         });

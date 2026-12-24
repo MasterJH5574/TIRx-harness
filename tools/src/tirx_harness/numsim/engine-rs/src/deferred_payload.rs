@@ -6,8 +6,8 @@ use crate::runtime::PhysicalMbarrierCompletionIssuePlan;
 use crate::{
     AsyncPayloadEffect, AsyncTokenId, BlockedOperation, CompletionProgress, CompletionSource,
     EngineError, OperationContext, PhysicalAccessBatch, PhysicalBarrierHub, PhysicalBarrierId,
-    PhysicalCompletionAction, PhysicalCompletionActionId, PhysicalCompletionOutcome,
-    SynchronizationError,
+    PhysicalCompletionAction, PhysicalCompletionActionId, PhysicalCompletionBatchCommitError,
+    PhysicalCompletionOutcome, SynchronizationError,
 };
 
 /// One scheduler-visible logical completion. Multi-target physical actions are
@@ -358,7 +358,7 @@ impl DeferredPayloadHub {
                     .apply_completion_detailed_with_outcome(action.id(), |outcome| {
                         publish_before_wake(&MbarrierCompletionOutcome::Physical(outcome.clone()))
                     })
-                    .map_err(|error| EngineError::message(error.to_string()))?;
+                    .map_err(PhysicalCompletionBatchCommitError::into_engine_error)?;
                 Ok(MbarrierCompletionOutcome::Physical(outcome))
             }
             MbarrierCompletionAction::DeferredPayload(action) => {
@@ -402,7 +402,7 @@ impl DeferredPayloadHub {
                             ))
                         },
                     )
-                    .map_err(|error| EngineError::message(error.to_string()))?;
+                    .map_err(PhysicalCompletionBatchCommitError::into_engine_error)?;
                 Ok(MbarrierCompletionOutcome::DeferredPayload(
                     DeferredPayloadCompletionOutcome {
                         action: action.clone(),

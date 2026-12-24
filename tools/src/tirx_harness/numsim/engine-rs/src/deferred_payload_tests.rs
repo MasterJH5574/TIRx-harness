@@ -144,7 +144,17 @@ fn enqueue_defers_completion_after_values_execute() {
         crate::MemoryProxy::Async,
     );
 
-    hub.apply_completion_detailed(action_ids[0]).unwrap();
+    assert_eq!(action_ids[0], action.scheduler_action_id());
+    let error = hub
+        .apply_completion_detailed_with_outcome(action_ids[0], |_| {
+            Err(crate::EngineError::message("refused").with_located_operation(effect.operation()))
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "completion publication failed: refused");
+    assert_eq!(
+        error.operation_context().map(OperationContext::id),
+        Some(effect.operation().id())
+    );
     assert_eq!(
         hub.completed_tokens(barrier_id, 0),
         [effect.token().clone()]

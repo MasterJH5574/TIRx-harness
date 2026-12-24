@@ -3070,7 +3070,7 @@ impl SyncCheckLaunchState {
             staged.prepared
         } else {
             Self::prepare_completion(&mut state, action)
-                .map_err(|error| EngineError::message(format!("after completion: {error}")))?
+                .map_err(|error| error.with_context("after completion: "))?
         };
         let PreparedMbarrierCompletion {
             candidate,
@@ -3102,6 +3102,11 @@ impl SyncCheckLaunchState {
                 strict_ready_warps,
                 outcome.completed_generation(),
                 outcome.woken_warp_ids()
+            ))
+            .with_located_operation(&OperationContext::new(
+                issue_operation,
+                OperationKind::AsyncIssue,
+                WarpMask::EMPTY,
             )));
         }
         let next_revision = state
