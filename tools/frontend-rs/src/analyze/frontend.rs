@@ -333,12 +333,16 @@ fn shared_view_entries(
     nodes: &[ObjectRef],
 ) -> AResult<Vec<Json>> {
     let mut declarations: Vec<(Var, Json)> = Vec::new();
+    // The first position of each node.
+    let mut positions = std::collections::HashMap::new();
+    for (at, node) in nodes.iter().enumerate() {
+        positions.entry(super::util::ident(node)).or_insert(at);
+    }
     for statement in statements {
         if let Some((tensor, _)) = crate::decode::tensor_decl(statement)? {
-            let op_id = nodes
-                .iter()
-                .position(|node| super::util::same(node, statement))
-                .map_or(Json::Null, Json::from);
+            let op_id = positions
+                .get(&super::util::ident(statement))
+                .map_or(Json::Null, |at| Json::from(*at));
             declarations.push((tensor, op_id));
         }
     }

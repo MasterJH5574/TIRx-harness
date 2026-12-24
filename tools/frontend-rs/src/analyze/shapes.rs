@@ -11,7 +11,7 @@ use super::buffers::{same_buffer, BufferBindings};
 use super::layout::{expr_any, int_any, op_binary};
 use super::util::{
     as_buffer, buffer_scope, ident, int_imm_expr, oref, prim_expr, scalar_bind, simplify,
-    tensor_var, unsupported, AResult, IdSet, TensorVarExt,
+    tensor_var, unsupported, AResult, IdMap, IdSet, TensorVarExt,
 };
 
 pub fn structural_equal(lhs: &Any, rhs: &Any) -> AResult<bool> {
@@ -99,6 +99,9 @@ impl ShapeExpressionContext {
                 })
             })
             .collect::<AResult<_>>()?;
+        // Stores per physical storage (same_buffer: equal storage keys), counted for the first store
+        // that needs them.
+        let mut store_counts: Option<IdMap<usize>> = None;
         let mut initializers = Vec::new();
         for (node, buffer, indices, value) in &stores {
             if controlled.contains(node) {
@@ -119,13 +122,17 @@ impl ShapeExpressionContext {
             if indices.len() != 1 || !is_zero_index(analyzer, &indices[0])? {
                 continue;
             }
-            let mut aliases = 0;
-            for (_, candidate, _, _) in &stores {
-                if same_buffer(buffer_bindings, candidate, buffer)? {
-                    aliases += 1;
+            if store_counts.is_none() {
+                let mut counts: IdMap<usize> = IdMap::default();
+                for (_, candidate, _, _) in &stores {
+                    let key = buffer_bindings.storage_key(candidate)?;
+                    let count = counts.get(&key).copied().unwrap_or(0);
+                    counts.set(key, count + 1);
                 }
+                store_counts = Some(counts);
             }
-            if aliases != 1 {
+            let key = buffer_bindings.storage_key(buffer)?;
+            if store_counts.as_ref().and_then(|counts| counts.get(&key)) != Some(&1) {
                 continue;
             }
             initializers.push((buffer.clone(), value.clone().into()));

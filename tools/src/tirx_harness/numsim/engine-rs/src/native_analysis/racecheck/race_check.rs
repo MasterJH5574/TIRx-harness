@@ -968,8 +968,8 @@ struct TcgenThreadFenceSnapshot {
     // no-op when they carry an immutable frontier already acquired by the
     // destination. A completion upgrade is tracked separately because it
     // strengthens the same captured pipeline without issuing new work.
-    lineage: BTreeMap<TcgenThreadKey, u64>,
-    completion_lineage: BTreeMap<TcgenThreadKey, u64>,
+    lineage: TcgenThreadEpochs,
+    completion_lineage: TcgenThreadEpochs,
     // Frontiers received through an execution-ordering handoff remain in the
     // launch-portable representation until a later TCGEN issue actually
     // needs one of their descriptor classes.
@@ -1624,11 +1624,9 @@ impl TcgenThreadFenceFrontier {
     }
 
     fn mark_source(&mut self, thread: TcgenThreadKey, epoch: u64) {
-        let current = Arc::make_mut(&mut self.snapshot)
+        Arc::make_mut(&mut self.snapshot)
             .lineage
-            .entry(thread)
-            .or_default();
-        *current = (*current).max(epoch);
+            .raise(&thread, epoch);
     }
 
     fn merge(&mut self, other: &Self) -> Result<(), EngineError> {
@@ -1644,11 +1642,14 @@ impl TcgenThreadFenceFrontier {
             && other.snapshot.lineage.is_empty()
             && other.snapshot.completion_lineage.is_empty();
         let adds_local = untracked_local
-            || frontier_epochs_advance(&self.snapshot.lineage, &other.snapshot.lineage)
-            || frontier_epochs_advance(
-                &self.snapshot.completion_lineage,
-                &other.snapshot.completion_lineage,
-            );
+            || self
+                .snapshot
+                .lineage
+                .advanced_by(&other.snapshot.lineage)
+            || self
+                .snapshot
+                .completion_lineage
+                .advanced_by(&other.snapshot.completion_lineage);
         if !adds_local {
             Arc::make_mut(&mut self.snapshot)
                 .transported
@@ -1662,11 +1663,10 @@ impl TcgenThreadFenceFrontier {
         if let Some(completed) = &other.snapshot.completed {
             merge_tcgen_clock(&mut snapshot.completed, completed)?;
         }
-        merge_frontier_epochs(&mut snapshot.lineage, &other.snapshot.lineage);
-        merge_frontier_epochs(
-            &mut snapshot.completion_lineage,
-            &other.snapshot.completion_lineage,
-        );
+        snapshot.lineage.merge(&other.snapshot.lineage);
+        snapshot
+            .completion_lineage
+            .merge(&other.snapshot.completion_lineage);
         snapshot.transported.merge(&other.snapshot.transported);
         Ok(())
     }
@@ -1683,33 +1683,112 @@ impl TcgenThreadFenceFrontier {
             upgraded.merge_completed(&clock)?;
         }
         let lineage = upgraded.snapshot.lineage.clone();
-        merge_frontier_epochs(
-            &mut Arc::make_mut(&mut upgraded.snapshot).completion_lineage,
-            &lineage,
-        );
+        Arc::make_mut(&mut upgraded.snapshot)
+            .completion_lineage
+            .merge(&lineage);
         let transported = upgraded.snapshot.transported.upgraded_to_completed();
         Arc::make_mut(&mut upgraded.snapshot).transported = transported;
         Ok(upgraded)
     }
 }
 
-fn frontier_epochs_advance(
-    current: &BTreeMap<TcgenThreadKey, u64>,
-    incoming: &BTreeMap<TcgenThreadKey, u64>,
-) -> bool {
-    incoming
-        .iter()
-        .any(|(thread, epoch)| *epoch > current.get(thread).copied().unwrap_or_default())
+/// Epochs per simulated PTX thread, held as one 32-lane row per warp and
+/// sorted by warp. A row is immutable and shared between frontiers, so a merge
+/// skips rows both sides already share and compares the rest as fixed-size
+/// arrays. A lane without a published epoch reads zero; published epochs start
+/// at one.
+#[derive(Clone, Debug, Default)]
+struct TcgenThreadEpochs {
+    rows: Vec<TcgenWarpEpochs>,
 }
 
-fn merge_frontier_epochs(
-    current: &mut BTreeMap<TcgenThreadKey, u64>,
-    incoming: &BTreeMap<TcgenThreadKey, u64>,
-) {
-    for (thread, epoch) in incoming {
-        let current_epoch = current.entry(thread.clone()).or_default();
-        *current_epoch = (*current_epoch).max(*epoch);
+#[derive(Clone, Debug)]
+struct TcgenWarpEpochs {
+    // (kernel index, global warp id)
+    warp: (usize, usize),
+    lanes: Arc<LaneFrontier>,
+}
+
+impl TcgenThreadEpochs {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
     }
+
+    fn position(&self, warp: (usize, usize)) -> Result<usize, usize> {
+        self.rows.binary_search_by_key(&warp, |row| row.warp)
+    }
+
+    #[cfg(test)]
+    fn get(&self, thread: &TcgenThreadKey) -> Option<&u64> {
+        let row = self
+            .position((thread.kernel_index, thread.global_warp_id))
+            .ok()?;
+        Some(&self.rows[row].lanes[usize::from(thread.lane)]).filter(|epoch| **epoch != 0)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.rows
+            .iter()
+            .flat_map(|row| row.lanes.iter())
+            .filter(|epoch| **epoch != 0)
+            .count()
+    }
+
+    fn raise(&mut self, thread: &TcgenThreadKey, epoch: u64) {
+        let warp = (thread.kernel_index, thread.global_warp_id);
+        let index = self.position(warp).unwrap_or_else(|index| {
+            let lanes = Arc::new([0; WARP_SIZE]);
+            self.rows.insert(index, TcgenWarpEpochs { warp, lanes });
+            index
+        });
+        let lane = usize::from(thread.lane);
+        if self.rows[index].lanes[lane] < epoch {
+            Arc::make_mut(&mut self.rows[index].lanes)[lane] = epoch;
+        }
+    }
+
+    /// Whether `incoming` holds an epoch above this frontier's.
+    fn advanced_by(&self, incoming: &Self) -> bool {
+        incoming.rows.iter().any(|row| match self.position(row.warp) {
+            Ok(index) => {
+                let current = &self.rows[index].lanes;
+                !Arc::ptr_eq(current, &row.lanes) && !lanes_dominate(current, &row.lanes)
+            }
+            Err(_) => row.lanes.iter().any(|epoch| *epoch != 0),
+        })
+    }
+
+    /// Raise every thread's epoch to at least `incoming`'s.
+    fn merge(&mut self, incoming: &Self) {
+        for row in &incoming.rows {
+            let index = match self.position(row.warp) {
+                Ok(index) => index,
+                Err(index) => {
+                    self.rows.insert(index, row.clone());
+                    continue;
+                }
+            };
+            let current = &mut self.rows[index].lanes;
+            if Arc::ptr_eq(current, &row.lanes) || lanes_dominate(current, &row.lanes) {
+                continue;
+            }
+            if lanes_dominate(&row.lanes, current) {
+                *current = Arc::clone(&row.lanes);
+                continue;
+            }
+            for (epoch, incoming) in Arc::make_mut(current).iter_mut().zip(row.lanes.iter()) {
+                *epoch = (*epoch).max(*incoming);
+            }
+        }
+    }
+}
+
+fn lanes_dominate(current: &LaneFrontier, prior: &LaneFrontier) -> bool {
+    current
+        .iter()
+        .zip(prior)
+        .fold(true, |all, (current, prior)| all & (current >= prior))
 }
 
 fn advance_tcgen_thread_epochs(
@@ -8796,6 +8875,73 @@ mod tests {
 
     fn operation(warp_id: usize, sequence: u64, kind: OperationKind) -> OperationContext {
         masked_operation(warp_id, sequence, kind, WarpMask::from_lanes([0]).unwrap())
+    }
+
+    #[test]
+    fn tcgen_thread_epochs_match_a_map_per_thread() {
+        use super::{TcgenThreadEpochs, TcgenThreadKey};
+        use std::collections::BTreeMap;
+
+        type Reference = BTreeMap<TcgenThreadKey, u64>;
+        let advances = |current: &Reference, incoming: &Reference| {
+            incoming
+                .iter()
+                .any(|(thread, epoch)| *epoch > current.get(thread).copied().unwrap_or_default())
+        };
+        let check = |epochs: &TcgenThreadEpochs, reference: &Reference| {
+            assert_eq!(epochs.is_empty(), reference.is_empty());
+            assert_eq!(epochs.len(), reference.len());
+            for (thread, epoch) in reference {
+                assert_eq!(epochs.get(thread), Some(epoch));
+            }
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % bound
+        };
+        for _ in 0..64 {
+            let mut frontiers = vec![(TcgenThreadEpochs::default(), Reference::new()); 6];
+            for _ in 0..512 {
+                let target = random(6);
+                let source = random(6);
+                match random(8) {
+                    0..=2 => {
+                        let thread = TcgenThreadKey {
+                            kernel_index: random(2),
+                            global_warp_id: random(4),
+                            lane: random(WARP_SIZE) as u8,
+                        };
+                        let epoch = 1 + random(8) as u64;
+                        let (epochs, reference) = &mut frontiers[target];
+                        epochs.raise(&thread, epoch);
+                        let current = reference.entry(thread).or_default();
+                        *current = (*current).max(epoch);
+                    }
+                    3 => frontiers[target] = frontiers[source].clone(),
+                    4 => frontiers[target] = Default::default(),
+                    _ => {
+                        let (incoming, incoming_reference) = frontiers[source].clone();
+                        let (epochs, reference) = &mut frontiers[target];
+                        assert_eq!(
+                            epochs.advanced_by(&incoming),
+                            advances(reference, &incoming_reference)
+                        );
+                        epochs.merge(&incoming);
+                        for (thread, epoch) in incoming_reference {
+                            let current = reference.entry(thread).or_default();
+                            *current = (*current).max(epoch);
+                        }
+                    }
+                }
+                // Every frontier: a merge must not write through a shared row.
+                for (epochs, reference) in &frontiers {
+                    check(epochs, reference);
+                }
+            }
+        }
     }
 
     #[test]

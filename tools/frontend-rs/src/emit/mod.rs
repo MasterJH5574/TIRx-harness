@@ -267,6 +267,8 @@ pub struct Emitter<'a> {
     pub scalars: Vec<ScalarCode>,
     pub pointers: Vec<PointerCode>,
     pub buffers: Vec<(Var, BufferCode)>,
+    /// The first code of each buffer.
+    pub buffer_index: IdMap<usize>,
     pub shape_vars: Vec<ShapeVarCode>,
     pub lines: Vec<String>,
     pub indent: usize,
@@ -567,6 +569,13 @@ impl<'a> Emitter<'a> {
             threads_per_warpgroup,
             scalars,
             pointers,
+            buffer_index: {
+                let mut index = IdMap::default();
+                for (at, (buffer, _)) in buffers.iter().enumerate() {
+                    index.insert(super::analyze::util::buffer_ref(buffer), at);
+                }
+                index
+            },
             buffers,
             shape_vars,
             lines: Vec::new(),
@@ -707,10 +716,8 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn buffer_code(&self, buffer: &Var) -> AResult<&BufferCode> {
-        for (candidate, code) in &self.buffers {
-            if super::analyze::util::same(candidate, buffer) {
-                return Ok(code);
-            }
+        if let Some(at) = self.buffer_index.get(&super::analyze::util::buffer_ref(buffer)) {
+            return Ok(&self.buffers[*at].1);
         }
         let resolved = self.memory_plan.resolve(buffer)?;
         for (_, code) in &self.buffers {

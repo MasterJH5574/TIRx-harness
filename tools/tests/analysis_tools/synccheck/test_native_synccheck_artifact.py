@@ -273,10 +273,12 @@ def _resource_limits(*, max_schedules=100):
     )
 
 
-def test_native_synccheck_generated_artifacts_default_to_o3():
-    from tirx_harness.numsim import checker_runner
+def test_only_large_generated_modules_compile_without_optimization():
+    from tirx_harness.numsim.transpiler import build
 
-    assert checker_runner._NATIVE_ANALYSIS_DEFAULT_GENERATED_OPT_LEVEL == 3
+    limit = build._UNROLLED_MODULE_CHARS
+    assert build.analysis_opt_level("x" * limit) == 3
+    assert build.analysis_opt_level("x" * (limit + 1)) == 0
 
 
 def _assert_public_native_protocol_error(

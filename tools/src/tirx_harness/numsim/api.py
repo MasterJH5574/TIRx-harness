@@ -980,17 +980,22 @@ def transpile(
     func: Any,
     *,
     cache_dir: str | Path | None = None,
-    _default_generated_opt_level: int = 3,
+    _default_generated_opt_level: int | None = 3,
     _analysis_capable: bool = False,
     _analysis_checker: Literal["synccheck", "racecheck"] | None = None,
 ) -> CompiledModule:
-    """Verify, emit, build, and cache a native Rust NumSim artifact."""
+    """Verify, emit, build, and cache a native Rust NumSim artifact.
+
+    A default opt level of None is chosen from the generated module (analysis_opt_level).
+    """
 
     from .transpiler.build import (
+        analysis_opt_level,
         build_artifact,
         load_cached_generated_artifact,
         prepare_generated_artifact,
     )
+    from .transpiler.compile_cache import compile_module_cached
     from .transpiler.host_prelude import normalize_transpile_source
 
     if _analysis_checker not in {None, "synccheck", "racecheck"}:
@@ -999,6 +1004,14 @@ def transpile(
     frozen_source = normalize_transpile_source(
         tuple(func) if isinstance(func, (list, tuple)) else func
     )
+    compiled = None
+    if _default_generated_opt_level is None:
+        compiled = compile_module_cached(
+            frozen_source,
+            analysis_capable=analysis_capable,
+            analysis_checker=_analysis_checker,
+        )
+        _default_generated_opt_level = analysis_opt_level(compiled[1])
     prepared = prepare_generated_artifact(
         frozen_source,
         cache_dir=cache_dir,
@@ -1008,9 +1021,7 @@ def transpile(
     )
     artifact = load_cached_generated_artifact(prepared)
     if artifact is None:
-        from .transpiler.compile_cache import compile_module_cached
-
-        spec, source_template = compile_module_cached(
+        spec, source_template = compiled or compile_module_cached(
             frozen_source,
             analysis_capable=analysis_capable,
             analysis_checker=_analysis_checker,

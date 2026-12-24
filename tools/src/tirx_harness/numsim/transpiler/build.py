@@ -93,6 +93,18 @@ _BUILD_ENVIRONMENT_KEYS = (
 )
 
 
+# A generated module above this size is a trace-time unrolled kernel: optimizing it adds 2 to 5 s per
+# MB over both checkers, and most of its code runs once. A smaller module compiles in seconds and can
+# hold loops of many iterations, which run up to twice as long unoptimized.
+_UNROLLED_MODULE_CHARS = 2_000_000
+
+
+def analysis_opt_level(generated_source: str) -> int:
+    """The opt level that finishes an analysis of this module soonest: compile plus execution."""
+
+    return 0 if len(generated_source) > _UNROLLED_MODULE_CHARS else 3
+
+
 def _profile_enabled() -> bool:
     return os.environ.get("NUMSIM_PROFILE") == "1"
 
@@ -150,10 +162,12 @@ def _generated_build_config(
         profile_enabled=_profile_enabled(),
         release_opt_level=release_opt_level,
         rustc_lto=_GENERATED_ARTIFACT_RUSTC_LTO,
+        # The target CPU also selects the engine build an artifact links (_dependency_identity), so
+        # it is the same at every level: generated code always links the one optimized engine.
         target_cpu=(
             _RACECHECK_GENERATED_TARGET_CPU
-            if analysis_checker == "racecheck" and release_opt_level == 3
-            else (_GENERATED_ARTIFACT_TARGET_CPU if release_opt_level == 3 else None)
+            if analysis_checker == "racecheck"
+            else _GENERATED_ARTIFACT_TARGET_CPU
         ),
         codegen_units=(
             _GENERATED_ARTIFACT_O0_CODEGEN_UNITS
