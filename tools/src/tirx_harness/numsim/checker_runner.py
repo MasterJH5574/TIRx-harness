@@ -1054,9 +1054,9 @@ def transpile_native_checker_artifact(
     )
 
 
-# An access the kernel really made in the second run: a true reason to refuse it,
-# where the deadlock of the first run may be a false one.
-_LANE_GROUP_ERRORS = frozenset({"oob"})
+# What the kernel really did in the second run: a true reason to refuse it, where
+# the deadlock of the first run may be a false one.
+_LANE_GROUP_ERRORS = frozenset({"oob", "ptx_contract_violation"})
 
 
 def _run_native_checker(
