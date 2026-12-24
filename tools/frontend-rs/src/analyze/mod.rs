@@ -33,6 +33,8 @@ pub struct Ctx<'a> {
     layouts: RefCell<IdMap<LayoutInfo>>,
     /// Byte offsets of declared views from their storage roots.
     view_byte_offsets: RefCell<IdMap<Expr>>,
+    /// The operation that declares each view.
+    view_op_ids: RefCell<IdMap<usize>>,
     pub decoding: crate::decode::Cache,
 }
 
@@ -43,6 +45,7 @@ impl<'a> Ctx<'a> {
             analyzer: Analyzer::new(),
             layouts: RefCell::new(IdMap::default()),
             view_byte_offsets: RefCell::new(IdMap::default()),
+            view_op_ids: RefCell::new(IdMap::default()),
             decoding: crate::decode::Cache::default(),
         })
     }
@@ -63,13 +66,39 @@ impl<'a> Ctx<'a> {
             buffer,
             bindings,
             byte_offset,
-        )?;
+        )
+        .map_err(|error| match (error, self.view_op_ids.borrow().get(&key)) {
+            // Several tensors can share a name, so report the declaration.
+            (
+                util::Failure::Unsupported {
+                    message,
+                    unsupported,
+                },
+                Some(op_id),
+            ) if unsupported.is_empty() => util::Failure::Unsupported {
+                message: format!("op#{op_id}:{message}"),
+                unsupported,
+            },
+            (error, _) => error,
+        })?;
         self.layouts.borrow_mut().insert(key, info.clone());
         Ok(info)
     }
 
-    /// Record the view byte offsets `bindings` declare, for layout inspection.
-    pub fn record_tensor_decls(&self, bindings: &buffers::BufferBindings) -> AResult<()> {
+    /// Record the view byte offsets `bindings` declare, for layout inspection, and
+    /// the position in `nodes` of each declaring statement, for its errors.
+    pub fn record_tensor_decls(
+        &self,
+        bindings: &buffers::BufferBindings,
+        nodes: &[tvm_tirx::tvm_ffi::object::ObjectRef],
+    ) -> AResult<()> {
+        use tvm_tirx::tvm_ffi::ObjectRefCore;
+        let mut op_ids = self.view_op_ids.borrow_mut();
+        for (op_id, node) in nodes.iter().enumerate() {
+            if let Some(bind) = node.downcast_ref::<tvm_tirx::ir::BindObj>() {
+                op_ids.insert(buffer_ref(&bind.var), op_id);
+            }
+        }
         let mut offsets = self.view_byte_offsets.borrow_mut();
         for (view, _) in &bindings.declarations {
             // A view rooted at a pointer is addressed by evaluating its data

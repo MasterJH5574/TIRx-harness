@@ -23,6 +23,7 @@ from .cases import (
 )
 from .errors import (
     InvalidLaunchError,
+    MisalignedViewError,
     NumSimBuildError,
     NumSimError,
     NumSimExecutionError,
@@ -39,6 +40,7 @@ __all__ = [
     "ExecutionAssumptions",
     "Im2col",
     "InvalidLaunchError",
+    "MisalignedViewError",
     "NativeAnalysisResult",
     "NumSimBuildError",
     "NumSimCase",
