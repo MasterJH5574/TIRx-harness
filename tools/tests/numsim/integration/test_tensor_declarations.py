@@ -1,10 +1,13 @@
 """tvm-tirx tensor allocations and pointer-offset views."""
 
+import pathlib
+
 import numpy as np
 import pytest
 
 from tirx_harness import numsim
-from tirx_harness.numsim.errors import UnsupportedTIRxError
+from tirx_harness.numsim.checkers import _run_racecheck, _run_synccheck
+from tirx_harness.numsim.errors import MisalignedViewError, UnsupportedTIRxError
 from tvm_tirx.ir import PtrType
 from tvm_tirx.script import tirx as T
 from tvm_tirx.tirx.layout import Axis, S, TileLayout
@@ -53,9 +56,58 @@ def misaligned_view(output: T.Tensor((32,), "float32")):
     output[lane] = view[lane]
 
 
-def test_views_between_elements_are_rejected(tmp_path):
-    with pytest.raises(UnsupportedTIRxError, match="not a multiple of the 4-byte element"):
+def _line_of(text):
+    lines = pathlib.Path(__file__).read_text().splitlines()
+    return next(number for number, line in enumerate(lines, start=1) if text in line)
+
+
+def test_a_misaligned_view_names_its_tensor_line_and_offset(tmp_path):
+    with pytest.raises(MisalignedViewError) as raised:
         numsim.transpile(misaligned_view, cache_dir=tmp_path)
+    message = str(raised.value)
+    line = _line_of("view = T.decl_tensor(")
+    assert message.startswith("misaligned tensor: 'view', declared at ")
+    assert f"test_tensor_declarations.py:{line}:" in message
+    assert "byte offset 2 of its storage, which is not a multiple of the 4-byte element" in message
+    assert "does not yet support" not in message
+
+
+@pytest.mark.parametrize("run", [_run_synccheck, _run_racecheck])
+def test_checkers_report_a_misaligned_view_without_a_verdict(run):
+    report = run(misaligned_view, inputs={"output": np.zeros(32, dtype=np.float32)})
+    assert report.verdict == "incomplete"
+    (finding,) = report.findings
+    assert finding.message.startswith("misaligned tensor: 'view', declared at ")
+    span = finding.details["source_anchor"]["source_span"]
+    assert span["line"] == _line_of("view = T.decl_tensor(")
+
+
+@T.function
+def misaligned_view_sharing_a_name(output: T.Tensor((32,), "int64")):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32, dynamic_smem_bytes=1024))
+    lane = T.cuda.lane_id()
+    pool = T.alloc_tensor(ty_args=[T.Tensor((0,), "uint8", scope="shared.dyn")])
+    if lane < 16:
+        same = T.decl_tensor(  # aligned
+            T.ptr_byte_offset(pool.data, 0, ty=PtrType("int64", "shared.dyn")),
+            ty_args=[T.Tensor((32,), "int64", scope="shared.dyn")],
+        )
+        same[lane] = T.int64(1)
+    else:
+        same = T.decl_tensor(  # misaligned
+            T.ptr_byte_offset(pool.data, 260, ty=PtrType("int64", "shared.dyn")),
+            ty_args=[T.Tensor((32,), "int64", scope="shared.dyn")],
+        )
+        same[lane] = T.int64(2)
+    output[lane] = T.int64(0)
+
+
+def test_a_misaligned_view_is_located_by_its_declaration_not_its_name(tmp_path):
+    with pytest.raises(MisalignedViewError, match="byte offset 260 .* 8-byte element") as raised:
+        numsim.transpile(misaligned_view_sharing_a_name, cache_dir=tmp_path)
+    assert f"test_tensor_declarations.py:{_line_of('decl_tensor(  # misaligned')}:" in str(
+        raised.value
+    )
 
 
 _TMEM_LAYOUT = TileLayout(S[(128, 4) : (1 @ Axis.get("TLane"), 1 @ Axis.get("TCol"))])

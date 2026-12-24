@@ -468,6 +468,8 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
     for _, details in diagnostic_records:
         visit(details)
         _name_nearest_shared_view(details, module.spec.kernels, _payload_phase_index(payload))
+        _name_index_outside_view(details, module.spec.kernels)
+        _name_matrix_row_lanes(details)
 
     anchors = {
         kernel_index: _kernel_source_anchor(kernel_index, kernel)
@@ -539,24 +541,138 @@ def _name_nearest_shared_view(details: dict[str, Any], kernels: Any, default_ind
     ]
     if not views:
         return
-    named = []
-    for name, op_id in views:
-        declaration = (
-            kernel.source_map[op_id]
-            if isinstance(op_id, int) and 0 <= op_id < len(kernel.source_map)
-            else None
-        )
-        leaves = flatten_source_span(declaration.span if declaration is not None else None)
-        where = (
-            f" (declared at {leaves[0].source_name.rsplit('/', 1)[-1]}:{leaves[0].line})"
-            if leaves
-            else ""
-        )
-        named.append(f"`{name}`{where}")
+    named = [_shared_view_name(kernel, name, op_id) for name, op_id in views]
     details["message"] = (
         f"{message[: match.start()]}the nearest declared view is "
         f"{' or '.join(dict.fromkeys(named))} at bytes [{start}, {end}){message[match.end():]}"
     )
+
+
+def _shared_view_name(kernel: Any, name: str, op_id: int | None, *, by_line: bool = False) -> str:
+    """The view's name and declaration line, or with ``by_line`` the line alone."""
+
+    declaration = (
+        kernel.source_map[op_id]
+        if isinstance(op_id, int) and 0 <= op_id < len(kernel.source_map)
+        else None
+    )
+    leaves = flatten_source_span(declaration.span if declaration is not None else None)
+    if not leaves:
+        return f"`{name}`"
+    place = f"declared at {leaves[0].source_name.rsplit('/', 1)[-1]}:{leaves[0].line}"
+    return f"the array {place}" if by_line else f"`{name}` ({place})"
+
+
+def _name_index_outside_view(details: dict[str, Any], kernels: Any) -> None:
+    """Say when a racing access is outside the shared array that it indexes.
+
+    Such an access reaches another array, so the race is between operations on
+    two arrays. The finding itself shows only byte ranges.
+    """
+
+    overlap = details.get("overlap")
+    if details.get("kind") != "data_race" or not isinstance(overlap, dict):
+        return
+    start, end = overlap["byte_offset"], overlap["byte_end"]
+    indexed = {}
+    for key in ("prior", "current"):
+        access = details.get(key)
+        if not isinstance(access, dict) or access.get("space") != "shared":
+            return
+        operation = access.get("operation") or {}
+        kernel_index = operation.get("kernel_index")
+        if not isinstance(kernel_index, int) or not 0 <= kernel_index < len(kernels):
+            return
+        kernel = kernels[kernel_index]
+        views = getattr(kernel, "shared_views", ())
+        # A copy reads its source and writes its destination.
+        other_role = "destination" if access.get("access_kind") == "read" else "source"
+        positions = [
+            position
+            for op_id, position, role in getattr(kernel, "shared_accesses", ())
+            if op_id == operation.get("source_op_id") and role != other_role
+        ]
+        indexed[key] = (kernel, views, views[positions[0]] if len(positions) == 1 else None)
+
+    def holds(view: Any) -> bool:
+        return view[1] <= start and end <= view[1] + view[2]
+
+    for key, other in (("prior", "current"), ("current", "prior")):
+        kernel, views, view = indexed[key]
+        if view is None or not (end <= view[1] or view[1] + view[2] <= start):
+            continue
+        name, offset, length, op_id = view
+        access = details[key]
+        access["indexed_view"] = {"name": name, "byte_offset": offset, "byte_len": length}
+        # Views can overlap: prefer the one that the other access indexes.
+        other_kernel, _, other_view = indexed[other]
+        if other_kernel is kernel and other_view is not None and holds(other_view):
+            holder = other_view
+        else:
+            holder = min(filter(holds, views), key=lambda each: each[2], default=None)
+        # `smem_pool` gives all its arrays one name; their lines differ.
+        by_line = holder is not None and holder[0] == name
+        indexes = _shared_view_name(kernel, name, op_id, by_line=by_line)
+        lies_in = ""
+        if holder is not None:
+            lies_in = f", in {_shared_view_name(kernel, holder[0], holder[3], by_line=by_line)}"
+        if isinstance(details.get("message"), str):
+            details["message"] += (
+                f"; the {access.get('access_kind')} by warp "
+                f"{access['operation'].get('global_warp_id')} lane {access.get('lane')} indexes "
+                f"{indexes}, bytes [{offset}, {offset + length}); the race is outside it{lies_in}"
+            )
+
+
+_MATRIX_SHAPE = re.compile(r'"(m8n8|m8n16|m16n16|m16n8)", "x([124])", "(trans)?"')
+
+
+def _matrix_row_lanes(operation: dict[str, Any], lane: int) -> list[int] | None:
+    """The lanes whose address operands name the rows ``lane`` accesses, or None.
+
+    ``ldmatrix`` and ``stmatrix`` take one row address from each lane, while a
+    lane's register holds elements of other lanes' rows. The engine records an
+    access under the lane of the register. Other instructions need no such note:
+    their address is an operand of the recorded lane, or the same for the warp.
+    """
+
+    source = operation.get("source") or {}
+    op_name = source.get("op_name") or ""
+    if not op_name.startswith(("tirx.ptx.ldmatrix", "tirx.ptx.stmatrix")):
+        return None
+    if (match := _MATRIX_SHAPE.search(source.get("source_text") or "")) is None:
+        return None
+    shape, matrices, transposed = match[1], int(match[2]), match[3] is not None
+    if shape == "m16n16":
+        # Two registers per matrix, each with four elements of one column.
+        starts, rows = range(0, 16 * matrices, 16), range(lane % 4 * 4, lane % 4 * 4 + 4)
+    elif transposed:
+        starts, rows = range(0, 8 * matrices, 8), range(lane % 4 * 2, lane % 4 * 2 + 2)
+    else:
+        starts, rows = range(0, 8 * matrices, 8), range(lane // 4, lane // 4 + 1)
+    return [start + row for start in starts for row in rows]
+
+
+def _name_matrix_row_lanes(details: dict[str, Any]) -> None:
+    """Say which lanes give the row address of a matrix load or store in a race."""
+
+    for key in ("prior", "current"):
+        access = details.get(key)
+        if not isinstance(access, dict) or not isinstance(access.get("operation"), dict):
+            continue
+        operation, lane = access["operation"], access.get("lane")
+        if not isinstance(lane, int) or (lanes := _matrix_row_lanes(operation, lane)) is None:
+            continue
+        access["row_address_lanes"] = lanes
+        if lanes == [lane] or not isinstance(details.get("message"), str):
+            continue
+        *rest, last = map(str, lanes)
+        named = f"lanes {', '.join(rest)} or {last}" if rest else f"lane {last}"
+        verb = "writes" if access.get("access_kind") == "write" else "receives"
+        details["message"] += (
+            f"; the data warp {operation.get('global_warp_id')} lane {lane} {verb} is in a row "
+            f"whose address is the operand of {named}"
+        )
 
 
 def _serialized_source_span_has_line(value: Any) -> bool:

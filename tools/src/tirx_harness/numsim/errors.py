@@ -27,6 +27,14 @@ class UnsupportedTIRxError(NumSimError):
         self.source_span = source_span
 
 
+class MisalignedViewError(UnsupportedTIRxError):
+    """Raised for a tensor declared at a byte offset its elements cannot be accessed at.
+
+    NumSim does not simulate the kernel, but the reason is the kernel's: the GPU
+    faults on an access to an element that is not naturally aligned.
+    """
+
+
 class UnmodeledTIRxFormError(UnsupportedTIRxError):
     """Raised for a valid public TIRx form NumSim intentionally does not model."""
 

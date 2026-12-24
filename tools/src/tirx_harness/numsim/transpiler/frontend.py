@@ -16,7 +16,7 @@ from tvm_ffi import structural_hash
 from tvm_tirx import ir, tirx
 from tvm_tirx.tirx import Function
 
-from ..errors import NumSimBuildError, UnsupportedTIRxError
+from ..errors import MisalignedViewError, NumSimBuildError, UnsupportedTIRxError
 from . import native_frontend
 from .host_prelude import normalize_host_tensor_map_prelude
 from .native_frontend import post_order_nodes
@@ -24,6 +24,7 @@ from .shared_helpers import plain_text as _plain_text
 from .source_map import (
     SourceEntry,
     deserialize_source_span,
+    format_source_span,
     source_span_from_node,
 )
 
@@ -131,6 +132,10 @@ class PrimFuncSpec:
     # statically placed shared-memory view, so a report can name the view
     # nearest to a stray shared address and the line that declares it.
     shared_views: tuple[tuple[str, int, int, int | None], ...] = ()
+    # (op id, position in `shared_views`, role) of each accessed address that is
+    # an element of one of those views; the role is "address", or "source" or
+    # "destination" of a copy.
+    shared_accesses: tuple[tuple[int, int, str], ...] = ()
 
     def to_manifest(self, *, include_source_spans: bool = True) -> dict[str, Any]:
         manifest = {
@@ -151,6 +156,8 @@ class PrimFuncSpec:
         }
         if self.shared_views:
             manifest["shared_views"] = [list(view) for view in self.shared_views]
+        if self.shared_accesses:
+            manifest["shared_accesses"] = [list(access) for access in self.shared_accesses]
         return manifest
 
 
@@ -243,6 +250,10 @@ def _primfunc_spec_from_manifest(kernel: dict[str, Any]) -> PrimFuncSpec:
         shared_views=tuple(
             (str(name), int(offset), int(length), None if op_id is None else int(op_id))
             for name, offset, length, op_id in kernel.get("shared_views", ())
+        ),
+        shared_accesses=tuple(
+            (int(op_id), int(view), str(role))
+            for op_id, view, role in kernel.get("shared_accesses", ())
         ),
         **_derived_manifest_fields(source_map),
     )
@@ -505,9 +516,40 @@ def _tensor_of(node: Any) -> Any | None:
     return None
 
 
+_MISALIGNED_VIEW = re.compile(
+    r"(?:op#\d+:)?buffer:(?P<name>[^:]+):byte offset (?P<offset>\d+) is not a multiple of "
+    r"the (?P<size>\d+)-byte element"
+)
+
+
+def _misaligned_view_message(item: str, span: Any | None) -> str | None:
+    """Describe a view whose elements the GPU cannot access, or None for another entry."""
+
+    match = _MISALIGNED_VIEW.fullmatch(item)
+    if match is None:
+        return None
+    offset, size = int(match["offset"]), int(match["size"])
+    # An element is accessed at its natural alignment, at most 16 bytes: a
+    # 12-byte element needs 4, so such a view can be valid and only unsupported.
+    if offset % min(size & -size, 16) == 0:
+        return None
+    where = format_source_span(span)
+    declared = "" if where is None else f", declared at {where},"
+    return (
+        f"misaligned tensor: {match['name']!r}{declared} starts at byte offset {offset} of its "
+        f"storage, which is not a multiple of the {size}-byte element; a GPU access to its "
+        "elements faults"
+    )
+
+
 def verify(spec: ModuleSpec) -> None:
     if not spec.unsupported:
         return
+    if len(spec.unsupported) == 1:
+        span = _first_unsupported_span(spec)
+        message = _misaligned_view_message(spec.unsupported[0], span)
+        if message is not None:
+            raise MisalignedViewError(message, unsupported=spec.unsupported, source_span=span)
     details = ", ".join(spec.unsupported[:20])
     if len(spec.unsupported) > 20:
         details += f", ... ({len(spec.unsupported)} total)"
