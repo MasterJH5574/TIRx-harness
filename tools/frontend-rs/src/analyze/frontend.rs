@@ -28,6 +28,7 @@ use super::vector::{
 };
 use super::Ctx;
 use crate::decode::pointers::{pointer_call, PointerCall};
+use crate::decode::ptx::PtxDecode;
 use crate::emit::raw_tma::TensorMapParameter;
 
 const RAW_TENSOR_MAP_REGISTRY_REQUIREMENT: &str = "raw_tensor_map_registry";
@@ -255,7 +256,7 @@ pub fn analyze_primfunc(ctx: &Ctx, func: &Function) -> AResult<KernelPlan> {
     let (shared_views, shared_accesses) = match memory_plan.as_ref() {
         Some(plan) => {
             let (tensors, views) = shared_view_entries(plan, &statements, &nodes)?;
-            (views, shared_access_entries(&tensors, &nodes)?)
+            (views, shared_access_entries(ctx, &tensors, &nodes)?)
         }
         None => Default::default(),
     };
@@ -397,11 +398,11 @@ fn shared_view_entries(
         .unzip())
 }
 
-/// `[op id, view position]` of every call given the address of an element of
-/// exactly one of `views`. A plain load or store checks its index itself; an
-/// access through a pointer can reach another array, and a report needs the
-/// indexed one to say so.
-fn shared_access_entries(views: &[Var], nodes: &[ObjectRef]) -> AResult<Vec<Json>> {
+/// `[op id, view position, role]` of every accessed address that is an element
+/// of one of `views`. A plain load or store checks its index itself; an access
+/// through a pointer can reach another array, and a report needs the indexed one
+/// to say so.
+fn shared_access_entries(ctx: &Ctx, views: &[Var], nodes: &[ObjectRef]) -> AResult<Vec<Json>> {
     let mut entries = Vec::new();
     if views.is_empty() {
         return Ok(entries);
@@ -412,24 +413,52 @@ fn shared_access_entries(views: &[Var], nodes: &[ObjectRef]) -> AResult<Vec<Json
         .map(|(at, view)| (super::util::ident(view), at))
         .collect();
     for (op_id, node) in nodes.iter().enumerate() {
-        let Some(call) = node.downcast_ref::<CallObj>() else {
-            continue;
-        };
-        if !matches!(pointer_call(call)?, PointerCall::Opaque) {
-            continue;
-        }
-        let mut indexed = Vec::new();
-        for operand in call.args.iter() {
-            if let Some(tensor) = addressed_tensor(oref(operand))? {
-                indexed.extend(positions.get(&super::util::ident(&tensor)).copied());
+        for (address, role) in accessed_addresses(ctx, node)? {
+            let Some(tensor) = addressed_tensor(address)? else {
+                continue;
+            };
+            if let Some(view) = positions.get(&super::util::ident(&tensor)) {
+                entries.push(Json::Array(vec![
+                    Json::from(op_id),
+                    Json::from(*view),
+                    Json::String(role.to_owned()),
+                ]));
             }
-        }
-        indexed.dedup();
-        if let [view] = indexed[..] {
-            entries.push(Json::Array(vec![Json::from(op_id), Json::from(view)]));
         }
     }
     Ok(entries)
+}
+
+/// The operands of a call whose memory it reads or writes, each with its role:
+/// a copy reads its `source` and writes its `destination`; any other access has
+/// one `address`. A barrier or a descriptor that a call also takes is neither.
+fn accessed_addresses(ctx: &Ctx, node: &ObjectRef) -> AResult<Vec<(ObjectRef, &'static str)>> {
+    let Some(call) = node.downcast_ref::<CallObj>() else {
+        return Ok(Vec::new());
+    };
+    if matches!(
+        call_op_name(call)?.as_deref(),
+        Some("tirx.cuda.atomic_add" | "tirx.cuda.atomic_cas")
+    ) {
+        let address = call.args.get(0).map(|value| (oref(value), "address"));
+        return Ok(address.into_iter().collect());
+    }
+    let Some(PtxDecode::Decoded(decoded)) = ctx.decoding.ptx_decode(node)? else {
+        return Ok(Vec::new());
+    };
+    let mut addresses = Vec::new();
+    for slot in &decoded.operands {
+        let role = match (slot.kind.as_str(), slot.name.as_str()) {
+            ("addr", "addr" | "p" | "dst") => "address",
+            ("addr", "dst_mem") => "destination",
+            ("addr", "src_mem") => "source",
+            _ => continue,
+        };
+        for value in slot.values.iter().flatten() {
+            addresses.push((value.clone(), role));
+        }
+    }
+    Ok(addresses)
 }
 
 /// The tensor whose element address `operand` is, through pointer casts.

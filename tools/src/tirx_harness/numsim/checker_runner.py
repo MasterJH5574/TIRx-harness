@@ -457,8 +457,8 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
     for _, details in diagnostic_records:
         visit(details)
         _name_nearest_shared_view(details, module.spec.kernels, _payload_phase_index(payload))
-        _name_matrix_row_lanes(details)
         _name_index_outside_view(details, module.spec.kernels)
+        _name_matrix_row_lanes(details)
 
     anchors = {
         kernel_index: _kernel_source_anchor(kernel_index, kernel)
@@ -552,8 +552,14 @@ def _name_index_outside_view(details: dict[str, Any], kernels: Any) -> None:
             return
         kernel = kernels[kernel_index]
         views = getattr(kernel, "shared_views", ())
-        position = dict(getattr(kernel, "shared_accesses", ())).get(operation.get("source_op_id"))
-        indexed[key] = (kernel, views, None if position is None else views[position])
+        # A copy reads its source and writes its destination.
+        other_role = "destination" if access.get("access_kind") == "read" else "source"
+        positions = [
+            position
+            for op_id, position, role in getattr(kernel, "shared_accesses", ())
+            if op_id == operation.get("source_op_id") and role != other_role
+        ]
+        indexed[key] = (kernel, views, views[positions[0]] if len(positions) == 1 else None)
 
     def holds(view: Any) -> bool:
         return view[1] <= start and end <= view[1] + view[2]
@@ -574,16 +580,14 @@ def _name_index_outside_view(details: dict[str, Any], kernels: Any) -> None:
         # `smem_pool` gives all its arrays one name; their lines differ.
         by_line = holder is not None and holder[0] == name
         indexes = _shared_view_name(kernel, name, op_id, by_line=by_line)
-        lies_in = "in no declared array"
+        lies_in = ""
         if holder is not None:
-            lies_in = f"in {_shared_view_name(kernel, holder[0], holder[3], by_line=by_line)}"
+            lies_in = f", in {_shared_view_name(kernel, holder[0], holder[3], by_line=by_line)}"
         if isinstance(details.get("message"), str):
             details["message"] += (
                 f"; the {access.get('access_kind')} by warp "
                 f"{access['operation'].get('global_warp_id')} lane {access.get('lane')} indexes "
-                f"{indexes}, which is bytes "
-                f"[{offset}, {offset + length}), but bytes [{start}, {end}) are outside it, "
-                f"{lies_in}"
+                f"{indexes}, bytes [{offset}, {offset + length}); the race is outside it{lies_in}"
             )
 
 

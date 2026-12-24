@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from tirx_harness import racecheck
@@ -83,16 +84,12 @@ def test_race_names_the_array_indexed_and_the_array_reached(kernel):
     sides = _sides(finding)
     assert sides["read"]["indexed_view"] == {"name": "left", "byte_offset": 0, "byte_len": 128}
     assert "indexed_view" not in sides["write"]
-    start, end = finding["overlap"]["byte_offset"], finding["overlap"]["byte_end"]
     message = finding["message"]
     assert (
         f"; the read by warp 0 lane {sides['read']['lane']} indexes `left` (declared at " in message
     )
-    assert (
-        f"which is bytes [0, 128), but bytes [{start}, {end}) are outside it, "
-        "in `right` (declared at "
-    ) in message
-    assert message.count("are outside it") == 1
+    assert "), bytes [0, 128); the race is outside it, in `right` (declared at " in message
+    assert message.count("the race is outside it") == 1
 
 
 def test_race_names_the_array_before_the_one_indexed():
@@ -100,37 +97,155 @@ def test_race_names_the_array_before_the_one_indexed():
     message = finding["message"]
     assert "; the write by warp 1 lane " in message
     assert " indexes `right` (declared at " in message
-    assert "which is bytes [128, 256), but bytes [" in message
-    assert " are outside it, in `left` (declared at " in message
+    assert "), bytes [128, 256); the race is outside it, in `left` (declared at " in message
 
 
-def test_equally_named_arrays_are_told_apart_by_their_lines():
-    def entry(line):
-        return SimpleNamespace(span=SourceSpan("/w/kernel.py", line, 1, line, 2))
+@T.function
+def matrix_load_second_row_past_the_end():
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
+    warp = T.cuda.warp_id()
+    lane = T.cuda.lane_id()
+    left = T.alloc_shared((32,), "uint32", align=16)
+    right = T.alloc_shared((32,), "uint32", align=16)
+    value = T.alloc_local((1,), "uint32")
+    if warp == 0:
+        T.ptx["ldmatrix.sync.aligned.m8n8.x1.shared.b16"](
+            value[0], left.ptr_to([lane % 8 * 4 + 32])
+        )
+    elif lane == 4:
+        T.ptx["st.shared.u32"](right.ptr_to([lane]), T.uint32(1))
 
+
+def test_matrix_load_names_the_arrays_before_the_row_lanes():
+    (finding, *_) = racecheck(matrix_load_second_row_past_the_end, {}).to_dict()["native"][
+        "findings"
+    ]
+    message = finding["message"]
+    assert message.index("in `right`") < message.index("whose address is the operand of lane 1")
+
+
+def _line(line):
+    return SimpleNamespace(span=SourceSpan("/w/kernel.py", line, 1, line, 2))
+
+
+def _access(kind, op_id):
+    operation = {"kernel_index": 0, "global_warp_id": 0, "source_op_id": op_id}
+    return {"space": "shared", "access_kind": kind, "lane": 3, "operation": operation}
+
+
+def _message(views, accesses, prior, current):
     kernel = SimpleNamespace(
-        source_map=[entry(7), entry(8)],
-        shared_views=(("v", 0, 128, 0), ("v", 128, 128, 1)),
-        shared_accesses=((5, 0), (6, 1)),
+        source_map=[_line(7), _line(8)], shared_views=views, shared_accesses=accesses
     )
-
-    def access(kind, op_id):
-        operation = {"kernel_index": 0, "global_warp_id": 0, "source_op_id": op_id}
-        return {"space": "shared", "access_kind": kind, "lane": 3, "operation": operation}
-
     details = {
         "kind": "data_race",
         "message": "race",
-        "prior": access("read", 5),
-        "current": access("write", 6),
+        "prior": prior,
+        "current": current,
         "overlap": {"byte_offset": 128, "byte_end": 132},
     }
     _name_index_outside_view(details, [kernel])
-    assert details["message"] == (
-        "race; the read by warp 0 lane 3 indexes the array declared at kernel.py:7, "
-        "which is bytes [0, 128), but bytes [128, 132) are outside it, "
-        "in the array declared at kernel.py:8"
+    return details["message"]
+
+
+def test_equally_named_arrays_are_told_apart_by_their_lines():
+    message = _message(
+        (("v", 0, 128, 0), ("v", 128, 128, 1)),
+        ((5, 0, "address"), (6, 1, "address")),
+        _access("read", 5),
+        _access("write", 6),
     )
+    assert message == (
+        "race; the read by warp 0 lane 3 indexes the array declared at kernel.py:7, "
+        "bytes [0, 128); the race is outside it, in the array declared at kernel.py:8"
+    )
+
+
+def test_race_in_no_listed_array_says_only_that_it_is_outside():
+    # An array at a runtime offset is not listed, so the bytes can be in one.
+    message = _message(
+        (("left", 0, 128, 0),),
+        ((5, 0, "address"),),
+        _access("read", 5),
+        _access("write", 6),
+    )
+    assert message == (
+        "race; the read by warp 0 lane 3 indexes `left` (declared at kernel.py:7), "
+        "bytes [0, 128); the race is outside it"
+    )
+
+
+@pytest.mark.parametrize(("kind", "role"), [("read", "destination"), ("write", "source")])
+def test_a_copy_is_judged_by_the_operand_that_the_access_uses(kind, role):
+    views = (("left", 0, 128, 0), ("right", 128, 128, 1))
+    assert _message(views, ((5, 0, role),), _access(kind, 5), _access("write", 6)) == "race"
+
+
+@T.function
+def bulk_copy_to_a_pointer_variable(
+    source: T.Tensor((8,), "float32"), out: T.Tensor((8,), "float32")
+):
+    """The destination names no array; the barrier operand does, and is not accessed."""
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
+    thread = T.cuda.thread_idx("x")
+    tile = T.alloc_shared((8,), "float32", align=16)
+    barrier = T.alloc_shared((1,), "uint64")
+    destination: T.let = tile.ptr_to([0])
+    if thread == 0:
+        T.ptx.mbarrier.init.shared.b64(barrier.ptr_to([0]), 1)
+        T.ptx.fence.mbarrier_init.release.cluster()
+    T.cuda.cta_sync()
+    if thread == 0:
+        T.ptx.mbarrier.arrive.expect_tx.shared.b64(barrier.ptr_to([0]), 32)
+        T.ptx["cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"](
+            destination, source.ptr_to([0]), T.cast(32, "uint32"), barrier.ptr_to([0])
+        )
+    if thread == 32:
+        out[0] = tile[0]
+
+
+@T.function
+def bulk_copy_past_the_end(
+    offset: T.int32, source: T.Tensor((32,), "uint32"), out: T.Tensor((8,), "uint32")
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
+    thread = T.cuda.thread_idx("x")
+    left = T.alloc_shared((32,), "uint32", align=16)
+    right = T.alloc_shared((32,), "uint32", align=16)
+    barrier = T.alloc_shared((1,), "uint64")
+    if thread == 0:
+        T.ptx.mbarrier.init.shared.b64(barrier.ptr_to([0]), 1)
+        T.ptx.fence.mbarrier_init.release.cluster()
+        right[0] = T.uint32(0)
+    T.cuda.cta_sync()
+    if thread == 0:
+        T.ptx.mbarrier.arrive.expect_tx.shared.b64(barrier.ptr_to([0]), 32)
+        T.ptx["cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"](
+            left.ptr_to([offset]), source.ptr_to([0]), T.cast(32, "uint32"), barrier.ptr_to([0])
+        )
+    if thread == 32:
+        out[0] = right[0]
+
+
+def test_bulk_copy_does_not_index_its_barrier():
+    arrays = {"source": np.zeros(8, np.float32), "out": np.zeros(8, np.float32)}
+    native = racecheck(bulk_copy_to_a_pointer_variable, arrays).to_dict()["native"]
+    assert native["findings"]
+    for finding in native["findings"]:
+        assert "indexes" not in finding["message"]
+        assert "indexed_view" not in finding["prior"]
+        assert "indexed_view" not in finding["current"]
+
+
+def test_bulk_copy_names_the_array_of_its_destination():
+    arrays = {"source": np.zeros(32, np.uint32), "out": np.zeros(8, np.uint32)}
+    native = racecheck(bulk_copy_past_the_end, {"offset": 32, **arrays}).to_dict()["native"]
+    messages = [finding["message"] for finding in native["findings"]]
+    assert any(
+        "; the write by warp 0 lane 0 indexes `left` (declared at " in message
+        and "; the race is outside it, in `right` (declared at " in message
+        for message in messages
+    ), messages
 
 
 @T.function
