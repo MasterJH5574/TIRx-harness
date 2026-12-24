@@ -4,9 +4,9 @@ use crate::analyze::util::{
     enum_name, function_body, is_tensor_var, json_object, json_strings, tensor_var, TensorVarExt,
 };
 
-use tvm_tirx::ir::StringImm;
+use tvm_tirx::ir::{Expr, FloatImmObj, IntImm, IntImmObj, PrimType, StringImm, StringImmObj, VarObj};
 use tvm_tirx::ir::{CallObj, PtrTypeObj, TensorLoadObj, Var};
-use tvm_tirx::ir::prim::{CastObj, RampObj, ShuffleObj};
+use tvm_tirx::ir::prim::{Cast, CastObj, RampObj, ShuffleObj};
 use tvm_tirx::ir::{
     Evaluate, EvaluateObj, ForObj, IfObj, RegionStmtObj, SeqStmtObj, Stmt, TensorStoreObj, WhileObj,
 };
@@ -21,7 +21,7 @@ use super::topology::{extract_topology, validate_for, validate_region, LaunchTop
 use super::util::{
     as_buffer, buffer_dtype, buffer_name, buffer_scope, dtype_of, dtype_text, ffi_text,
     kind_or_bail, node_span, not_covered, oref, prim_dtype, repr_of, repr_text, runtime_kind,
-    sorted_unique, span_json, AResult, Failure, Json,
+    sorted_unique, span_json, AResult, Failure, IdSet, Json,
 };
 use super::vector::{
     classify_contiguous_ramp, classify_vector_buffer_load, classify_vector_extract,
@@ -47,6 +47,87 @@ fn is_supported_buffer_dtype(ctx: &Ctx, buffer: &Var) -> bool {
         && super::util::int_imm_expr(&shape[0].clone().into()) == Some(1)
 }
 
+/// The characters of a source entry's text; a longer text ends in `...`.
+const NODE_TEXT_CHARS: usize = 1000;
+
+/// The written-out expressions up to which a node is printed whole.
+const WHOLE_TEXT_EXPRESSIONS: usize = 4096;
+
+/// The operand that stands for an expression which `leading_text` leaves out.
+const LEFT_OUT: i64 = 1_987_654_321;
+
+/// The printed text of `node`, exact in the characters a source entry keeps.
+///
+/// The IR keeps a value that is used many times once, but the printer writes it
+/// out at each use. Of a node with more than `WHOLE_TEXT_EXPRESSIONS` written-out
+/// expressions, only the first ones and the first use of every other value are
+/// printed: the names, which the printer declares in the order of their first
+/// use, stay as in the whole text.
+pub fn leading_text(node: &ObjectRef) -> AResult<String> {
+    if without_repeats(node, WHOLE_TEXT_EXPRESSIONS)?.is_none() {
+        return repr_text(node);
+    }
+    let marker = LEFT_OUT.to_string();
+    let mut whole = NODE_TEXT_CHARS;
+    while let Some(shortened) = without_repeats(node, whole)? {
+        let text = repr_text(&shortened)?;
+        // The operand starts with its type, well within as many characters.
+        if text.find(&marker).is_none_or(|at| at > 2 * NODE_TEXT_CHARS) {
+            return Ok(text);
+        }
+        whole *= 4;
+    }
+    repr_text(node)
+}
+
+/// `node` with every scalar expression after the first `whole` ones left out
+/// where the same expression came before; `None` if nothing is left out.
+///
+/// The operand put in its place is neither a constant nor an address, so the
+/// printer writes the expression around it as it would with the whole operand.
+fn without_repeats(node: &ObjectRef, whole: usize) -> AResult<Option<ObjectRef>> {
+    let mut seen = IdSet::default();
+    let mut count = 0usize;
+    let mut left_out = false;
+    let mapped = structural_map(
+        node.clone(),
+        |expr: Expr| -> tvm_ffi::Result<Any> {
+            count += 1;
+            let object = oref(expr.clone());
+            let scalar = prim_dtype(&expr.ty).filter(|dtype| dtype.lanes == 1);
+            if scalar.is_none()
+                || !is_compound(&object)
+                || is_ptx_address(&object)
+                || seen.add(object)
+                || count <= whole
+            {
+                return Ok(expr.into());
+            }
+            left_out = true;
+            let value = IntImm::new(PrimType::int(32), LEFT_OUT, tvm_tirx::ir::UNKNOWN_LOC)?;
+            let ty = PrimType::try_from(Any::from(expr.ty.clone()))?;
+            Ok(Cast::new(ty, value, tvm_tirx::ir::UNKNOWN_LOC)?.into())
+        },
+        WalkOrder::PreOrder,
+    )?;
+    Ok(if left_out { Some(mapped.try_into()?) } else { None })
+}
+
+/// `T.ptx.addr(base, offset)`, which the printer spells by its user.
+fn is_ptx_address(expr: &ObjectRef) -> bool {
+    expr.downcast_ref::<CallObj>().is_some_and(|call| {
+        matches!(call_op_name(call), Ok(Some(name)) if name == "tirx.ptx.addr")
+    })
+}
+
+/// Whether an expression has operands, so that leaving it out shortens the text.
+fn is_compound(expr: &ObjectRef) -> bool {
+    expr.downcast_ref::<VarObj>().is_none()
+        && expr.downcast_ref::<IntImmObj>().is_none()
+        && expr.downcast_ref::<FloatImmObj>().is_none()
+        && expr.downcast_ref::<StringImmObj>().is_none()
+}
+
 /// A statement header with every child statement rendered as `...`.
 fn elided_statement_text(node: &ObjectRef) -> AResult<String> {
     // Child statements have their own source entries.
@@ -64,7 +145,7 @@ fn elided_statement_text(node: &ObjectRef) -> AResult<String> {
         WalkOrder::PreOrder,
     )?
     .try_into()?;
-    let text = repr_text(&rendered)?.trim().to_owned();
+    let text = leading_text(&rendered)?.trim().to_owned();
     Ok(if super::util::same(&rendered, node) {
         text
     } else {
@@ -85,7 +166,7 @@ fn node_text(node: &ObjectRef) -> AResult<String> {
     } else if let Some(text) = crate::emit::pure::source_text(node)? {
         text
     } else {
-        repr_text(node)?.trim().to_owned()
+        leading_text(node)?.trim().to_owned()
     };
     if looks_like_address_printer(&text) {
         let Some(fallback) = call_text(node)? else {
@@ -94,8 +175,8 @@ fn node_text(node: &ObjectRef) -> AResult<String> {
         text = fallback;
     }
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() > 1000 {
-        text = format!("{}...", chars[..997].iter().collect::<String>());
+    if chars.len() > NODE_TEXT_CHARS {
+        text = format!("{}...", chars[..NODE_TEXT_CHARS - 3].iter().collect::<String>());
     }
     Ok(text)
 }
@@ -117,7 +198,7 @@ fn call_text(node: &ObjectRef) -> AResult<Option<String>> {
     };
     let mut operands = Vec::with_capacity(call.args.len());
     for operand in call.args.iter() {
-        let text = repr_text(&oref(operand.clone()))?.trim().to_owned();
+        let text = leading_text(&oref(operand.clone()))?.trim().to_owned();
         if looks_like_address_printer(&text) {
             return Ok(None);
         }
