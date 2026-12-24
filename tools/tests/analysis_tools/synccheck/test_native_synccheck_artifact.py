@@ -273,12 +273,38 @@ def _resource_limits(*, max_schedules=100):
     )
 
 
-def test_only_large_generated_modules_compile_without_optimization():
+def test_only_large_generated_modules_with_few_warps_compile_without_optimization():
     from tirx_harness.numsim.transpiler import build
 
-    limit = build._UNROLLED_MODULE_CHARS
-    assert build.analysis_opt_level("x" * limit) == 3
-    assert build.analysis_opt_level("x" * (limit + 1)) == 0
+    limit, many = build._UNROLLED_MODULE_CHARS, build._UNROLLED_MANY_WARPS
+    assert build.analysis_opt_level("x" * limit, 1) == 3
+    assert build.analysis_opt_level("x" * limit, many) == 3
+    assert build.analysis_opt_level("x" * (limit + 1), many - 1) == 0
+    assert build.analysis_opt_level("x" * (limit + 1), many) == 1
+
+
+@pytest.mark.parametrize(("many", "level"), [(6, 1), (7, 0)])
+def test_checkers_choose_the_opt_level_from_the_warps_of_the_launch(many, level, monkeypatch):
+    from tirx_harness.numsim.checker_runner import transpile_native_checker_artifact
+    from tirx_harness.numsim.transpiler import build
+
+    @T.function
+    def three_blocks_of_two_warps():
+        T.device_entry(launch=T.cuda.LaunchConfig(grid=3, block=64))
+        T.cuda.cta_sync()
+
+    class Chosen(Exception):
+        pass
+
+    def prepare(*_args, default_opt_level, **_kwargs):
+        raise Chosen(default_opt_level)
+
+    monkeypatch.setattr(build, "_UNROLLED_MODULE_CHARS", 0)
+    monkeypatch.setattr(build, "_UNROLLED_MANY_WARPS", many)
+    monkeypatch.setattr(build, "prepare_generated_artifact", prepare)
+    with pytest.raises(Chosen) as chosen:
+        transpile_native_checker_artifact("synccheck", three_blocks_of_two_warps)
+    assert chosen.value.args == (level,)
 
 
 def _assert_public_native_protocol_error(

@@ -97,12 +97,17 @@ _BUILD_ENVIRONMENT_KEYS = (
 # MB over both checkers, and most of its code runs once. A smaller module compiles in seconds and can
 # hold loops of many iterations, which run up to twice as long unoptimized.
 _UNROLLED_MODULE_CHARS = 2_000_000
+# Every warp runs the unrolled code once. In checks that ran to the end with this many warps, opt
+# level 1 saved more execution time than it added to the compile.
+_UNROLLED_MANY_WARPS = 16_384
 
 
-def analysis_opt_level(generated_source: str) -> int:
+def analysis_opt_level(generated_source: str, warps: int) -> int:
     """The opt level that finishes an analysis of this module soonest: compile plus execution."""
 
-    return 0 if len(generated_source) > _UNROLLED_MODULE_CHARS else 3
+    if len(generated_source) <= _UNROLLED_MODULE_CHARS:
+        return 3
+    return 1 if warps >= _UNROLLED_MANY_WARPS else 0
 
 
 def _profile_enabled() -> bool:
