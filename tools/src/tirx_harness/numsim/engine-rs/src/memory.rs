@@ -1664,52 +1664,59 @@ impl GlobalMemory {
         Ok(())
     }
 
+    /// Hand `sink` the `byte_len` bytes at `start(lane)` of each active lane, in
+    /// lane order, until it returns false. The owning address-space facade has
+    /// resolved every start against this full allocation view.
+    ///
+    /// Initialized bytes are lent from the allocation. Uninitialized ones are an
+    /// error, or read as zero and recorded as a review, by the read policy; no
+    /// review is recorded when `sink` stops the read.
     #[inline]
-    pub(crate) fn read_owner_private_resolved_scalar_batch<T: RuntimeScalar>(
+    pub(crate) fn visit_owner_private_lanes(
         &self,
         view: &BufferView,
-        absolute_byte_offsets: &WarpValue<usize>,
+        start: impl Fn(usize) -> usize,
         mask: WarpMask,
+        byte_len: usize,
         source: Option<ReadSource>,
-    ) -> Result<WarpValue<T>, EngineError> {
+        mut sink: impl FnMut(usize, &[u8]) -> bool,
+    ) -> Result<(), MemoryError> {
         let allocation = self.allocation_for_view(view)?;
         debug_assert!(allocation.is_owner_private());
         debug_assert_eq!(view.byte_offset, 0);
         debug_assert_eq!(view.byte_len, allocation.byte_len());
-        for lane in mask {
-            debug_assert!(absolute_byte_offsets[lane]
-                .checked_add(T::BYTE_LEN)
-                .is_some_and(|end| end <= allocation.byte_len()));
-        }
         let _profile_timer = ProfileTimer::new(ProfileKind::PrivateRead);
         let reviewing = self.records_uninitialized_read_reviews();
-        let (values, reviews) = allocation.with_private(view.allocation, |data| {
-            let mut values = WarpValue::splat(T::zero());
+        let reviews = allocation.with_private(view.allocation, |data| {
             let mut reviews = Vec::new();
-            let mut encoded = vec![0_u8; T::BYTE_LEN];
             for lane in mask {
-                let absolute = absolute_byte_offsets[lane];
-                let bytes = if reviewing {
-                    let destination = encoded.as_mut_slice();
-                    if let Some(review) =
-                        copy_private_bytes_zero_filled(view.allocation, data, absolute, destination)
-                    {
-                        reviews.push(review);
-                    }
-                    destination
+                let absolute = start(lane);
+                let proceed = if private_range_fully_valid(data, absolute, byte_len) {
+                    sink(lane, &data.bytes[absolute..absolute + byte_len])
                 } else {
-                    validate_private_initialized(view.allocation, data, absolute, T::BYTE_LEN)?;
-                    &data.bytes[absolute..absolute + T::BYTE_LEN]
+                    if !reviewing {
+                        validate_private_initialized(view.allocation, data, absolute, byte_len)?;
+                    }
+                    let mut bytes = [0_u8; MAX_LANE_ACCESS_BYTES];
+                    reviews.extend(copy_private_bytes_zero_filled(
+                        view.allocation,
+                        data,
+                        absolute,
+                        &mut bytes[..byte_len],
+                    ));
+                    sink(lane, &bytes[..byte_len])
                 };
-                values[lane] = T::decode_le(bytes)?;
+                if !proceed {
+                    return Ok(Vec::new());
+                }
             }
-            Ok::<_, EngineError>((values, reviews))
+            Ok(reviews)
         })??;
         for mut review in reviews {
             review.source = source;
             self.record_uninitialized_read_review(review);
         }
-        Ok(values)
+        Ok(())
     }
 
     pub(crate) fn read_shared_bytes_batch_into(
@@ -1758,7 +1765,8 @@ impl GlobalMemory {
     }
 
     /// Write a batch whose offsets were already resolved and validated by the
-    /// owning CTA- or warp-private address-space facade.
+    /// owning warp-private address-space facade, which records the semantic
+    /// progress this reports.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn write_owner_private_resolved_bytes_batch(
@@ -1799,8 +1807,7 @@ impl GlobalMemory {
             }
             changed
         });
-        let changed = match changed {
-            Ok(changed) => changed,
+        match changed {
             Err(MemoryError::OwnerPrivateAccessFromDifferentThread { allocation: owner })
                 if owner == view.allocation =>
             {
@@ -1812,82 +1819,73 @@ impl GlobalMemory {
                             .to_vec(),
                     }),
                 )?;
-                track_semantic_progress
+                Ok(track_semantic_progress)
             }
-            Err(error) => return Err(error),
-        };
-        if changed {
-            self.inner.semantic_progress.record_change();
+            changed => changed,
         }
-        Ok(changed)
     }
 
+    /// Store each active lane's scalar at `start(lane)`, which the owning
+    /// address-space facade has resolved against this full allocation view.
+    /// Returns whether a byte or its validity changed, for the facade to record
+    /// as semantic progress; always false when progress is not observed.
     #[inline]
-    pub(crate) fn write_owner_private_resolved_scalar_batch<T: RuntimeScalar>(
+    pub(crate) fn write_owner_private_lanes<T: RuntimeScalar>(
         &self,
         view: &BufferView,
-        absolute_byte_offsets: &WarpValue<usize>,
+        start: impl Fn(usize) -> usize,
         values: &WarpValue<T>,
         mask: WarpMask,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<bool, MemoryError> {
         let allocation = self.allocation_for_view(view)?;
         debug_assert!(allocation.is_owner_private());
         debug_assert_eq!(view.byte_offset, 0);
         debug_assert_eq!(view.byte_len, allocation.byte_len());
-        for lane in mask {
-            debug_assert!(absolute_byte_offsets[lane]
-                .checked_add(T::BYTE_LEN)
-                .is_some_and(|end| end <= allocation.byte_len()));
-        }
         let _profile_timer = ProfileTimer::new(ProfileKind::PrivateWrite);
         let _profile_detail_timer = ProfileTimer::new(ProfileKind::PrivateWriteResolvedBatch);
         let track_semantic_progress = self.inner.semantic_progress.observes_changes();
         let changed = allocation.with_private(view.allocation, |data| {
             let mut changed = false;
             for lane in mask {
-                let absolute = absolute_byte_offsets[lane];
+                let absolute = start(lane);
+                let mut encoded = [0_u8; MAX_LANE_ACCESS_BYTES];
+                values[lane].encode_le_into(&mut encoded[..T::BYTE_LEN]);
+                let initializes = !private_range_fully_valid(data, absolute, T::BYTE_LEN);
                 let destination = &mut data.bytes[absolute..absolute + T::BYTE_LEN];
-                if track_semantic_progress {
-                    let mut encoded = [0_u8; 16];
-                    values[lane].encode_le_into(&mut encoded[..T::BYTE_LEN]);
-                    changed |= *destination != encoded[..T::BYTE_LEN]
-                        || data.invalid_byte_count != 0
-                            && !data
-                                .valid
-                                .range_fully_valid(absolute, absolute + T::BYTE_LEN);
-                    destination.copy_from_slice(&encoded[..T::BYTE_LEN]);
-                } else {
-                    values[lane].encode_le_into(destination);
+                changed |= track_semantic_progress
+                    && (initializes || *destination != encoded[..T::BYTE_LEN]);
+                destination.copy_from_slice(&encoded[..T::BYTE_LEN]);
+                if initializes {
+                    mark_private_initialized(data, absolute, T::BYTE_LEN);
                 }
-                mark_private_initialized(data, absolute, T::BYTE_LEN);
             }
             changed
         });
-        let changed = match changed {
-            Ok(changed) => changed,
+        match changed {
             Err(MemoryError::OwnerPrivateAccessFromDifferentThread { allocation: owner })
                 if owner == view.allocation =>
             {
                 let writes = mask
                     .into_iter()
-                    .map(|lane| {
-                        let mut bytes = vec![0; T::BYTE_LEN];
-                        values[lane].encode_le_into(&mut bytes);
-                        PendingPrivateWrite {
-                            absolute: absolute_byte_offsets[lane],
-                            bytes,
-                        }
+                    .map(|lane| PendingPrivateWrite {
+                        absolute: start(lane),
+                        bytes: values[lane].encode_le(),
                     })
                     .collect::<Vec<_>>();
                 allocation.enqueue_private_writes(view.allocation, writes)?;
-                track_semantic_progress
+                Ok(track_semantic_progress)
             }
-            Err(error) => return Err(error.into()),
-        };
+            changed => changed,
+        }
+    }
+
+    /// Record a change `write_owner_private_lanes` reported, on the progress
+    /// this memory shares with the launch.
+    #[inline]
+    pub(crate) fn record_semantic_change(&self, changed: bool) {
         if changed {
             self.inner.semantic_progress.record_change();
         }
-        Ok(changed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3297,6 +3295,11 @@ impl PrivateValidity {
 
     #[inline]
     fn range_fully_valid(&self, start: usize, end: usize) -> bool {
+        let (word, bit, len) = (start / Self::WORD_BITS, start % Self::WORD_BITS, end - start);
+        if len != 0 && bit + len <= Self::WORD_BITS {
+            let mask = u64::MAX >> (Self::WORD_BITS - len) << bit;
+            return self.words[word] & mask == mask;
+        }
         self.first_invalid_in(start, end).is_none()
     }
 
@@ -3339,6 +3342,9 @@ impl PrivateValidity {
         (start..end).map(|index| self.get(index)).collect()
     }
 }
+
+/// The widest scalar a lane loads or stores at once (`RuntimeScalar::BYTE_LEN`).
+const MAX_LANE_ACCESS_BYTES: usize = 16;
 
 struct OwnerPrivateData {
     owner_thread: u64,

@@ -2,6 +2,7 @@ use std::mem::size_of;
 
 use crate::memory::{OwnerPrivateWriteSession, ReadSource, SharedReadSession};
 use crate::physical_access::ProxyMemoryDomain;
+use crate::warp_value::{LaneOffsets, uniform_lane_value};
 use crate::{
     CtaId, DeferredGlobalReduction, DeferredGlobalWrite, EngineError, F32RoundingMode, F32x4,
     OperationContext, PhysicalAccessBatch, PhysicalAccessDescriptor, PhysicalAccessKind,
@@ -55,39 +56,33 @@ pub fn store_physical_ptr_u32(
     )
 }
 
+/// The checked byte offset of each active lane's element.
 #[inline]
-fn fill_element_byte_offsets(
+pub(crate) fn runtime_scalar_lane_offsets(
     buffer: &RuntimeBuffer,
     indices: &WarpValue<i64>,
     itemsize: usize,
     mask: WarpMask,
-    offsets: &mut WarpValue<usize>,
-) -> Result<(), EngineError> {
+) -> Result<LaneOffsets, EngineError> {
     let byte_len = runtime_buffer_byte_len(buffer);
-    if let Some(first_lane) = mask.first_active() {
-        let first_index = indices[first_lane];
-        if mask.into_iter().all(|lane| indices[lane] == first_index) {
-            let element_index = usize::try_from(first_index).map_err(|_| {
-                EngineError::out_of_bounds(format!(
-                    "negative buffer index {first_index} on lane {first_lane}"
-                ))
-            })?;
-            let byte_offset =
-                element_byte_offset_with_len(element_index, itemsize, first_lane, byte_len)?;
-            offsets.masked_fill(mask, byte_offset);
-            return Ok(());
-        }
-    }
-    for lane in mask {
+    let offset = |lane: usize| {
         let element_index = usize::try_from(indices[lane]).map_err(|_| {
             EngineError::out_of_bounds(format!(
                 "negative buffer index {} on lane {lane}",
                 indices[lane]
             ))
         })?;
-        offsets[lane] = element_byte_offset_with_len(element_index, itemsize, lane, byte_len)?;
+        element_byte_offset_with_len(element_index, itemsize, lane, byte_len)
+    };
+    if uniform_lane_value(indices, mask).is_some() {
+        let first_lane = mask.first_active().expect("a uniform value has an active lane");
+        return offset(first_lane).map(LaneOffsets::Uniform);
     }
-    Ok(())
+    let mut offsets = WarpValue::splat(0_usize);
+    for lane in mask {
+        offsets[lane] = offset(lane)?;
+    }
+    Ok(LaneOffsets::PerLane(offsets))
 }
 
 #[inline]
@@ -97,9 +92,7 @@ pub(crate) fn runtime_scalar_byte_offsets(
     itemsize: usize,
     mask: WarpMask,
 ) -> Result<WarpValue<usize>, EngineError> {
-    let mut byte_offsets = WarpValue::splat(0_usize);
-    fill_element_byte_offsets(buffer, indices, itemsize, mask, &mut byte_offsets)?;
-    Ok(byte_offsets)
+    Ok(runtime_scalar_lane_offsets(buffer, indices, itemsize, mask)?.to_lanes(mask))
 }
 
 pub const MAX_RUNTIME_SCALAR_BYTES: usize = 16;
@@ -2401,8 +2394,8 @@ pub fn load_scalar_warp<T: RuntimeScalar>(
     indices: &WarpValue<i64>,
     mask: WarpMask,
 ) -> Result<WarpValue<T>, EngineError> {
-    let byte_offsets = runtime_scalar_byte_offsets(buffer, indices, T::BYTE_LEN, mask)?;
-    load_scalar_warp_at_byte_offsets(physical, context, buffer, &byte_offsets, mask, None)
+    let byte_offsets = runtime_scalar_lane_offsets(buffer, indices, T::BYTE_LEN, mask)?;
+    load_scalar_warp_at_lane_offsets(physical, context, buffer, &byte_offsets, mask, None)
 }
 
 #[inline]
@@ -2414,8 +2407,8 @@ pub(crate) fn load_scalar_warp_with_source<T: RuntimeScalar>(
     mask: WarpMask,
     source: ReadSource,
 ) -> Result<WarpValue<T>, EngineError> {
-    let byte_offsets = runtime_scalar_byte_offsets(buffer, indices, T::BYTE_LEN, mask)?;
-    load_scalar_warp_at_byte_offsets(
+    let byte_offsets = runtime_scalar_lane_offsets(buffer, indices, T::BYTE_LEN, mask)?;
+    load_scalar_warp_at_lane_offsets(
         physical,
         context,
         buffer,
@@ -2434,6 +2427,21 @@ pub(crate) fn load_scalar_warp_at_byte_offsets<T: RuntimeScalar>(
     mask: WarpMask,
     source: Option<ReadSource>,
 ) -> Result<WarpValue<T>, EngineError> {
+    let byte_offsets = LaneOffsets::from_lanes(byte_offsets, mask);
+    load_scalar_warp_at_lane_offsets(physical, context, buffer, &byte_offsets, mask, source)
+}
+
+/// Load one scalar per active lane at offsets into `buffer`. Warp-private and
+/// CTA-shared bytes are decoded where they lie.
+#[inline]
+pub(crate) fn load_scalar_warp_at_lane_offsets<T: RuntimeScalar>(
+    physical: &PhysicalMemory,
+    context: &WarpContext,
+    buffer: &RuntimeBuffer,
+    byte_offsets: &LaneOffsets,
+    mask: WarpMask,
+    source: Option<ReadSource>,
+) -> Result<WarpValue<T>, EngineError> {
     let owner_private = match buffer {
         RuntimeBuffer::Local {
             allocations,
@@ -2448,70 +2456,62 @@ pub(crate) fn load_scalar_warp_at_byte_offsets<T: RuntimeScalar>(
         _ => None,
     };
     if let Some((memory, allocations, view_offset, view_len)) = owner_private {
+        return allocations
+            .with(context.global_warp_id(), |allocation| {
+                memory.read_lane_scalars_batch::<T>(
+                    WarpId::from_context(*context),
+                    allocation,
+                    view_offset,
+                    view_len,
+                    byte_offsets,
+                    mask,
+                    source,
+                )
+            })
+            .unwrap_or_else(|| Err(EngineError::message("warp-private allocation is missing")));
+    }
+    if let RuntimeBuffer::Shared {
+        allocations,
+        byte_offset: view_offset,
+        byte_len: view_len,
+        ..
+    } = buffer
+    {
         let allocation = allocations
-            .get(context.global_warp_id())
-            .ok_or_else(|| EngineError::message("warp-private allocation is missing"))?;
-        return memory.read_lane_scalars_batch::<T>(
-            WarpId::from_context(*context),
-            &allocation,
-            view_offset,
-            view_len,
+            .get(context.global_cta_id())
+            .ok_or_else(|| EngineError::message("shared-memory CTA allocation is missing"))?;
+        return physical.shared().read_cta_scalars_batch::<T>(
+            CtaId::from_context(*context),
+            allocation,
+            *view_offset,
+            *view_len,
             byte_offsets,
             mask,
-            source,
         );
     }
-    if matches!(
-        buffer,
-        RuntimeBuffer::Global(_) | RuntimeBuffer::Shared { .. }
-    ) {
+    if let RuntimeBuffer::Global(view) = buffer {
         let mut lane_bytes = [0_u8; MAX_RUNTIME_SCALAR_BYTES * WARP_SIZE];
         let packed_len = WARP_SIZE * T::BYTE_LEN;
-        let uniform_lane = mask.first_active().filter(|first_lane| {
-            let byte_offset = byte_offsets[*first_lane];
-            mask.into_iter()
-                .all(|lane| byte_offsets[lane] == byte_offset)
-        });
-        // Global and CTA-shared buffers name one physical allocation for the
-        // whole warp. When every active lane addresses the same scalar, one
-        // numeric read and decode is the exact warp result. Racecheck still
-        // receives the original lane mask and footprint through the enclosing
+        // A global buffer names one physical allocation for the whole warp.
+        // When every active lane addresses the same scalar, one numeric read
+        // and decode is the exact warp result. Racecheck still receives the
+        // original lane mask and footprint through the enclosing
         // physical-access operation.
+        let uniform_lane = match byte_offsets {
+            LaneOffsets::Uniform(_) => mask.first_active(),
+            LaneOffsets::PerLane(_) => None,
+        };
         let numeric_mask = uniform_lane
             .map(|lane| WarpMask::from_bits(1_u32 << lane))
             .unwrap_or(mask);
-        match buffer {
-            RuntimeBuffer::Global(view) => physical.global().read_shared_bytes_batch_into(
-                view,
-                byte_offsets,
-                numeric_mask,
-                T::BYTE_LEN,
-                T::BYTE_LEN,
-                &mut lane_bytes[..packed_len],
-            )?,
-            RuntimeBuffer::Shared {
-                allocations,
-                byte_offset: view_offset,
-                byte_len: view_len,
-                ..
-            } => {
-                let allocation = allocations.get(context.global_cta_id()).ok_or_else(|| {
-                    EngineError::message("shared-memory CTA allocation is missing")
-                })?;
-                physical.shared().read_cta_bytes_batch_into(
-                    CtaId::from_context(*context),
-                    allocation,
-                    *view_offset,
-                    *view_len,
-                    byte_offsets,
-                    numeric_mask,
-                    T::BYTE_LEN,
-                    T::BYTE_LEN,
-                    &mut lane_bytes[..packed_len],
-                )?;
-            }
-            _ => unreachable!(),
-        }
+        physical.global().read_shared_bytes_batch_into(
+            view,
+            &byte_offsets.to_lanes(numeric_mask),
+            numeric_mask,
+            T::BYTE_LEN,
+            T::BYTE_LEN,
+            &mut lane_bytes[..packed_len],
+        )?;
         let mut values = WarpValue::splat(T::zero());
         if let Some(lane) = uniform_lane {
             let start = lane * T::BYTE_LEN;
@@ -2532,7 +2532,7 @@ pub(crate) fn load_scalar_warp_at_byte_offsets<T: RuntimeScalar>(
             context,
             buffer,
             lane,
-            byte_offsets[lane],
+            byte_offsets.get(lane),
             &mut bytes[..T::BYTE_LEN],
         )?;
         values[lane] = T::decode_le(&bytes[..T::BYTE_LEN])?;
@@ -2707,16 +2707,16 @@ pub fn store_scalar_warp<T: RuntimeScalar>(
     values: &WarpValue<T>,
     mask: WarpMask,
 ) -> Result<(), EngineError> {
-    let byte_offsets = runtime_scalar_byte_offsets(buffer, indices, T::BYTE_LEN, mask)?;
-    store_scalar_warp_at_byte_offsets(physical, context, buffer, &byte_offsets, values, mask)
+    let byte_offsets = runtime_scalar_lane_offsets(buffer, indices, T::BYTE_LEN, mask)?;
+    store_scalar_warp_at_lane_offsets(physical, context, buffer, &byte_offsets, values, mask)
 }
 
 #[inline]
-pub(crate) fn store_scalar_warp_at_byte_offsets<T: RuntimeScalar>(
+pub(crate) fn store_scalar_warp_at_lane_offsets<T: RuntimeScalar>(
     physical: &PhysicalMemory,
     context: &WarpContext,
     buffer: &RuntimeBuffer,
-    byte_offsets: &WarpValue<usize>,
+    byte_offsets: &LaneOffsets,
     values: &WarpValue<T>,
     mask: WarpMask,
 ) -> Result<(), EngineError> {
@@ -2734,62 +2734,56 @@ pub(crate) fn store_scalar_warp_at_byte_offsets<T: RuntimeScalar>(
         _ => None,
     };
     if let Some((memory, allocations, view_offset, view_len)) = owner_private {
+        return allocations
+            .with(context.global_warp_id(), |allocation| {
+                memory.write_lane_scalars_batch(
+                    WarpId::from_context(*context),
+                    allocation,
+                    view_offset,
+                    view_len,
+                    byte_offsets,
+                    values,
+                    mask,
+                )
+            })
+            .unwrap_or_else(|| Err(EngineError::message("warp-private allocation is missing")));
+    }
+    if let RuntimeBuffer::Shared {
+        allocations,
+        byte_offset: view_offset,
+        byte_len: view_len,
+        ..
+    } = buffer
+    {
         let allocation = allocations
-            .get(context.global_warp_id())
-            .ok_or_else(|| EngineError::message("warp-private allocation is missing"))?;
-        memory.write_lane_scalars_batch(
-            WarpId::from_context(*context),
-            &allocation,
-            view_offset,
-            view_len,
+            .get(context.global_cta_id())
+            .ok_or_else(|| EngineError::message("shared-memory CTA allocation is missing"))?;
+        physical.shared().write_cta_scalars_batch(
+            CtaId::from_context(*context),
+            allocation,
+            *view_offset,
+            *view_len,
             byte_offsets,
             values,
             mask,
         )?;
         return Ok(());
     }
-    if matches!(
-        buffer,
-        RuntimeBuffer::Global(_) | RuntimeBuffer::Shared { .. }
-    ) {
+    if let RuntimeBuffer::Global(view) = buffer {
         let mut lane_bytes = [0_u8; MAX_RUNTIME_SCALAR_BYTES * WARP_SIZE];
         let packed_len = WARP_SIZE * T::BYTE_LEN;
         for lane in mask {
             let start = lane * T::BYTE_LEN;
             values[lane].encode_le_into(&mut lane_bytes[start..start + T::BYTE_LEN]);
         }
-        match buffer {
-            RuntimeBuffer::Global(view) => physical.global().write_shared_bytes_batch(
-                view,
-                byte_offsets,
-                mask,
-                T::BYTE_LEN,
-                T::BYTE_LEN,
-                &lane_bytes[..packed_len],
-            )?,
-            RuntimeBuffer::Shared {
-                allocations,
-                byte_offset: view_offset,
-                byte_len: view_len,
-                ..
-            } => {
-                let allocation = allocations.get(context.global_cta_id()).ok_or_else(|| {
-                    EngineError::message("shared-memory CTA allocation is missing")
-                })?;
-                physical.shared().write_cta_bytes_batch(
-                    CtaId::from_context(*context),
-                    allocation,
-                    *view_offset,
-                    *view_len,
-                    byte_offsets,
-                    mask,
-                    T::BYTE_LEN,
-                    T::BYTE_LEN,
-                    &lane_bytes[..packed_len],
-                )?;
-            }
-            _ => unreachable!(),
-        }
+        physical.global().write_shared_bytes_batch(
+            view,
+            &byte_offsets.to_lanes(mask),
+            mask,
+            T::BYTE_LEN,
+            T::BYTE_LEN,
+            &lane_bytes[..packed_len],
+        )?;
         return Ok(());
     }
     let mut bytes = [0_u8; MAX_RUNTIME_SCALAR_BYTES];
@@ -2800,7 +2794,7 @@ pub(crate) fn store_scalar_warp_at_byte_offsets<T: RuntimeScalar>(
             context,
             buffer,
             lane,
-            byte_offsets[lane],
+            byte_offsets.get(lane),
             &bytes[..T::BYTE_LEN],
         )?;
     }
@@ -2998,12 +2992,18 @@ pub fn store_physical_ptr_warp<T: RuntimeScalar>(
     values: &WarpValue<T>,
     mask: WarpMask,
 ) -> Result<(), EngineError> {
-    validate_physical_access(pointer, mask, T::BYTE_LEN, "store")?;
-    let mut byte_offsets = WarpValue::splat(0_usize);
-    for lane in mask {
-        byte_offsets[lane] = pointer.lane_write_byte_offset(lane, T::BYTE_LEN)?;
-    }
-    store_scalar_warp_at_byte_offsets(
+    let byte_offsets = match pointer.plain_access_offsets(None, mask, T::BYTE_LEN, true) {
+        Some(byte_offsets) => byte_offsets,
+        None => {
+            validate_physical_access(pointer, mask, T::BYTE_LEN, "store")?;
+            let mut byte_offsets = WarpValue::splat(0_usize);
+            for lane in mask {
+                byte_offsets[lane] = pointer.lane_write_byte_offset(lane, T::BYTE_LEN)?;
+            }
+            LaneOffsets::from_lanes(&byte_offsets, mask)
+        }
+    };
+    store_scalar_warp_at_lane_offsets(
         physical,
         context,
         pointer.buffer(),
@@ -3049,8 +3049,15 @@ pub fn raw_load_physical_ptr_warp<T: RuntimeScalar>(
     mask: WarpMask,
     ptx_space: PtxStateSpace,
 ) -> Result<WarpValue<T>, EngineError> {
-    let byte_offsets = pointer.resolve_load_byte_offsets(ptx_space, mask, T::BYTE_LEN)?;
-    load_scalar_warp_at_byte_offsets(
+    let byte_offsets = match pointer.plain_access_offsets(Some(ptx_space), mask, T::BYTE_LEN, false)
+    {
+        Some(byte_offsets) => byte_offsets,
+        None => LaneOffsets::from_lanes(
+            &pointer.resolve_load_byte_offsets(ptx_space, mask, T::BYTE_LEN)?,
+            mask,
+        ),
+    };
+    load_scalar_warp_at_lane_offsets(
         physical,
         context,
         pointer.buffer(),
@@ -3956,9 +3963,10 @@ mod tests {
     use super::{
         CompactAsyncCopyAccessPlan, RuntimeBuffer, defer_global_runtime_bytes,
         defer_global_runtime_masked_bytes, defer_global_runtime_reduction_bytes,
-        element_byte_offset, fill_element_byte_offsets, load_scalar_warp,
-        load_warp_private_scalar_at_thread, read_runtime_bytes, resolve_runtime_physical_access,
-        validate_tma_multicast_mask, write_runtime_bytes, write_runtime_bytes_with_validity,
+        element_byte_offset, load_scalar_warp, load_warp_private_scalar_at_thread,
+        read_runtime_bytes, resolve_runtime_physical_access, runtime_scalar_byte_offsets,
+        store_scalar_warp, validate_tma_multicast_mask, write_runtime_bytes,
+        write_runtime_bytes_with_validity,
     };
 
     fn global_buffer(physical: &PhysicalMemory, value: u32) -> RuntimeBuffer {
@@ -4202,41 +4210,119 @@ mod tests {
             1 => -1,
             _ => i64::MAX,
         });
-        let mut offsets = WarpValue::splat(usize::MAX);
 
-        fill_element_byte_offsets(
+        let offsets = runtime_scalar_byte_offsets(
             &buffer,
             &indices,
             4,
             WarpMask::from_lanes([0]).unwrap(),
-            &mut offsets,
         )
         .unwrap();
         assert_eq!(offsets[0], 4);
-        assert_eq!(offsets[1], usize::MAX);
-        assert_eq!(offsets[31], usize::MAX);
+        assert_eq!(offsets[1], 0);
+        assert_eq!(offsets[31], 0);
 
-        let negative = fill_element_byte_offsets(
+        let negative = runtime_scalar_byte_offsets(
             &buffer,
             &indices,
             4,
             WarpMask::from_lanes([0, 1]).unwrap(),
-            &mut offsets,
         )
         .unwrap_err();
         assert!(negative.is_out_of_bounds());
         assert!(negative.to_string().contains("negative buffer index -1"));
 
-        let beyond_end = fill_element_byte_offsets(
+        let beyond_end = runtime_scalar_byte_offsets(
             &buffer,
             &WarpValue::splat(2_i64),
             4,
             WarpMask::from_lanes([0]).unwrap(),
-            &mut offsets,
         )
         .unwrap_err();
         assert!(beyond_end.is_out_of_bounds());
         assert!(beyond_end.to_string().contains("outside 8 bytes"));
+    }
+
+    #[test]
+    fn scalar_batches_match_the_lane_by_lane_bytes_in_private_and_shared_memory() {
+        let topology = LaunchTopology::new(1, 1, 1).unwrap();
+        let context = topology.warp_contexts().next().unwrap();
+        let physical = PhysicalMemory::new(topology);
+        let local = RuntimeBuffer::Local {
+            allocations: Arc::new(allocate_warp_private(physical.local(), topology, 16).unwrap()),
+            byte_offset: 4,
+            byte_len: 8,
+        };
+        let shared = RuntimeBuffer::Shared {
+            allocations: Arc::new(allocate_cta_shared(&physical, topology, 512).unwrap()),
+            byte_offset: 128,
+            byte_len: 256,
+            backing_byte_len: 512,
+            virtual_base: 128,
+        };
+        let some = WarpMask::from_lanes([1, 6, 31]).unwrap();
+        for (buffer, elements) in [(&local, 2), (&shared, 64)] {
+            for (mask, per_lane) in [(some, true), (some, false), (WarpMask::FULL, true)] {
+                let indices = WarpValue::from_fn(|lane| match per_lane {
+                    true => (lane % elements) as i64,
+                    false => 1,
+                });
+                let values = WarpValue::from_fn(|lane| 0x0102_0304_u32 * (lane as u32 + 1));
+                store_scalar_warp(&physical, &context, buffer, &indices, &values, mask).unwrap();
+                let loaded =
+                    load_scalar_warp::<u32>(&physical, &context, buffer, &indices, mask).unwrap();
+                for lane in mask {
+                    let start = indices[lane] as usize * 4;
+                    let bytes =
+                        read_runtime_bytes(&physical, &context, buffer, lane, start, 4).unwrap();
+                    assert_eq!(loaded[lane].to_le_bytes().as_slice(), bytes.as_slice());
+                }
+                for lane in WarpMask::FULL - mask {
+                    assert_eq!(loaded[lane], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_batches_word_a_read_of_an_uninitialized_lane() {
+        let topology = LaunchTopology::new(1, 1, 1).unwrap();
+        let context = topology.warp_contexts().next().unwrap();
+        let physical = PhysicalMemory::new(topology);
+        let local = RuntimeBuffer::Local {
+            allocations: Arc::new(allocate_warp_private(physical.local(), topology, 8).unwrap()),
+            byte_offset: 0,
+            byte_len: 8,
+        };
+        let written = WarpMask::from_lanes([0, 1]).unwrap();
+        let read = WarpMask::from_lanes([0, 1, 2]).unwrap();
+        let indices = WarpValue::splat(1_i64);
+        let values = WarpValue::splat(7_u32);
+        store_scalar_warp(&physical, &context, &local, &indices, &values, written).unwrap();
+        assert!(load_scalar_warp::<u32>(&physical, &context, &local, &indices, written).is_ok());
+        assert_eq!(
+            load_scalar_warp::<u32>(&physical, &context, &local, &indices, read)
+                .unwrap_err()
+                .to_string(),
+            "global-memory error: read [20, 20+4) from allocation#0 includes invalid byte 20",
+        );
+
+        let shared = RuntimeBuffer::Shared {
+            allocations: Arc::new(allocate_cta_shared(&physical, topology, 16).unwrap()),
+            byte_offset: 0,
+            byte_len: 16,
+            backing_byte_len: 16,
+            virtual_base: 0,
+        };
+        let indices = WarpValue::from_fn(|lane| lane as i64 + 1);
+        store_scalar_warp(&physical, &context, &shared, &indices, &values, written).unwrap();
+        assert!(load_scalar_warp::<u32>(&physical, &context, &shared, &indices, written).is_ok());
+        assert_eq!(
+            load_scalar_warp::<u32>(&physical, &context, &shared, &indices, read)
+                .unwrap_err()
+                .to_string(),
+            "physical address-space error: read [12, 12+4) from allocation#0 includes invalid byte 12",
+        );
     }
 
     #[test]

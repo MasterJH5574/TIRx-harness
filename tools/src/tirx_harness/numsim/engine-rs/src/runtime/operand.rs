@@ -1,6 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::warp_value::LaneOffsets;
 use crate::{
     BufferView, CtaSharedAllocations, EngineError, PhysicalAccessSpace, PhysicalBarrierId,
     PhysicalMemory, TmemAllocation, WarpContext, WarpMask, WarpPrivateAllocation,
@@ -483,6 +484,21 @@ impl PhysicalPtr {
         Ok(self.clone())
     }
 
+    /// `with_byte_storage_access_width` of a pointer the caller gives up: its
+    /// lane state is copied only if another pointer shares it.
+    pub(crate) fn into_byte_storage_access_width(
+        mut self,
+        access_width: usize,
+    ) -> Result<Self, EngineError> {
+        if access_width == 0 {
+            return self.with_byte_storage_access_width(access_width);
+        }
+        if self.state.itemsize == 1 && self.state.pointee_itemsize != access_width {
+            Arc::make_mut(&mut self.state).pointee_itemsize = access_width;
+        }
+        Ok(self)
+    }
+
     pub fn with_byte_offset(
         &self,
         byte_offsets: &WarpValue<i64>,
@@ -533,11 +549,23 @@ impl PhysicalPtr {
             }
             _ => self.state.buffer.clone(),
         };
-        let mut result = self.clone();
-        let state = Arc::make_mut(&mut result.state);
-        state.buffer = buffer;
-        state.byte_offsets = combined;
-        state.pointee_itemsize = pointee_itemsize;
+        let state = &*self.state;
+        let result = Self {
+            state: Arc::new(PhysicalPtrState {
+                buffer,
+                element_indices: state.element_indices.clone(),
+                itemsize: state.itemsize,
+                byte_offsets: combined,
+                integer_lanes: state.integer_lanes,
+                pointee_itemsize,
+                readable_lanes: state.readable_lanes,
+                writable_lanes: state.writable_lanes,
+                access_view_permissions: state.access_view_permissions,
+                bounded_lanes: state.bounded_lanes,
+                range_starts: state.range_starts.clone(),
+                range_ends: state.range_ends.clone(),
+            }),
+        };
         for lane in mask - self.state.integer_lanes {
             // Pointer arithmetic carries the access contract; it does not
             // exercise it. Only check arithmetic overflow at this point.
@@ -784,6 +812,74 @@ impl PhysicalPtr {
         view_offset
             .checked_add(relative)
             .ok_or_else(|| EngineError::out_of_bounds("physical pointer byte offset overflow"))
+    }
+
+    /// The active lanes' byte offsets for an access that meets its whole
+    /// contract in one memory view that every lane shares: permission, state
+    /// space, `tvm_access_ptr` range, view bounds and alignment. What holds for
+    /// the view is decided once instead of per lane. None says only that the
+    /// caller must resolve lane by lane, which also words any violation.
+    #[inline]
+    pub(crate) fn plain_access_offsets(
+        &self,
+        ptx_space: Option<PtxStateSpace>,
+        mask: WarpMask,
+        access_byte_len: usize,
+        writes: bool,
+    ) -> Option<LaneOffsets> {
+        let state = &*self.state;
+        let permitted = if writes { state.writable_lanes } else { state.readable_lanes };
+        if !(mask - permitted).is_empty()
+            || !(mask & state.integer_lanes).is_empty()
+            || !access_byte_len.is_power_of_two()
+        {
+            return None;
+        }
+        let (view_offset, byte_len, aligned) = match &state.buffer {
+            RuntimeBuffer::Global(view) => (view.byte_offset(), view.byte_len(), true),
+            RuntimeBuffer::Shared {
+                byte_offset,
+                byte_len,
+                ..
+            }
+            | RuntimeBuffer::Local {
+                byte_offset,
+                byte_len,
+                ..
+            } => (*byte_offset, *byte_len, true),
+            // A register has no address to align.
+            RuntimeBuffer::Register {
+                byte_offset,
+                byte_len,
+                ..
+            } => (*byte_offset, *byte_len, false),
+            _ => return None,
+        };
+        let first_lane = mask.first_active()?;
+        if ptx_space.is_some_and(|space| {
+            !runtime_buffer_matches_ptx_space_at(&state.buffer, first_lane, space)
+        }) {
+            return None;
+        }
+        let itemsize = i64::try_from(state.itemsize).ok()?;
+        let mut offsets = WarpValue::splat(0_usize);
+        for lane in mask {
+            let relative = i64::try_from(state.byte_offsets[lane])
+                .ok()?
+                .checked_add(state.element_indices[lane].checked_mul(itemsize)?)?;
+            let start = usize::try_from(relative).ok()?;
+            let end = start.checked_add(access_byte_len)?;
+            if end > byte_len
+                || state.bounded_lanes.contains(lane)
+                    && ((start as i128) < state.range_starts[lane]
+                        || end as i128 > state.range_ends[lane])
+                || aligned && view_offset.checked_add(start)? & (access_byte_len - 1) != 0
+            {
+                return None;
+            }
+            offsets[lane] = start;
+        }
+        Some(LaneOffsets::from_lanes(&offsets, mask))
     }
 
     /// Resolve one load's complete active-lane contract in a single pass.
@@ -2130,6 +2226,65 @@ pub fn shared_window_addresses_u32(
     Ok(window)
 }
 
+/// The pointer to addresses that all lie in declared views of this CTA's one
+/// shared backing. When every candidate views the same backing, any view that
+/// holds an address gives the same offset, so a lane needs only one. None says
+/// only that the lanes and candidates must be resolved pair by pair.
+fn own_shared_pointer(
+    candidates: &[RuntimeBuffer],
+    addresses: &WarpValue<u32>,
+    context: &WarpContext,
+    mask: WarpMask,
+) -> Option<PhysicalPtr> {
+    let views = || {
+        candidates.iter().filter_map(|candidate| match runtime_buffer_base(candidate) {
+            RuntimeBuffer::Shared {
+                allocations,
+                byte_offset,
+                byte_len,
+                backing_byte_len,
+                virtual_base,
+            } => Some((allocations, *byte_offset, *byte_len, *backing_byte_len, *virtual_base)),
+            _ => None,
+        })
+    };
+    let (allocations, byte_offset, byte_len, backing_byte_len, virtual_base) = views().next()?;
+    let backing_base = virtual_base.checked_sub(byte_offset)?;
+    for (other, other_offset, other_len, other_backing_len, other_base) in views() {
+        other_base.checked_add(other_len)?;
+        if !Arc::ptr_eq(other, allocations)
+            || other_base.checked_sub(other_offset)? != backing_base
+            || other_backing_len != backing_byte_len
+        {
+            return None;
+        }
+    }
+    let own_rank = u32::try_from(context.cta_id_in_cluster()).ok()?;
+    let mut view = virtual_base..virtual_base + byte_len;
+    let mut byte_offsets = WarpValue::splat(0_i64);
+    for lane in mask {
+        if crate::instruction_codec::shared_address_cta_rank(addresses[lane]) != own_rank {
+            return None;
+        }
+        let address =
+            crate::instruction_codec::shared_address_byte_offset(addresses[lane]) as usize;
+        if !view.contains(&address) {
+            view = views()
+                .map(|(_, _, len, _, base)| base..base + len)
+                .find(|view| view.contains(&address))?;
+        }
+        byte_offsets[lane] = i64::try_from(address - backing_base).ok()?;
+    }
+    let backing = RuntimeBuffer::Shared {
+        allocations: Arc::clone(allocations),
+        byte_offset: 0,
+        byte_len: backing_byte_len,
+        backing_byte_len,
+        virtual_base: backing_base,
+    };
+    Some(PhysicalPtr::new(backing, byte_offsets, 1))
+}
+
 pub fn physical_ptr_from_shared_addresses_u32(
     candidates: &[RuntimeBuffer],
     addresses: &WarpValue<u32>,
@@ -2156,6 +2311,19 @@ pub fn physical_ptr_from_shared_addresses_u32(
             1,
         ));
     }
+    if let Some(pointer) = own_shared_pointer(candidates, addresses, context, mask) {
+        return Ok(pointer);
+    }
+    shared_pointer_pair_by_pair(candidates, addresses, context, mask)
+}
+
+/// The pointer to shared addresses, each lane matched with every candidate.
+fn shared_pointer_pair_by_pair(
+    candidates: &[RuntimeBuffer],
+    addresses: &WarpValue<u32>,
+    context: &WarpContext,
+    mask: WarpMask,
+) -> Result<PhysicalPtr, EngineError> {
     let mut selected: Option<(Arc<CtaSharedAllocations>, usize, usize)> = None;
     let mut byte_offsets = WarpValue::splat(0_i64);
     let mut target_cta_ids = WarpValue::splat(0_i64);
@@ -2802,7 +2970,10 @@ mod tests {
     use crate::runtime::launch::allocate_cta_shared;
     use crate::{GlobalMemory, LaunchTopology, PhysicalMemory, WarpMask, WarpValue};
 
-    use super::{PhysicalPtr, PhysicalPtrSlot, PointerSpace, PtxStateSpace, RuntimeBuffer};
+    use super::{
+        own_shared_pointer, shared_pointer_pair_by_pair, PhysicalPtr, PhysicalPtrSlot, PointerSpace,
+        PtxStateSpace, RuntimeBuffer,
+    };
     use crate::runtime::{read_runtime_bytes, write_runtime_bytes};
 
 
@@ -2858,6 +3029,87 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("requires 4-byte alignment"));
+    }
+
+    #[test]
+    fn plain_access_offsets_are_the_lane_by_lane_ones_or_none() {
+        let (_global, base) = global_pointer(64);
+        let mask = WarpMask::from_lanes([0, 3, 9]).unwrap();
+        let mut plain = 0;
+        for offset in -8_i64..72 {
+            for stride in [0_i64, 1, 4] {
+                for restricted in [false, true] {
+                    for width in [1_usize, 3, 4, 8, 16] {
+                        let start = if restricted {
+                            base.clone().bounded_to_initial_view()
+                        } else {
+                            base.clone()
+                        };
+                        let offsets = WarpValue::from_fn(|lane| offset + stride * lane as i64);
+                        let pointer = start.with_byte_offset(&offsets, 4, mask).unwrap();
+                        for space in [PtxStateSpace::Global, PtxStateSpace::Shared] {
+                            let lanes = pointer.resolve_load_byte_offsets(space, mask, width);
+                            let direct =
+                                pointer.plain_access_offsets(Some(space), mask, width, false);
+                            if let Some(direct) = direct {
+                                assert_eq!(direct.to_lanes(mask), lanes.unwrap());
+                                plain += 1;
+                            } else {
+                                assert!(lanes.is_err() || !width.is_power_of_two());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(plain > 0);
+    }
+
+    #[test]
+    fn own_shared_pointers_are_the_pair_by_pair_ones_or_none() {
+        let topology = LaunchTopology::new(1, 2, 1).unwrap();
+        let context = topology.warp_contexts().nth(1).unwrap();
+        let physical = PhysicalMemory::new(topology);
+        let allocations = Arc::new(allocate_cta_shared(&physical, topology, 256).unwrap());
+        let view = |allocations: &Arc<_>, byte_offset, byte_len, backing_base: usize| {
+            RuntimeBuffer::Shared {
+                allocations: Arc::clone(allocations),
+                byte_offset,
+                byte_len,
+                backing_byte_len: 256,
+                virtual_base: backing_base + byte_offset,
+            }
+        };
+        let other = Arc::new(allocate_cta_shared(&physical, topology, 256).unwrap());
+        let one_backing = [
+            view(&allocations, 16, 32, 64),
+            view(&allocations, 32, 64, 64),
+            view(&allocations, 200, 8, 64),
+        ];
+        let two_backings = [view(&allocations, 0, 64, 64), view(&other, 0, 64, 512)];
+        let mask = WarpMask::from_lanes([0, 5, 31]).unwrap();
+        let mut own = 0;
+        for candidates in [&one_backing[..], &two_backings[..], &[]] {
+            for base in (0..700).step_by(4) {
+                for (stride, rank) in [(0, 1), (1, 1), (4, 1), (0, 0), (0, 2)] {
+                    let addresses =
+                        WarpValue::from_fn(|lane| (rank << 24) | (base + stride * lane as u32));
+                    let pairs = shared_pointer_pair_by_pair(candidates, &addresses, &context, mask);
+                    let Some(direct) = own_shared_pointer(candidates, &addresses, &context, mask)
+                    else {
+                        assert!(pairs.is_err() || rank != 1 || candidates.len() == 2);
+                        continue;
+                    };
+                    let pairs = pairs.unwrap();
+                    own += 1;
+                    assert!(direct.same_pointer_view(&pairs));
+                    assert_eq!(direct.element_indices(), pairs.element_indices());
+                    assert_eq!(direct.byte_offsets(), pairs.byte_offsets());
+                    assert_eq!(direct.pointee_itemsize(), pairs.pointee_itemsize());
+                }
+            }
+        }
+        assert!(own > 0);
     }
 
     #[test]

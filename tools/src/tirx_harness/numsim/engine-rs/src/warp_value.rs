@@ -88,6 +88,58 @@ impl<T> WarpValue<T> {
     }
 }
 
+/// The byte offsets of one warp access. One offset shared by every active lane
+/// stays one value: it is checked once, and lane arrays are not built for it.
+#[derive(Clone, Debug)]
+pub(crate) enum LaneOffsets {
+    Uniform(usize),
+    PerLane(WarpValue<usize>),
+}
+
+impl LaneOffsets {
+    #[inline]
+    pub(crate) fn from_lanes(offsets: &WarpValue<usize>, mask: WarpMask) -> Self {
+        match uniform_lane_value(offsets, mask) {
+            Some(offset) => Self::Uniform(offset),
+            None => Self::PerLane(offsets.clone()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, lane: usize) -> usize {
+        match self {
+            Self::Uniform(offset) => *offset,
+            Self::PerLane(offsets) => offsets[lane],
+        }
+    }
+
+    /// The offsets as lane values, zero on inactive lanes.
+    #[inline]
+    pub(crate) fn to_lanes(&self, mask: WarpMask) -> WarpValue<usize> {
+        let mut lanes = WarpValue::splat(0_usize);
+        for lane in mask {
+            lanes[lane] = self.get(lane);
+        }
+        lanes
+    }
+}
+
+/// The value every active lane holds, if they all hold the same one.
+#[inline]
+pub(crate) fn uniform_lane_value<T: Copy + PartialEq>(
+    values: &WarpValue<T>,
+    mask: WarpMask,
+) -> Option<T> {
+    let first = values[mask.first_active()?];
+    let same = if mask.is_full() {
+        // Without an early exit, so that the comparison vectorizes.
+        values.lanes.iter().fold(true, |same, value| same & (*value == first))
+    } else {
+        mask.into_iter().all(|lane| values[lane] == first)
+    };
+    same.then_some(first)
+}
+
 impl<T: Clone> WarpValue<T> {
     pub fn splat(value: T) -> Self {
         Self::from_fn(|_| value.clone())

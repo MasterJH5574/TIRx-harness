@@ -11,6 +11,7 @@ use crate::memory::{
     SemanticProgressSnapshot, SemanticProgressWatch, UninitializedReadPolicy,
     UninitializedReadReview,
 };
+use crate::warp_value::LaneOffsets;
 use crate::{
     AllocationId, BufferView, EngineError, GlobalMemory, LaunchTopology, MemoryError,
     RuntimeScalar, WarpContext, WarpMask, WarpValue, WARP_SIZE,
@@ -495,19 +496,78 @@ impl SharedMemory {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// One scalar per active lane from `requester`'s own CTA. A scalar every
+    /// lane addresses is read once.
     #[inline]
-    pub(crate) fn read_cta_bytes_batch_into(
+    pub(crate) fn read_cta_scalars_batch<T: RuntimeScalar>(
         &self,
         requester: CtaId,
         allocation: &SharedAllocation,
         view_offset: usize,
         view_len: usize,
-        byte_offsets: &WarpValue<usize>,
+        byte_offsets: &LaneOffsets,
         mask: WarpMask,
-        byte_len: usize,
-        target_stride: usize,
-        target: &mut [u8],
+    ) -> Result<WarpValue<T>, EngineError> {
+        validate_cta(self.topology, requester)?;
+        validate_owner(
+            allocation.allocation,
+            allocation.owner,
+            PhysicalOwner::Cta(requester),
+        )?;
+        validate_batch_view_access(
+            allocation.allocation,
+            allocation.raw.byte_len(),
+            view_offset,
+            view_len,
+            byte_offsets,
+            mask,
+            T::BYTE_LEN,
+        )?;
+        let uniform_lane = match byte_offsets {
+            LaneOffsets::Uniform(_) => mask.first_active(),
+            LaneOffsets::PerLane(_) => None,
+        };
+        let mut values = WarpValue::splat(T::zero());
+        let mut undecodable = None;
+        self.bytes
+            .visit_owner_private_lanes(
+                &allocation.raw,
+                |lane| view_offset + byte_offsets.get(lane),
+                uniform_lane.map_or(mask, |lane| WarpMask::from_bits(1_u32 << lane)),
+                T::BYTE_LEN,
+                None,
+                |lane, bytes| {
+                    match T::decode_le(bytes) {
+                        Ok(value) => values[lane] = value,
+                        Err(error) => {
+                            undecodable.get_or_insert(error);
+                        }
+                    }
+                    true
+                },
+            )
+            .map_err(AddressSpaceError::from)?;
+        if let Some(error) = undecodable {
+            return Err(error);
+        }
+        if let Some(lane) = uniform_lane {
+            values.masked_fill(mask, values[lane]);
+        }
+        Ok(values)
+    }
+
+    /// Store one scalar per active lane to `requester`'s own CTA, in lane order.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn write_cta_scalars_batch<T: RuntimeScalar>(
+        &self,
+        requester: CtaId,
+        allocation: &SharedAllocation,
+        view_offset: usize,
+        view_len: usize,
+        byte_offsets: &LaneOffsets,
+        values: &WarpValue<T>,
+        mask: WarpMask,
     ) -> Result<(), AddressSpaceError> {
         validate_cta(self.topology, requester)?;
         validate_owner(
@@ -515,25 +575,22 @@ impl SharedMemory {
             allocation.owner,
             PhysicalOwner::Cta(requester),
         )?;
-        let mut absolutes = WarpValue::splat(0_usize);
-        for lane in mask {
-            absolutes[lane] = resolve_view_access(
-                allocation.allocation,
-                allocation.raw.byte_len(),
-                view_offset,
-                view_len,
-                byte_offsets[lane],
-                byte_len,
-            )?;
-        }
-        self.bytes.read_owner_private_resolved_bytes_batch_into(
-            &allocation.raw,
-            &absolutes,
+        validate_batch_view_access(
+            allocation.allocation,
+            allocation.raw.byte_len(),
+            view_offset,
+            view_len,
+            byte_offsets,
             mask,
-            byte_len,
-            target_stride,
-            target,
+            T::BYTE_LEN,
         )?;
+        let changed = self.bytes.write_owner_private_lanes(
+            &allocation.raw,
+            |lane| view_offset + byte_offsets.get(lane),
+            values,
+            mask,
+        )?;
+        self.bytes.record_semantic_change(changed);
         Ok(())
     }
 
@@ -647,48 +704,6 @@ impl SharedMemory {
             bytes.len(),
         )?;
         self.bytes.write_bytes(&allocation.raw, absolute, bytes)?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub(crate) fn write_cta_bytes_batch(
-        &self,
-        requester: CtaId,
-        allocation: &SharedAllocation,
-        view_offset: usize,
-        view_len: usize,
-        byte_offsets: &WarpValue<usize>,
-        mask: WarpMask,
-        byte_len: usize,
-        source_stride: usize,
-        source: &[u8],
-    ) -> Result<(), AddressSpaceError> {
-        validate_cta(self.topology, requester)?;
-        validate_owner(
-            allocation.allocation,
-            allocation.owner,
-            PhysicalOwner::Cta(requester),
-        )?;
-        let mut absolutes = WarpValue::splat(0_usize);
-        for lane in mask {
-            absolutes[lane] = resolve_view_access(
-                allocation.allocation,
-                allocation.raw.byte_len(),
-                view_offset,
-                view_len,
-                byte_offsets[lane],
-                byte_len,
-            )?;
-        }
-        self.bytes.write_owner_private_resolved_bytes_batch(
-            &allocation.raw,
-            &absolutes,
-            mask,
-            byte_len,
-            source_stride,
-            source,
-        )?;
         Ok(())
     }
 
@@ -902,7 +917,20 @@ impl WarpPrivateFamily {
     pub fn get(&self, global_warp_id: usize) -> Option<WarpPrivateAllocation> {
         self.memory
             .as_ref()?
-            .family_allocation(self.index, global_warp_id)
+            .with_family_allocation(self.index, global_warp_id, WarpPrivateAllocation::clone)
+    }
+
+    /// Run `operation` on one warp's allocation without taking a reference to
+    /// it that outlives the call; None if the warp has none.
+    #[inline]
+    pub(crate) fn with<R>(
+        &self,
+        global_warp_id: usize,
+        operation: impl FnOnce(&WarpPrivateAllocation) -> R,
+    ) -> Option<R> {
+        self.memory
+            .as_ref()?
+            .with_family_allocation(self.index, global_warp_id, operation)
     }
 
     /// The first byte's address in this manager's part of the `.local` window,
@@ -1062,7 +1090,14 @@ impl WarpPrivateMemory {
             })
     }
 
-    fn family_allocation(&self, index: usize, global_warp_id: usize) -> Option<WarpPrivateAllocation> {
+    /// Run `operation` on a family's allocation of one warp.
+    #[inline]
+    fn with_family_allocation<R>(
+        &self,
+        index: usize,
+        global_warp_id: usize,
+        operation: impl FnOnce(&WarpPrivateAllocation) -> R,
+    ) -> Option<R> {
         thread_local! {
             // (family tables, warp) of this thread's last lookup and its table:
             // a warp runs on one worker thread, so lookups mostly repeat.
@@ -1070,19 +1105,22 @@ impl WarpPrivateMemory {
                 const { std::cell::RefCell::new((0, 0, None)) };
         }
         let identity = Arc::as_ptr(&self.family_tables) as *const () as usize;
-        let cached = LAST.with(|last| {
-            let last = last.borrow();
-            (last.0 == identity && last.1 == global_warp_id)
-                .then(|| last.2.as_ref().and_then(|table| table.get(index).cloned()))
-                .flatten()
-        });
-        if cached.is_some() {
-            return cached;
-        }
-        let table = self.family_table(global_warp_id)?;
-        let allocation = table.get(index).cloned();
-        LAST.with(|last| *last.borrow_mut() = (identity, global_warp_id, Some(table)));
-        allocation
+        LAST.with(|last| {
+            {
+                let last = last.borrow();
+                if last.0 == identity && last.1 == global_warp_id {
+                    if let Some(allocation) = last.2.as_ref().and_then(|table| table.get(index)) {
+                        return Some(operation(allocation));
+                    }
+                }
+            }
+            let table = self.family_table(global_warp_id)?;
+            // A lookup inside another one's operation leaves the entry in use.
+            if let Ok(mut last) = last.try_borrow_mut() {
+                *last = (identity, global_warp_id, Some(Arc::clone(&table)));
+            }
+            table.get(index).map(operation)
+        })
     }
 
     /// The warp's allocations of every family, created at the reserved ids on
@@ -1287,55 +1325,30 @@ impl WarpPrivateMemory {
         Ok(())
     }
 
+    /// Check each active lane's offset in a view and return where the lanes'
+    /// bytes start in the warp's allocation.
     #[inline]
-    fn resolve_lane_batch_offsets(
+    fn resolve_lane_starts<'a>(
         allocation: &WarpPrivateAllocation,
         view_offset: usize,
         view_len: usize,
-        byte_offsets: &WarpValue<usize>,
+        byte_offsets: &'a LaneOffsets,
         mask: WarpMask,
         byte_len: usize,
-    ) -> Result<WarpValue<usize>, AddressSpaceError> {
-        let mut absolutes = WarpValue::splat(0_usize);
-        let uniform_relative = mask.first_active().and_then(|first_lane| {
-            let first = byte_offsets[first_lane];
-            mask.into_iter()
-                .all(|lane| byte_offsets[lane] == first)
-                .then_some(first)
-        });
-        let resolved_uniform = uniform_relative
-            .map(|relative| {
-                resolve_view_access(
-                    allocation.allocation,
-                    allocation.bytes_per_lane,
-                    view_offset,
-                    view_len,
-                    relative,
-                    byte_len,
-                )
-            })
-            .transpose()?;
-        for lane in mask {
-            let lane_base = lane
-                .checked_mul(allocation.bytes_per_lane)
-                .ok_or(AddressSpaceError::SizeOverflow)?;
-            let lane_relative = if let Some(relative) = resolved_uniform {
-                relative
-            } else {
-                resolve_view_access(
-                    allocation.allocation,
-                    allocation.bytes_per_lane,
-                    view_offset,
-                    view_len,
-                    byte_offsets[lane],
-                    byte_len,
-                )?
-            };
-            absolutes[lane] = lane_base
-                .checked_add(lane_relative)
-                .ok_or(AddressSpaceError::SizeOverflow)?;
-        }
-        Ok(absolutes)
+    ) -> Result<impl Fn(usize) -> usize + Copy + 'a, AddressSpaceError> {
+        validate_batch_view_access(
+            allocation.allocation,
+            allocation.bytes_per_lane,
+            view_offset,
+            view_len,
+            byte_offsets,
+            mask,
+            byte_len,
+        )?;
+        // An allocation holds WARP_SIZE * bytes_per_lane bytes, so no start of
+        // an offset checked above overflows.
+        let bytes_per_lane = allocation.bytes_per_lane;
+        Ok(move |lane: usize| lane * bytes_per_lane + view_offset + byte_offsets.get(lane))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1358,14 +1371,19 @@ impl WarpPrivateMemory {
             PhysicalOwner::Warp(allocation.owner),
             PhysicalOwner::Warp(requester),
         )?;
-        let absolutes = Self::resolve_lane_batch_offsets(
+        let byte_offsets = LaneOffsets::from_lanes(byte_offsets, mask);
+        let start = Self::resolve_lane_starts(
             allocation,
             view_offset,
             view_len,
-            byte_offsets,
+            &byte_offsets,
             mask,
             byte_len,
         )?;
+        let mut absolutes = WarpValue::splat(0_usize);
+        for lane in mask {
+            absolutes[lane] = start(lane);
+        }
         self.bytes.read_owner_private_resolved_bytes_batch_into(
             &allocation.raw,
             &absolutes,
@@ -1384,7 +1402,7 @@ impl WarpPrivateMemory {
         allocation: &WarpPrivateAllocation,
         view_offset: usize,
         view_len: usize,
-        byte_offsets: &WarpValue<usize>,
+        byte_offsets: &LaneOffsets,
         mask: WarpMask,
         source: Option<ReadSource>,
     ) -> Result<WarpValue<T>, EngineError> {
@@ -1394,7 +1412,7 @@ impl WarpPrivateMemory {
             PhysicalOwner::Warp(allocation.owner),
             PhysicalOwner::Warp(requester),
         )?;
-        let absolutes = Self::resolve_lane_batch_offsets(
+        let start = Self::resolve_lane_starts(
             allocation,
             view_offset,
             view_len,
@@ -1402,12 +1420,29 @@ impl WarpPrivateMemory {
             mask,
             T::BYTE_LEN,
         )?;
-        self.bytes.read_owner_private_resolved_scalar_batch::<T>(
+        let mut values = WarpValue::splat(T::zero());
+        let mut undecodable = None;
+        self.bytes.visit_owner_private_lanes(
             &allocation.raw,
-            &absolutes,
+            start,
             mask,
+            T::BYTE_LEN,
             source,
-        )
+            |lane, bytes| match T::decode_le(bytes) {
+                Ok(value) => {
+                    values[lane] = value;
+                    true
+                }
+                Err(error) => {
+                    undecodable = Some(error);
+                    false
+                }
+            },
+        )?;
+        match undecodable {
+            Some(error) => Err(error),
+            None => Ok(values),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1429,14 +1464,19 @@ impl WarpPrivateMemory {
             PhysicalOwner::Warp(allocation.owner),
             PhysicalOwner::Warp(requester),
         )?;
-        let absolutes = Self::resolve_lane_batch_offsets(
+        let byte_offsets = LaneOffsets::from_lanes(byte_offsets, mask);
+        let start = Self::resolve_lane_starts(
             allocation,
             view_offset,
             view_len,
-            byte_offsets,
+            &byte_offsets,
             mask,
             byte_len,
         )?;
+        let mut absolutes = WarpValue::splat(0_usize);
+        for lane in mask {
+            absolutes[lane] = start(lane);
+        }
         let changed = self.bytes.write_owner_private_resolved_bytes_batch(
             &allocation.raw,
             &absolutes,
@@ -1457,7 +1497,7 @@ impl WarpPrivateMemory {
         allocation: &WarpPrivateAllocation,
         view_offset: usize,
         view_len: usize,
-        byte_offsets: &WarpValue<usize>,
+        byte_offsets: &LaneOffsets,
         values: &WarpValue<T>,
         mask: WarpMask,
     ) -> Result<(), EngineError> {
@@ -1467,7 +1507,7 @@ impl WarpPrivateMemory {
             PhysicalOwner::Warp(allocation.owner),
             PhysicalOwner::Warp(requester),
         )?;
-        let absolutes = Self::resolve_lane_batch_offsets(
+        let start = Self::resolve_lane_starts(
             allocation,
             view_offset,
             view_len,
@@ -1475,12 +1515,11 @@ impl WarpPrivateMemory {
             mask,
             T::BYTE_LEN,
         )?;
-        let changed = self.bytes.write_owner_private_resolved_scalar_batch(
-            &allocation.raw,
-            &absolutes,
-            values,
-            mask,
-        )?;
+        // The bytes of a warp-private manager have a progress generation of
+        // their own that nothing reads; only the warp's counts.
+        let changed = self
+            .bytes
+            .write_owner_private_lanes(&allocation.raw, start, values, mask)?;
         self.record_semantic_progress(requester, changed);
         Ok(())
     }
@@ -2882,6 +2921,38 @@ fn resolve_view_access(
     view_offset
         .checked_add(byte_offset)
         .ok_or_else(|| MemoryError::OffsetOverflow.into())
+}
+
+/// `resolve_view_access` of every active lane, with one check for an offset
+/// they share. No lane is checked, nor the view, when none is active.
+#[inline]
+fn validate_batch_view_access(
+    allocation: AllocationId,
+    allocation_byte_len: usize,
+    view_offset: usize,
+    view_len: usize,
+    byte_offsets: &LaneOffsets,
+    mask: WarpMask,
+    byte_len: usize,
+) -> Result<(), AddressSpaceError> {
+    let check = |byte_offset| {
+        resolve_view_access(
+            allocation,
+            allocation_byte_len,
+            view_offset,
+            view_len,
+            byte_offset,
+            byte_len,
+        )
+        .map(drop)
+    };
+    match byte_offsets {
+        LaneOffsets::Uniform(_) if mask.is_empty() => Ok(()),
+        LaneOffsets::Uniform(byte_offset) => check(*byte_offset),
+        LaneOffsets::PerLane(byte_offsets) => {
+            mask.into_iter().try_for_each(|lane| check(byte_offsets[lane]))
+        }
+    }
 }
 
 fn tmem_byte_len(lanes: usize, columns: usize) -> Result<usize, AddressSpaceError> {

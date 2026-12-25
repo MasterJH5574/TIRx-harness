@@ -654,7 +654,7 @@ where
     let warp = engine(warp);
     let context = context.into_inner();
     let (pointer, _logical_buffer) = address.into_parts();
-    let pointer = pointer.with_byte_storage_access_width(T::Storage::BYTE_LEN)?;
+    let pointer = pointer.into_byte_storage_access_width(T::Storage::BYTE_LEN)?;
     let mask = context.active_mask();
     let operation =
         warp.begin_optional_operation(context, site.get(), OperationKind::Load, false)?;
@@ -696,7 +696,7 @@ where
     let warp = engine(warp);
     let context = context.into_inner();
     let (pointer, logical_buffer) = address.into_parts();
-    let pointer = pointer.with_byte_storage_access_width(T::Storage::BYTE_LEN)?;
+    let pointer = pointer.into_byte_storage_access_width(T::Storage::BYTE_LEN)?;
     execute_physical_load::<T, W>(
         warp,
         context,
@@ -748,7 +748,7 @@ where
     }
     let pointer = address
         .physical_pointer()
-        .with_byte_storage_access_width(T::Storage::BYTE_LEN)?;
+        .into_byte_storage_access_width(T::Storage::BYTE_LEN)?;
     execute_physical_load::<T, W>(
         warp,
         context,
@@ -895,7 +895,7 @@ where
     let warp = engine(warp);
     let context = context.into_inner();
     let (pointer, logical_buffer) = address.into_parts();
-    let pointer = pointer.with_byte_storage_access_width(T::Storage::BYTE_LEN)?;
+    let pointer = pointer.into_byte_storage_access_width(T::Storage::BYTE_LEN)?;
     execute_physical_store::<T, W>(
         warp,
         context,
@@ -948,7 +948,7 @@ where
     }
     let pointer = address
         .physical_pointer()
-        .with_byte_storage_access_width(T::Storage::BYTE_LEN)?;
+        .into_byte_storage_access_width(T::Storage::BYTE_LEN)?;
     execute_physical_store::<T, W>(
         warp,
         context,
@@ -1587,7 +1587,7 @@ where
         return Ok(());
     }
     let (pointer, logical_buffer) = address.into_parts();
-    let pointer = pointer.with_byte_storage_access_width(byte_width)?;
+    let pointer = pointer.into_byte_storage_access_width(byte_width)?;
     if byte_width == 32 {
         pointer.require_ptx_space_for_mask(PtxStateSpace::Global, mask)?;
     }
@@ -2140,7 +2140,7 @@ async fn execute_atomic_access<T: RuntimeScalar + Send + Sync>(
     let context = context.into_inner();
     let mut remaining = context.active_mask();
     let (pointer, logical_buffer) = address.into_parts();
-    let pointer = pointer.with_byte_storage_access_width(byte_width)?;
+    let pointer = pointer.into_byte_storage_access_width(byte_width)?;
     let physical = warp.kernel().physical().clone();
     let mut result = crate::WarpValue::splat(T::zero());
     while !remaining.is_empty() {
