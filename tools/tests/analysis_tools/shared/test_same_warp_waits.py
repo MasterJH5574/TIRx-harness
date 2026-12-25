@@ -127,3 +127,25 @@ def kernel(output: T.Tensor((1,), "int32")):
     assert report.verdict != "clean"
     assert [item["held_back_lanes"] for item in _blocked(report)] == [[]]
     assert "holds back" not in report.format()
+
+
+def test_lanes_that_reach_one_barrier_on_two_paths_all_wait() -> None:
+    # Warp 1 never arrives. Both paths of warp 0 do, and none of its lanes can run on.
+    function = tvm_tirx.script.from_source(
+        """@T.function
+def kernel(output: T.Tensor((1,), "int32")):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
+    if T.cuda.warp_id() == 0:
+        if T.cuda.lane_id() < 8:
+            T.ptx.barrier.sync(T.uint32(3), T.uint32(64))
+        else:
+            T.ptx.barrier.sync(T.uint32(3), T.uint32(64))
+""",
+        {"T": T},
+    )
+    report = _check(synccheck, function)
+    assert "deadlock" in {finding.kind for finding in report.findings}
+    (blocked,) = _blocked(report)
+    assert blocked["waiting_lanes"] == list(range(32))
+    assert blocked["held_back_lanes"] == []
+    assert "holds back" not in report.format()

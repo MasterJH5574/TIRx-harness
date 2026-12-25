@@ -1344,6 +1344,24 @@ fn named_barrier_blocked_waiter_names_its_bar_sync() {
 }
 
 #[test]
+fn named_barrier_blocked_waiter_holds_the_lanes_of_every_path() {
+    let hub = Arc::new(NamedBarrierHub::new());
+    let id = NamedBarrierId::new(0, 13);
+    let low = WarpMask::from_bits(0x0000_ffff);
+    let high = WarpMask::from_bits(0xffff_0000);
+
+    // The first path of the warp returns, so that the second one can arrive.
+    drop(hub.register_sync(id, 64, 0, low).unwrap());
+    let wait = hub.register_sync(id, 64, 0, high).unwrap();
+    let blocked = hub.blocked_operations();
+    assert_eq!(blocked.len(), 1);
+    let lanes = blocked[0].lanes().unwrap();
+    assert_eq!(lanes.waiting(), WarpMask::FULL);
+    assert_eq!(lanes.held_back(), WarpMask::EMPTY);
+    drop(wait);
+}
+
+#[test]
 fn named_barrier_contract_mismatch_does_not_mutate_registration() {
     let hub = Arc::new(NamedBarrierHub::new());
     let id = NamedBarrierId::new(0, 11);
