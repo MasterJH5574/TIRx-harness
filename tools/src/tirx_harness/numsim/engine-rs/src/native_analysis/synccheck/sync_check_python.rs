@@ -1752,7 +1752,8 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
     error: &EngineError,
     result: &SyncCheckResult,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let Some((blocked_warps, blocked_operations, poll_count)) = engine_deadlock(error) else {
+    let Some((blocked_warps, blocked_operations, poll_count, unproven)) = engine_deadlock(error)
+    else {
         return engine_error_to_py(py, error);
     };
 
@@ -1774,6 +1775,12 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
     } else {
         engine_error_to_py(py, error)?
     };
+
+    // Recorded only: neither the verdict nor the kind of the finding uses it.
+    let stuck = PyDict::new(py);
+    stuck.set_item("proven", unproven.is_none())?;
+    stuck.set_item("reason", unproven)?;
+    value.set_item("stuck", stuck)?;
 
     let representative = blocked_operations
         .iter()
@@ -1869,13 +1876,21 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
     Ok(value)
 }
 
-fn engine_deadlock(error: &EngineError) -> Option<(&[usize], &[BlockedOperation], usize)> {
+type DeadlockParts<'a> = (&'a [usize], &'a [BlockedOperation], usize, Option<&'a str>);
+
+fn engine_deadlock(error: &EngineError) -> Option<DeadlockParts<'_>> {
     match error.kind() {
         EngineErrorKind::Deadlock {
             blocked_warps,
             blocked_operations,
             poll_count,
-        } => Some((blocked_warps, blocked_operations, *poll_count)),
+            unproven,
+        } => Some((
+            blocked_warps,
+            blocked_operations,
+            *poll_count,
+            unproven.as_deref(),
+        )),
         EngineErrorKind::Context { source, .. } | EngineErrorKind::WarpFailed { source, .. } => {
             engine_deadlock(source)
         }

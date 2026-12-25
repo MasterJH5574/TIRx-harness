@@ -3263,6 +3263,7 @@ impl CompletionSource for NamedBarrierHub {
                         waiting,
                         waiting,
                         self.launch_mask(warp_id),
+                        self.launch_mask(warp_id),
                     ))),
                 );
             }

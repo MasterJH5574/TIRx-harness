@@ -56,6 +56,7 @@ mod strict_cluster_barrier;
 #[path = "native_analysis/synccheck/strict_mbarrier.rs"]
 mod strict_mbarrier;
 mod strict_named_barrier;
+mod stuck;
 #[path = "native_analysis/sync_causality.rs"]
 mod sync_causality;
 #[path = "native_analysis/synccheck/sync_check.rs"]

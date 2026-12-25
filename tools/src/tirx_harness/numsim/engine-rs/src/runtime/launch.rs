@@ -503,6 +503,11 @@ impl PreparedLaunch {
                 self.topology(),
                 completions,
             );
+        if report.stats.task_count < self.topology().warp_count() {
+            if let Err(error) = &mut report.terminal {
+                error.note_missing_warps();
+            }
+        }
         if report.is_success() {
             if let Some((blocked_warps, blocked_operations)) =
                 self.services.rendezvous().participation_deadlock()

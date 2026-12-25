@@ -1957,7 +1957,12 @@ async fn wait_physical_mbarrier_impl(
             context.global_warp_id(),
             mask,
             None,
-            Some(WaitingLanes::new(mask, mask, context.launch_mask())),
+            Some(WaitingLanes::new(
+                mask,
+                mask,
+                context.launch_mask(),
+                context.launch_mask(),
+            )),
         )?
         .await
         .map_err(EngineError::from)?;

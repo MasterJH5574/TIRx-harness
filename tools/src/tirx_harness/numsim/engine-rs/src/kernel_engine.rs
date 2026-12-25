@@ -398,8 +398,9 @@ pub struct WarpEngine<M: EngineMode> {
     next_operation_sequence: u64,
     /// Set while lane groups run in turns: they number their operations together.
     shared_operation_sequence: Option<Arc<AtomicU64>>,
-    /// Which lane group of the warp this engine runs.
+    /// Which lane group of the warp this engine runs, and its lanes.
     lane_group: u64,
+    lanes: WarpMask,
     loop_frames: Vec<LoopFrame>,
     loop_frames_snapshot: Option<Arc<[LoopFrame]>>,
     native_while_loops: Vec<NativeWhileLoopState>,
@@ -466,6 +467,7 @@ impl<M: EngineMode> WarpEngine<M> {
             next_operation_sequence: 0,
             shared_operation_sequence: None,
             lane_group: WHOLE_WARP_GROUP,
+            lanes: context.launch_mask(),
             loop_frames: Vec::new(),
             loop_frames_snapshot: None,
             native_while_loops: Vec::new(),
@@ -480,8 +482,12 @@ impl<M: EngineMode> WarpEngine<M> {
     /// Two engines of this warp, one for each of two lane groups that run in turns.
     ///
     /// They share the launch state, the lane states kept there and the operation
-    /// numbers. `join_lane_groups` ends the split.
-    pub(crate) fn fork_lane_groups(&mut self) -> Result<[Self; 2], EngineError> {
+    /// numbers. `lanes` are the lanes of each group; `join_lane_groups` ends the
+    /// split.
+    pub(crate) fn fork_lane_groups(
+        &mut self,
+        lanes: [WarpMask; 2],
+    ) -> Result<[Self; 2], EngineError> {
         if self
             .pending_unobserved_physical_operation
             .get_mut()
@@ -500,14 +506,35 @@ impl<M: EngineMode> WarpEngine<M> {
             return Err(EngineError::message("lane groups are nested too deeply"));
         }
         self.observe_lane_groups(LaneGroupChange::Fork(self.lane_group))?;
-        let group = |part| Self {
+        let group = |part: u64| Self {
             lane_group: 2 * self.lane_group + part,
+            lanes: lanes[part as usize],
             loop_frames: self.loop_frames.clone(),
             shared_operation_sequence: Some(Arc::clone(&sequence)),
             tcgen_collectors: self.tcgen_collectors,
             ..Self::new(self.context, self.kernel.clone())
         };
         Ok([group(0), group(1)])
+    }
+
+    /// Record that a part has arrived at the end of the split and the other one
+    /// has not, or with `None` that the split ends.
+    pub(crate) fn park_lane_group(
+        &self,
+        part: u64,
+        wait: Option<(WarpMask, crate::AwaitedOperation)>,
+    ) {
+        let launched = self.context.launch_mask();
+        self.kernel.services().ordering().park_lane_group(
+            self.context.global_warp_id(),
+            2 * self.lane_group + part,
+            wait.map(|(lanes, awaited)| {
+                (
+                    awaited,
+                    crate::WaitingLanes::new(lanes, lanes, lanes, launched),
+                )
+            }),
+        );
     }
 
     /// The part of this warp that runs next, between a fork and its join.
@@ -4342,7 +4369,12 @@ impl<M: EngineMode> WarpEngine<M> {
                 .apply_with_operation(
                     &self.kernel.services().mbarriers(),
                     Some(operation.id()),
-                    crate::WaitingLanes::new(entry.wait_mask(), mask, self.context.launch_mask()),
+                    crate::WaitingLanes::new(
+                        entry.wait_mask(),
+                        mask,
+                        self.lanes,
+                        self.context.launch_mask(),
+                    ),
                 )
                 .await?;
             self.after_effect(

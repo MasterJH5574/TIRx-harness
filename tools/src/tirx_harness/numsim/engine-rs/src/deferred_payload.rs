@@ -463,6 +463,12 @@ impl CompletionSource for DeferredPayloadHub {
         self.mbarriers.blocked_operations()
     }
 
+    fn pending_work(&self) -> Option<&'static str> {
+        let state = self.state.lock().expect("deferred payload mutex poisoned");
+        (!state.records.is_empty())
+            .then_some("an asynchronous operation that signals an mbarrier")
+    }
+
     fn validate_quiescent(&self) -> Result<(), SynchronizationError> {
         self.mbarriers.validate_quiescent()?;
         let state = self.state.lock().expect("deferred payload mutex poisoned");

@@ -7,19 +7,55 @@
 //! runs as two parts that take turns: the lanes that take the branch and the
 //! lanes that do not. Each part also runs the statements after the branch, up to
 //! the first one that does not act for each thread alone (`Schema::acts_per_thread`),
-//! that defines a
-//! value used later, or that ends the block. There both parts join.
+//! that defines a value used later, or that ends the block. There both parts join.
 //!
 //! A part never executes an instruction of the whole warp, so nothing that must
-//! wait for all lanes is passed by some of them.
+//! wait for all lanes is passed by some of them. The engine is told what follows
+//! the join (`Next`): a part that stands there may be held back by the simulation
+//! alone, and then a wait of the other part does not prove a deadlock.
 
-use tvm_tirx::ir::{CallObj, IfObj, ReturnObj, Stmt, TensorLoadObj, WhileObj};
+use tvm_tirx::ir::{CallObj, EvaluateObj, IfObj, ReturnObj, Stmt, TensorLoadObj, WhileObj};
 use tvm_tirx::tvm_ffi::object::ObjectRef;
 use tvm_tirx::tvm_ffi::ObjectRefCore;
 
 use super::super::analyze::util::{oref, scalar_bind, unsupported, AResult, IdSet};
 use super::{abi, ControlProvenance, Emitter, RustValue, Uniformity};
 use crate::decode::{call_name, projected_buffer, tensor_decl, DECL_TENSOR};
+
+/// Splits inside each other, at most. Every branch of a block that can wait splits
+/// the lanes once more; the branches after this many stay whole. The engine numbers
+/// at most 62 levels.
+const MAX_DEPTH: usize = 48;
+
+/// What the lanes of a block do after it, as far as the split knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    KernelEnd,
+    /// This synchronization, which needs every lane of the warp.
+    AllLanes(&'static str),
+    /// Something else: the simulation runs all lanes together from there.
+    Other,
+}
+
+impl Next {
+    fn code(self) -> String {
+        let meet = match self {
+            Self::KernelEnd => "KernelEnd".to_owned(),
+            Self::AllLanes(name) => format!("AllLanes({name:?})"),
+            Self::Other => "Simulation".to_owned(),
+        };
+        format!("v2::control::LaneGroupsMeet::{meet}")
+    }
+}
+
+/// Synchronizations no thread passes before every lane of its warp has arrived.
+const NEEDS_ALL_LANES: &[(&str, &str)] = &[
+    ("tirx.cuda.cluster_sync", "cluster_sync"),
+    ("tirx.cuda.cta_sync", "cta_sync"),
+    ("tirx.cuda.grid_sync", "grid_sync"),
+    ("tirx.cuda.warp_sync", "warp_sync"),
+    ("tirx.cuda.warpgroup_sync", "warpgroup_sync"),
+];
 
 impl<'a> Emitter<'a> {
     pub fn splits_lane_groups(&self) -> bool {
@@ -46,6 +82,29 @@ impl<'a> Emitter<'a> {
             }
         }
         Ok(true)
+    }
+
+    /// What follows the first `at` statements of the current block.
+    fn next(&self, statements: &[Stmt], at: usize) -> AResult<Next> {
+        let Some(stmt) = statements.get(at) else {
+            return Ok(self.after_block);
+        };
+        let name = match stmt.downcast_ref::<EvaluateObj>() {
+            Some(evaluate) => call_name(&oref(evaluate.value.clone()))?,
+            None => None,
+        };
+        Ok(NEEDS_ALL_LANES
+            .iter()
+            .find(|(op, _)| Some(*op) == name.as_deref())
+            .map_or(Next::Other, |(_, name)| Next::AllLanes(name)))
+    }
+
+    /// Emit something inside the current block after which its lanes do `next`.
+    pub fn with_next<T>(&mut self, next: Next, emit: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.after_block, next);
+        let result = emit(self);
+        self.after_block = outer;
+        result
     }
 
     /// Whether a lane can stop in `stmt` until another thread acts.
@@ -128,7 +187,8 @@ impl<'a> Emitter<'a> {
 
     /// Whether `stmt` is a branch whose sides may have to run in turns.
     fn may_split_lane_groups(&mut self, stmt: &Stmt) -> AResult<bool> {
-        Ok(stmt.downcast_ref::<IfObj>().is_some()
+        Ok(self.lane_group_depth < MAX_DEPTH
+            && stmt.downcast_ref::<IfObj>().is_some()
             && !self.contains_current_loop_transfer(stmt)?
             && self.acts_per_thread(stmt)?
             && self.can_wait(stmt)?)
@@ -152,10 +212,15 @@ impl<'a> Emitter<'a> {
                 while end < statements.len() && !self.may_split_lane_groups(&statements[end])? {
                     end += 1;
                 }
-                next += self.emit_inner_async_run(&statements[..end], index, previous.as_ref())?;
+                next += self.with_next(Next::Other, |emitter| {
+                    emitter.emit_inner_async_run(&statements[..end], index, previous.as_ref())
+                })?;
             }
             if next == index {
-                self.emit_stmt(&statements[index], previous.as_ref())?;
+                let after = self.next(statements, index + 1)?;
+                self.with_next(after, |emitter| {
+                    emitter.emit_stmt(&statements[index], previous.as_ref())
+                })?;
                 next += 1;
             }
             index = next;
@@ -186,12 +251,17 @@ impl<'a> Emitter<'a> {
                 break;
             }
         }
-        if end == index + 1 && branch.else_case.is_none() {
+        let meet = self.next(statements, end)?;
+        // The other lanes have nothing to run here. Without the split they are held
+        // back; with it the engine learns that they are at the end of the kernel or
+        // need the lanes that wait.
+        if end == index + 1 && branch.else_case.is_none() && meet == Next::Other {
             return Ok(index);
         }
         let condition = self.emit_condition(branch)?;
         if condition.uniformity == Uniformity::Uniform {
-            self.emit_if(stmt, branch, condition, previous)?;
+            let after = self.next(statements, index + 1)?;
+            self.with_next(after, |emitter| emitter.emit_if(stmt, branch, condition, previous))?;
             return Ok(index + 1);
         }
         let mut rest = Vec::new();
@@ -203,10 +273,16 @@ impl<'a> Emitter<'a> {
                 rest.push(child.clone());
             }
         }
-        self.emit_lane_groups(stmt, branch, &condition, &rest, previous)?;
+        self.lane_group_depth += 1;
+        let result = self.with_next(meet, |emitter| {
+            emitter.emit_lane_groups(stmt, branch, &condition, &rest, previous)
+        });
+        self.lane_group_depth -= 1;
+        result?;
         Ok(end)
     }
 
+    /// `after_block` is where the two groups meet.
     fn emit_lane_groups(
         &mut self,
         stmt: &Stmt,
@@ -247,12 +323,12 @@ impl<'a> Emitter<'a> {
         } else {
             "Ordinary"
         };
-        let select = |mask: &str, variant: &str| {
+        let select = |lanes: &str, variant: &str| {
             format!(
                 "v2_context_out({})",
                 abi::call(
                     "control::branch_context",
-                    &[abi::context(&parent), format!("v2_mask({mask})")],
+                    &[abi::context(&parent), lanes.to_owned()],
                     &[format!("v2::control::{variant}")],
                     true,
                     false,
@@ -270,39 +346,50 @@ impl<'a> Emitter<'a> {
                 condition.code
             ));
         }
+        let lanes = format!("[v2_mask(then_mask_{suffix}), v2_mask(else_mask_{suffix})]");
         self.emit_line(&format!(
             "let [mut then_warp_{suffix}, mut else_warp_{suffix}] = {};",
-            abi::call("control::fork_lane_groups", &[abi::WARP.to_owned()], &[], true, false)
+            abi::call(
+                "control::fork_lane_groups",
+                &[abi::WARP.to_owned(), lanes.clone()],
+                &[],
+                true,
+                false,
+            )
         ));
+        let meet = self.after_block;
+        // The lanes of an arm go on with the statements after the branch.
+        let after_arm = if helper.is_some() { Next::Other } else { meet };
         for (side, _, arm) in sides {
             let mask = format!("{side}_mask_{suffix}");
-            self.emit_line(&format!("let {side}_lanes_{suffix} = async {{"));
+            self.emit_line(&format!("let {side}_lanes_{suffix} = v2::control::lane_group(async {{"));
             self.indent += 1;
             self.emit_line(&format!("let warp = &mut {side}_warp_{suffix};"));
-            self.emit_line(&format!("let mut ctx = {};", select(&mask, variant)));
+            self.emit_line(&format!("let mut ctx = {};", select(&format!("v2_mask({mask})"), variant)));
             self.emit_line(&format!("if !{mask}.is_empty() {{"));
             self.indent += 1;
             if let Some(arm) = arm {
-                self.emit_scoped(&arm, previous)?;
+                self.with_next(after_arm, |emitter| emitter.emit_scoped(&arm, previous))?;
             }
             if let Some((helper, codes)) = &helper {
-                self.emit_line(&format!("ctx = {};", select("ctx.active_mask()", "Ordinary")));
+                self.emit_line(&format!("ctx = {};", select("v2_mask(ctx.active_mask())", "Ordinary")));
                 self.emit_split_call(helper, Some(codes.clone()));
             }
             self.indent -= 1;
             self.emit_line("}");
-            self.emit_line("Ok::<WarpMask, EngineError>(ctx.active_mask())");
+            self.emit_line("Ok::<_, EngineError>(v2_mask(ctx.active_mask()))");
             self.indent -= 1;
-            self.emit_line("};");
+            self.emit_line("});");
         }
         self.emit_suspend_line(&format!(
-            "let [then_end_{suffix}, else_end_{suffix}] = {};",
+            "let end_{suffix} = {};",
             abi::call(
                 "control::run_lane_groups",
                 &[
                     abi::WARP.to_owned(),
-                    format!("then_lanes_{suffix}"),
-                    format!("else_lanes_{suffix}")
+                    lanes.clone(),
+                    meet.code(),
+                    format!("[then_lanes_{suffix}, else_lanes_{suffix}]"),
                 ],
                 &[],
                 true,
@@ -316,7 +403,7 @@ impl<'a> Emitter<'a> {
                 &[
                     abi::WARP.to_owned(),
                     format!("[then_warp_{suffix}, else_warp_{suffix}]"),
-                    format!("[v2_mask(then_mask_{suffix}), v2_mask(else_mask_{suffix})]"),
+                    lanes,
                 ],
                 &[],
                 true,
@@ -325,7 +412,7 @@ impl<'a> Emitter<'a> {
         ));
         self.emit_line(&format!(
             "ctx = {};",
-            select(&format!("then_end_{suffix} | else_end_{suffix}"), "Ordinary")
+            select(&format!("end_{suffix}"), "Ordinary")
         ));
         Ok(())
     }

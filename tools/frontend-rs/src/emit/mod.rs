@@ -293,6 +293,9 @@ pub struct Emitter<'a> {
     pub recorded_store_count: usize,
     pub control_depth: usize,
     pub split_arm_depth: usize,
+    /// Lane groups around the current statement, and what follows its block.
+    pub lane_group_depth: usize,
+    pub after_block: lane_groups::Next,
     pub loop_live_masks: Vec<String>,
     pub loop_depth: usize,
     pub outer_loop_live_split_permissions: Vec<bool>,
@@ -599,6 +602,8 @@ impl<'a> Emitter<'a> {
             recorded_store_count: 0,
             control_depth: 0,
             split_arm_depth: 0,
+            lane_group_depth: 0,
+            after_block: lane_groups::Next::KernelEnd,
             loop_live_masks: Vec::new(),
             loop_depth: 0,
             outer_loop_live_split_permissions: Vec::new(),

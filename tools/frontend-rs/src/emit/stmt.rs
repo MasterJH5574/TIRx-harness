@@ -19,6 +19,7 @@ use super::super::analyze::util::{buffer_dtype, buffer_name, dtype_text, expr_ty
 use super::super::analyze::vector::classify_contiguous_ramp;
 use std::collections::{HashMap, HashSet};
 use super::abi;
+use super::lane_groups::Next;
 use super::{ControlProvenance, Emitter, NestedLoadSite, RustValue, Uniformity};
 use crate::tables::{
     dtype_byte_len, is_integer_rust_type, json_string, stmt_rust_scalar_by_dtype,
@@ -899,6 +900,12 @@ impl<'a> Emitter<'a> {
     ) -> AResult<()> {
         let node = oref(stmt.clone());
         let kind = kind_or_bail(&node)?;
+        if matches!(kind, "For" | "While") && self.after_block != Next::Other {
+            // The next iteration may follow the end of the body.
+            return self.with_next(Next::Other, |emitter| {
+                emitter.emit_stmt_inner(stmt, previous_sequence_stmt)
+            });
+        }
         if let Some(region) = stmt.downcast_ref::<RegionStmtObj>() {
             if ffi_text(&region.op.name) == LAUNCH_THREAD {
                 return self.emit_launch_thread(region, previous_sequence_stmt);
