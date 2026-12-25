@@ -1646,6 +1646,56 @@ pub struct TmemView {
 }
 
 impl TmemView {
+    #[inline]
+    fn cell_byte_offset(
+        &self,
+        lane: usize,
+        column: usize,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<usize, AddressSpaceError> {
+        if byte_offset
+            .checked_add(byte_len)
+            .filter(|&end| end <= TMEM_CELL_BYTES)
+            .is_none()
+        {
+            return Err(AddressSpaceError::TmemCellByteOutOfBounds {
+                byte_offset,
+                byte_len,
+            });
+        }
+        if lane >= self.region.lane_count || column >= self.region.column_count {
+            return Err(AddressSpaceError::TmemRegionOutOfBounds {
+                allocation: self.allocation.allocation,
+                lanes: self.region.lane_count,
+                columns: self.region.column_count,
+                lane_offset: lane,
+                lane_count: 1,
+                column_offset: column,
+                column_count: 1,
+            });
+        }
+        let physical_lane = self
+            .region
+            .lane_offset
+            .checked_add(lane)
+            .ok_or(AddressSpaceError::SizeOverflow)?;
+        let physical_column = self
+            .region
+            .column_offset
+            .checked_add(column)
+            .ok_or(AddressSpaceError::SizeOverflow)?;
+        let cell_index = physical_lane
+            .checked_mul(self.allocation.columns)
+            .and_then(|base| base.checked_add(physical_column))
+            .ok_or(AddressSpaceError::SizeOverflow)?;
+        let absolute = cell_index
+            .checked_mul(TMEM_CELL_BYTES)
+            .and_then(|base| base.checked_add(byte_offset))
+            .ok_or(AddressSpaceError::SizeOverflow)?;
+        Ok(absolute)
+    }
+
     pub fn allocation(&self) -> TmemAllocation {
         self.allocation.clone()
     }
@@ -1677,18 +1727,43 @@ pub struct TmemMemory {
 }
 
 pub(crate) struct TmemWriteSession<'session, 'data> {
-    allocation_columns: usize,
-    region: TmemRegion,
+    view: &'session TmemView,
     session: &'session mut OwnerPrivateWriteSession<'data>,
 }
 
 pub(crate) struct TmemReadSession<'session, 'data> {
-    allocation_columns: usize,
-    region: TmemRegion,
+    view: &'session TmemView,
     session: &'session mut OwnerPrivateReadSession<'data>,
 }
 
 impl TmemReadSession<'_, '_> {
+    /// Whether every byte of one cell is initialized.
+    #[inline(always)]
+    pub(crate) fn cell_is_initialized(
+        &self,
+        lane: usize,
+        column: usize,
+    ) -> Result<bool, AddressSpaceError> {
+        let absolute = self.view.cell_byte_offset(lane, column, 0, TMEM_CELL_BYTES)?;
+        Ok(self
+            .session
+            .bytes_are_initialized_prevalidated(absolute, TMEM_CELL_BYTES))
+    }
+
+    /// `TmemMemory::read_cell_bytes_into` of one whole cell.
+    #[inline(always)]
+    pub(crate) fn read_cell(
+        &mut self,
+        lane: usize,
+        column: usize,
+    ) -> Result<[u8; TMEM_CELL_BYTES], AddressSpaceError> {
+        let absolute = self.view.cell_byte_offset(lane, column, 0, TMEM_CELL_BYTES)?;
+        let mut bytes = [0_u8; TMEM_CELL_BYTES];
+        self.session
+            .read_bytes_into_prevalidated(absolute, &mut bytes)?;
+        Ok(bytes)
+    }
+
     #[inline(always)]
     pub(crate) const fn records_uninitialized_read_reviews(&self) -> bool {
         self.session.records_uninitialized_read_reviews()
@@ -1707,14 +1782,15 @@ impl TmemReadSession<'_, '_> {
         byte_offset: usize,
         byte_len: usize,
     ) -> usize {
-        debug_assert!(lane < self.region.lane_count);
-        debug_assert!(column < self.region.column_count);
+        debug_assert!(lane < self.view.region.lane_count);
+        debug_assert!(column < self.view.region.column_count);
         debug_assert!(byte_offset
             .checked_add(byte_len)
             .is_some_and(|end| end <= TMEM_CELL_BYTES));
-        let physical_lane = self.region.lane_offset + lane;
-        let physical_column = self.region.column_offset + column;
-        (physical_lane * self.allocation_columns + physical_column) * TMEM_CELL_BYTES + byte_offset
+        let physical_lane = self.view.region.lane_offset + lane;
+        let physical_column = self.view.region.column_offset + column;
+        (physical_lane * self.view.allocation.columns + physical_column) * TMEM_CELL_BYTES
+            + byte_offset
     }
 
     #[inline(always)]
@@ -1763,14 +1839,14 @@ impl TmemReadSession<'_, '_> {
         column: usize,
         target: &mut [f32],
     ) {
-        debug_assert!(lane < self.region.lane_count);
+        debug_assert!(lane < self.view.region.lane_count);
         debug_assert!(column
             .checked_add(target.len())
-            .is_some_and(|end| end <= self.region.column_count));
-        let physical_lane = self.region.lane_offset + lane;
-        let physical_column = self.region.column_offset + column;
+            .is_some_and(|end| end <= self.view.region.column_count));
+        let physical_lane = self.view.region.lane_offset + lane;
+        let physical_column = self.view.region.column_offset + column;
         let absolute =
-            (physical_lane * self.allocation_columns + physical_column) * TMEM_CELL_BYTES;
+            (physical_lane * self.view.allocation.columns + physical_column) * TMEM_CELL_BYTES;
         self.session
             .read_initialized_f32s_into_prevalidated(absolute, target);
     }
@@ -1782,14 +1858,14 @@ impl TmemReadSession<'_, '_> {
         column: usize,
         columns: usize,
     ) -> Result<(), MemoryError> {
-        debug_assert!(lane < self.region.lane_count);
+        debug_assert!(lane < self.view.region.lane_count);
         debug_assert!(column
             .checked_add(columns)
-            .is_some_and(|end| end <= self.region.column_count));
-        let physical_lane = self.region.lane_offset + lane;
-        let physical_column = self.region.column_offset + column;
+            .is_some_and(|end| end <= self.view.region.column_count));
+        let physical_lane = self.view.region.lane_offset + lane;
+        let physical_column = self.view.region.column_offset + column;
         let absolute =
-            (physical_lane * self.allocation_columns + physical_column) * TMEM_CELL_BYTES;
+            (physical_lane * self.view.allocation.columns + physical_column) * TMEM_CELL_BYTES;
         self.session.validate_initialized_bytes_prevalidated(
             absolute,
             columns
@@ -1805,20 +1881,33 @@ impl TmemReadSession<'_, '_> {
         column: usize,
         target: &mut [f32],
     ) {
-        debug_assert!(lane < self.region.lane_count);
+        debug_assert!(lane < self.view.region.lane_count);
         debug_assert!(column
             .checked_add(target.len())
-            .is_some_and(|end| end <= self.region.column_count));
-        let physical_lane = self.region.lane_offset + lane;
-        let physical_column = self.region.column_offset + column;
+            .is_some_and(|end| end <= self.view.region.column_count));
+        let physical_lane = self.view.region.lane_offset + lane;
+        let physical_column = self.view.region.column_offset + column;
         let absolute =
-            (physical_lane * self.allocation_columns + physical_column) * TMEM_CELL_BYTES;
+            (physical_lane * self.view.allocation.columns + physical_column) * TMEM_CELL_BYTES;
         self.session
             .read_reviewed_f32s_into_prevalidated(absolute, target);
     }
 }
 
 impl TmemWriteSession<'_, '_> {
+    /// `TmemMemory::write_cell_bytes` of one whole cell.
+    #[inline(always)]
+    pub(crate) fn write_cell(
+        &mut self,
+        lane: usize,
+        column: usize,
+        bytes: &[u8; TMEM_CELL_BYTES],
+    ) -> Result<(), AddressSpaceError> {
+        let absolute = self.view.cell_byte_offset(lane, column, 0, TMEM_CELL_BYTES)?;
+        self.session.write_bytes_prevalidated(absolute, bytes);
+        Ok(())
+    }
+
     /// Write a cell whose lane, column, and byte range were checked by the
     /// instruction preflight. The hot loop performs only address arithmetic
     /// and the backing write.
@@ -1830,14 +1919,14 @@ impl TmemWriteSession<'_, '_> {
         byte_offset: usize,
         bytes: &[u8],
     ) {
-        debug_assert!(lane < self.region.lane_count);
-        debug_assert!(column < self.region.column_count);
+        debug_assert!(lane < self.view.region.lane_count);
+        debug_assert!(column < self.view.region.column_count);
         debug_assert!(byte_offset
             .checked_add(bytes.len())
             .is_some_and(|end| end <= TMEM_CELL_BYTES));
-        let physical_lane = self.region.lane_offset + lane;
-        let physical_column = self.region.column_offset + column;
-        let absolute = (physical_lane * self.allocation_columns + physical_column)
+        let physical_lane = self.view.region.lane_offset + lane;
+        let physical_column = self.view.region.column_offset + column;
+        let absolute = (physical_lane * self.view.allocation.columns + physical_column)
             * TMEM_CELL_BYTES
             + byte_offset;
         self.session.write_bytes_prevalidated(absolute, bytes);
@@ -1850,14 +1939,14 @@ impl TmemWriteSession<'_, '_> {
         column: usize,
         values: &[f32],
     ) {
-        debug_assert!(lane < self.region.lane_count);
+        debug_assert!(lane < self.view.region.lane_count);
         debug_assert!(column
             .checked_add(values.len())
-            .is_some_and(|end| end <= self.region.column_count));
-        let physical_lane = self.region.lane_offset + lane;
-        let physical_column = self.region.column_offset + column;
+            .is_some_and(|end| end <= self.view.region.column_count));
+        let physical_lane = self.view.region.lane_offset + lane;
+        let physical_column = self.view.region.column_offset + column;
         let absolute =
-            (physical_lane * self.allocation_columns + physical_column) * TMEM_CELL_BYTES;
+            (physical_lane * self.view.allocation.columns + physical_column) * TMEM_CELL_BYTES;
         self.session.write_f32s_prevalidated(absolute, values);
     }
 }
@@ -1888,16 +1977,10 @@ impl TmemMemory {
         view: &TmemView,
         operation: impl FnOnce(&mut TmemWriteSession<'_, '_>) -> R,
     ) -> Result<R, AddressSpaceError> {
-        let allocation_columns = view.allocation.columns;
-        let region = view.region;
         Ok(self
             .bytes
             .with_owner_private_write_session(&view.allocation.raw, |session| {
-                let mut session = TmemWriteSession {
-                    allocation_columns,
-                    region,
-                    session,
-                };
+                let mut session = TmemWriteSession { view, session };
                 operation(&mut session)
             })?)
     }
@@ -1907,16 +1990,10 @@ impl TmemMemory {
         view: &TmemView,
         operation: impl FnOnce(&mut TmemReadSession<'_, '_>) -> R,
     ) -> Result<R, AddressSpaceError> {
-        let allocation_columns = view.allocation.columns;
-        let region = view.region;
         Ok(self
             .bytes
             .with_owner_private_read_session(&view.allocation.raw, |session| {
-                let mut session = TmemReadSession {
-                    allocation_columns,
-                    region,
-                    session,
-                };
+                let mut session = TmemReadSession { view, session };
                 operation(&mut session)
             })?)
     }
@@ -2045,60 +2122,10 @@ impl TmemMemory {
         byte_offset: usize,
         byte_len: usize,
     ) -> Result<BufferView, AddressSpaceError> {
-        let absolute = self.cell_byte_offset(view, lane, column, byte_offset, byte_len)?;
+        let absolute = view.cell_byte_offset(lane, column, byte_offset, byte_len)?;
         Ok(self
             .bytes
             .subview(&view.allocation.raw, absolute, byte_len)?)
-    }
-
-    fn cell_byte_offset(
-        &self,
-        view: &TmemView,
-        lane: usize,
-        column: usize,
-        byte_offset: usize,
-        byte_len: usize,
-    ) -> Result<usize, AddressSpaceError> {
-        if byte_offset
-            .checked_add(byte_len)
-            .filter(|&end| end <= TMEM_CELL_BYTES)
-            .is_none()
-        {
-            return Err(AddressSpaceError::TmemCellByteOutOfBounds {
-                byte_offset,
-                byte_len,
-            });
-        }
-        if lane >= view.region.lane_count || column >= view.region.column_count {
-            return Err(AddressSpaceError::TmemRegionOutOfBounds {
-                allocation: view.allocation.allocation,
-                lanes: view.region.lane_count,
-                columns: view.region.column_count,
-                lane_offset: lane,
-                lane_count: 1,
-                column_offset: column,
-                column_count: 1,
-            });
-        }
-        let physical_lane = view
-            .region
-            .lane_offset
-            .checked_add(lane)
-            .ok_or(AddressSpaceError::SizeOverflow)?;
-        let physical_column = view
-            .region
-            .column_offset
-            .checked_add(column)
-            .ok_or(AddressSpaceError::SizeOverflow)?;
-        let cell_index = physical_lane
-            .checked_mul(view.allocation.columns)
-            .and_then(|base| base.checked_add(physical_column))
-            .ok_or(AddressSpaceError::SizeOverflow)?;
-        let absolute = cell_index
-            .checked_mul(TMEM_CELL_BYTES)
-            .and_then(|base| base.checked_add(byte_offset))
-            .ok_or(AddressSpaceError::SizeOverflow)?;
-        Ok(absolute)
     }
 
     fn lane_cell_byte_range(
@@ -2318,7 +2345,7 @@ impl TmemMemory {
         byte_offset: usize,
         byte_len: usize,
     ) -> Result<Vec<u8>, AddressSpaceError> {
-        let absolute = self.cell_byte_offset(view, lane, column, byte_offset, byte_len)?;
+        let absolute = view.cell_byte_offset(lane, column, byte_offset, byte_len)?;
         Ok(self
             .bytes
             .read_bytes(&view.allocation.raw, absolute, byte_len)?)
@@ -2332,7 +2359,7 @@ impl TmemMemory {
         byte_offset: usize,
         target: &mut [u8],
     ) -> Result<(), AddressSpaceError> {
-        let absolute = self.cell_byte_offset(view, lane, column, byte_offset, target.len())?;
+        let absolute = view.cell_byte_offset(lane, column, byte_offset, target.len())?;
         self.bytes
             .read_bytes_into(&view.allocation.raw, absolute, target)?;
         Ok(())
@@ -2409,7 +2436,7 @@ impl TmemMemory {
         byte_offset: usize,
         bytes: &[u8],
     ) -> Result<(), AddressSpaceError> {
-        let absolute = self.cell_byte_offset(view, lane, column, byte_offset, bytes.len())?;
+        let absolute = view.cell_byte_offset(lane, column, byte_offset, bytes.len())?;
         self.bytes
             .write_bytes(&view.allocation.raw, absolute, bytes)?;
         Ok(())
@@ -3465,6 +3492,70 @@ mod tests {
             .read_cell_bytes_into(&fresh, 0, 0, 0, &mut scalar)
             .unwrap_err();
         assert_eq!(row_error, scalar_error);
+    }
+
+    #[test]
+    fn tmem_session_cells_match_the_single_cell_accesses() {
+        for policy in [
+            UninitializedReadPolicy::Error,
+            UninitializedReadPolicy::ReviewAndZero,
+        ] {
+            let owner = cta(0, 0);
+            let written = |in_session: bool| {
+                let tmem = TmemMemory::new(topology()).with_read_policy(policy);
+                let allocation = tmem.allocate_uninitialized(owner, 3, 8).unwrap();
+                let view = tmem
+                    .view(owner, &allocation, TmemRegion::new(1, 2, 2, 4))
+                    .unwrap();
+                tmem.write_cell_bytes(&view, 1, 2, 1, &[7, 8]).unwrap();
+                let cells = [(0, 0), (0, 3), (1, 1), (2, 0), (0, 1)];
+                let bytes = |lane: usize, column: usize| [1, 2, lane as u8, column as u8];
+                // The fourth cell is outside the view: the ones before it stay written.
+                let result = if in_session {
+                    tmem.with_write_session(&view, |session| {
+                        cells
+                            .iter()
+                            .try_for_each(|&(l, c)| session.write_cell(l, c, &bytes(l, c)))
+                    })
+                    .unwrap()
+                } else {
+                    cells
+                        .iter()
+                        .try_for_each(|&(l, c)| tmem.write_cell_bytes(&view, l, c, 0, &bytes(l, c)))
+                };
+                (tmem, view, format!("{result:?}"))
+            };
+            let (tmem, view, result) = written(false);
+            let (by_session, session_view, session_result) = written(true);
+            assert_eq!(result, session_result);
+            assert!(result.contains("TmemRegionOutOfBounds"));
+            for lane in 0..3 {
+                for column in 0..5 {
+                    let mut bytes = [0_u8; TMEM_CELL_BYTES];
+                    let single = tmem
+                        .read_cell_bytes_into(&view, lane, column, 0, &mut bytes)
+                        .map(|()| bytes);
+                    let validity = tmem.cell_byte_validity(&view, lane, column);
+                    let (cell, initialized) = by_session
+                        .with_read_session(&session_view, |session| {
+                            (
+                                session.read_cell(lane, column),
+                                session.cell_is_initialized(lane, column),
+                            )
+                        })
+                        .unwrap();
+                    assert_eq!(format!("{cell:?}"), format!("{single:?}"));
+                    assert_eq!(
+                        format!("{initialized:?}"),
+                        format!("{:?}", validity.map(|bytes| !bytes.contains(&false)))
+                    );
+                }
+            }
+            assert_eq!(
+                by_session.bytes.take_uninitialized_read_reviews(),
+                tmem.bytes.take_uninitialized_read_reviews()
+            );
+        }
     }
 
     #[test]

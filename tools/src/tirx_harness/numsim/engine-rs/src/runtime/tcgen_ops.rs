@@ -4575,33 +4575,32 @@ fn raw_tcgen05_gather_packed_tmem_a_columns<Scalar, const ELEMENTS_PER_WORD: usi
         .and_then(|value| value.checked_mul(layout.packed_a_banks()))
         .ok_or_else(|| EngineError::message("raw packed TMEM A shape overflow"))?;
     let mut values = Vec::with_capacity(capacity);
-    for bank in 0..layout.packed_a_banks() {
-        for row in 0..rows {
-            for packed_column in 0..columns {
-                let (lane_delta, column_delta) =
-                    layout.packed_a_location(bank, row, packed_column, rows, columns)?;
-                let lane = base_lane
-                    .checked_add(lane_delta)
-                    .ok_or_else(|| EngineError::message("raw packed TMEM A lane overflow"))?;
-                if lane >= 128 {
-                    return Err(EngineError::message(format!(
-                        "raw packed TMEM A lane {lane} is outside 128 lanes"
-                    )));
-                }
-                let column = base_col
-                    .checked_add(column_delta)
-                    .ok_or_else(|| EngineError::message("raw packed TMEM A column overflow"))?;
-                let mut bytes = [0_u8; 4];
-                physical
-                    .tmem()
-                    .read_cell_bytes_into(view, lane, column, 0, &mut bytes)?;
-                let word = u32::from_le_bytes(bytes);
-                for value in decode(word)? {
-                    values.push(value);
+    physical.tmem().with_read_session(view, |session| {
+        for bank in 0..layout.packed_a_banks() {
+            for row in 0..rows {
+                for packed_column in 0..columns {
+                    let (lane_delta, column_delta) =
+                        layout.packed_a_location(bank, row, packed_column, rows, columns)?;
+                    let lane = base_lane
+                        .checked_add(lane_delta)
+                        .ok_or_else(|| EngineError::message("raw packed TMEM A lane overflow"))?;
+                    if lane >= 128 {
+                        return Err(EngineError::message(format!(
+                            "raw packed TMEM A lane {lane} is outside 128 lanes"
+                        )));
+                    }
+                    let column = base_col
+                        .checked_add(column_delta)
+                        .ok_or_else(|| EngineError::message("raw packed TMEM A column overflow"))?;
+                    let word = u32::from_le_bytes(session.read_cell(lane, column)?);
+                    for value in decode(word)? {
+                        values.push(value);
+                    }
                 }
             }
         }
-    }
+        Ok::<(), EngineError>(())
+    })??;
     Ok(values)
 }
 
@@ -4926,33 +4925,31 @@ fn raw_tcgen05_read_dense_tmem<Scalar: Copy>(
         .checked_mul(n)
         .ok_or_else(|| EngineError::message("raw TCGEN destination shape overflow"))?;
     let mut values = Vec::with_capacity(capacity);
-    for row in 0..m {
-        for col in 0..n {
-            let (lane_delta, column_delta) = layout.location(row, col, m, n)?;
-            let lane = base_lane
-                .checked_add(lane_delta)
-                .ok_or_else(|| EngineError::message("raw TCGEN destination lane overflow"))?;
-            if lane >= 128 {
-                return Err(EngineError::message(format!(
-                    "raw TCGEN destination lane {lane} is outside 128 lanes"
-                )));
+    physical.tmem().with_read_session(view, |session| {
+        for row in 0..m {
+            for col in 0..n {
+                let (lane_delta, column_delta) = layout.location(row, col, m, n)?;
+                let lane = base_lane
+                    .checked_add(lane_delta)
+                    .ok_or_else(|| EngineError::message("raw TCGEN destination lane overflow"))?;
+                if lane >= 128 {
+                    return Err(EngineError::message(format!(
+                        "raw TCGEN destination lane {lane} is outside 128 lanes"
+                    )));
+                }
+                let disabled = ((disable_output_lane[lane / 32] >> (lane % 32)) & 1) != 0;
+                let column = base_col
+                    .checked_add(column_delta)
+                    .ok_or_else(|| EngineError::message("raw TCGEN destination column overflow"))?;
+                if disabled && !session.cell_is_initialized(lane, column)? {
+                    values.push(disabled_value);
+                    continue;
+                }
+                values.push(decode(session.read_cell(lane, column)?));
             }
-            let disabled = ((disable_output_lane[lane / 32] >> (lane % 32)) & 1) != 0;
-            let column = base_col
-                .checked_add(column_delta)
-                .ok_or_else(|| EngineError::message("raw TCGEN destination column overflow"))?;
-            let validity = physical.tmem().cell_byte_validity(view, lane, column)?;
-            if disabled && validity.iter().any(|valid| !valid) {
-                values.push(disabled_value);
-                continue;
-            }
-            let mut bytes = [0_u8; 4];
-            physical
-                .tmem()
-                .read_cell_bytes_into(view, lane, column, 0, &mut bytes)?;
-            values.push(decode(bytes));
         }
-    }
+        Ok::<(), EngineError>(())
+    })??;
     Ok(values)
 }
 
@@ -5066,36 +5063,34 @@ fn raw_tcgen05_read_cta2_tmem(
     }
     for target_offset in 0..2 {
         let view = raw_tcgen05_tmem_view(physical, context, anchor, pair_base + target_offset)?;
-        for row in 0..rows_per_cta {
-            for col in 0..n {
-                let (lane_delta, physical_col) = layout.location(row, col, rows_per_cta, n)?;
-                let lane = base_lane.checked_add(lane_delta).ok_or_else(|| {
-                    EngineError::message("raw cta_group=2 destination lane overflow")
-                })?;
-                if lane >= 128 {
-                    return Err(EngineError::message(format!(
-                        "raw cta_group=2 destination lane {lane} is outside 128 lanes"
-                    )));
+        physical.tmem().with_read_session(&view, |session| {
+            for row in 0..rows_per_cta {
+                for col in 0..n {
+                    let (lane_delta, physical_col) = layout.location(row, col, rows_per_cta, n)?;
+                    let lane = base_lane.checked_add(lane_delta).ok_or_else(|| {
+                        EngineError::message("raw cta_group=2 destination lane overflow")
+                    })?;
+                    if lane >= 128 {
+                        return Err(EngineError::message(format!(
+                            "raw cta_group=2 destination lane {lane} is outside 128 lanes"
+                        )));
+                    }
+                    // Pair-word split is the documented inference; see
+                    // `raw_tcgen05_cta2_f32_tmem_footprints`.
+                    let disabled_word = disable_output_lane[target_offset * 4 + lane / 32];
+                    let disabled = ((disabled_word >> (lane % 32)) & 1) != 0;
+                    let column = base_col.checked_add(physical_col).ok_or_else(|| {
+                        EngineError::message("raw cta_group=2 destination column overflow")
+                    })?;
+                    if disabled && !session.cell_is_initialized(lane, column)? {
+                        values.push(f32::NAN);
+                        continue;
+                    }
+                    values.push(cell_dtype.decode(session.read_cell(lane, column)?));
                 }
-                // Pair-word split is the documented inference; see
-                // `raw_tcgen05_cta2_f32_tmem_footprints`.
-                let disabled =
-                    ((disable_output_lane[target_offset * 4 + lane / 32] >> (lane % 32)) & 1) != 0;
-                let column = base_col.checked_add(physical_col).ok_or_else(|| {
-                    EngineError::message("raw cta_group=2 destination column overflow")
-                })?;
-                let validity = physical.tmem().cell_byte_validity(&view, lane, column)?;
-                if disabled && validity.iter().any(|valid| !valid) {
-                    values.push(f32::NAN);
-                    continue;
-                }
-                let mut bytes = [0_u8; 4];
-                physical
-                    .tmem()
-                    .read_cell_bytes_into(&view, lane, column, 0, &mut bytes)?;
-                values.push(cell_dtype.decode(bytes));
             }
-        }
+            Ok::<(), EngineError>(())
+        })??;
     }
     Ok(values)
 }
@@ -5113,33 +5108,33 @@ fn raw_tcgen05_scatter_dense<Scalar: Copy>(
     output_values: &[Scalar],
 ) -> Result<(), EngineError> {
     let (base_lane, base_col) = raw_tcgen05_address(destination_address, 0, 0)?;
-    for row in 0..m {
-        for col in 0..n {
-            let (lane_delta, column_delta) = layout.location(row, col, m, n)?;
-            let lane = base_lane
-                .checked_add(lane_delta)
-                .ok_or_else(|| EngineError::message("raw TCGEN destination lane overflow"))?;
-            if lane >= 128 {
-                return Err(EngineError::message(format!(
-                    "raw TCGEN destination lane {lane} is outside 128 lanes"
-                )));
+    physical.tmem().with_write_session(view, |session| {
+        for row in 0..m {
+            for col in 0..n {
+                let (lane_delta, column_delta) = layout.location(row, col, m, n)?;
+                let lane = base_lane
+                    .checked_add(lane_delta)
+                    .ok_or_else(|| EngineError::message("raw TCGEN destination lane overflow"))?;
+                if lane >= 128 {
+                    return Err(EngineError::message(format!(
+                        "raw TCGEN destination lane {lane} is outside 128 lanes"
+                    )));
+                }
+                if ((disable_output_lane[lane / 32] >> (lane % 32)) & 1) != 0 {
+                    continue;
+                }
+                let column = base_col
+                    .checked_add(column_delta)
+                    .ok_or_else(|| EngineError::message("raw TCGEN destination column overflow"))?;
+                let output_index = row
+                    .checked_mul(n)
+                    .and_then(|value| value.checked_add(col))
+                    .ok_or_else(|| EngineError::message("raw TCGEN output index overflow"))?;
+                session.write_cell(lane, column, &encode(output_values[output_index]))?;
             }
-            if ((disable_output_lane[lane / 32] >> (lane % 32)) & 1) != 0 {
-                continue;
-            }
-            let column = base_col
-                .checked_add(column_delta)
-                .ok_or_else(|| EngineError::message("raw TCGEN destination column overflow"))?;
-            let output_index = row
-                .checked_mul(n)
-                .and_then(|value| value.checked_add(col))
-                .ok_or_else(|| EngineError::message("raw TCGEN output index overflow"))?;
-            let value = output_values[output_index];
-            physical
-                .tmem()
-                .write_cell_bytes(view, lane, column, 0, &encode(value))?;
         }
-    }
+        Ok::<(), EngineError>(())
+    })??;
     Ok(())
 }
 
@@ -7796,40 +7791,44 @@ fn raw_tcgen05_scatter_cta2(
     for target_offset in 0..2 {
         let target_cta = pair_base + target_offset;
         let view = raw_tcgen05_tmem_view(physical, context, anchor, target_cta)?;
-        for row in 0..rows_per_cta {
-            for col in 0..n {
-                let (lane_delta, physical_col) = layout.location(row, col, rows_per_cta, n)?;
-                let lane = base_lane
-                    .checked_add(lane_delta)
-                    .ok_or_else(|| EngineError::message("raw cta_group=2 lane overflow"))?;
-                if lane >= 128 {
-                    return Err(EngineError::message(format!(
-                        "raw cta_group=2 destination lane {lane} is outside 128 lanes"
-                    )));
+        physical.tmem().with_write_session(&view, |session| {
+            for row in 0..rows_per_cta {
+                for col in 0..n {
+                    let (lane_delta, physical_col) = layout.location(row, col, rows_per_cta, n)?;
+                    let lane = base_lane
+                        .checked_add(lane_delta)
+                        .ok_or_else(|| EngineError::message("raw cta_group=2 lane overflow"))?;
+                    if lane >= 128 {
+                        return Err(EngineError::message(format!(
+                            "raw cta_group=2 destination lane {lane} is outside 128 lanes"
+                        )));
+                    }
+                    // Pair-word split is the documented inference; see
+                    // `raw_tcgen05_cta2_f32_tmem_footprints`.
+                    let disabled_word = disable_output_lane[target_offset * 4 + lane / 32];
+                    if ((disabled_word >> (lane % 32)) & 1) != 0 {
+                        continue;
+                    }
+                    let column = base_col
+                        .checked_add(physical_col)
+                        .ok_or_else(|| EngineError::message("raw cta_group=2 column overflow"))?;
+                    let output_index = target_offset
+                        .checked_mul(rows_per_cta)
+                        .and_then(|value| value.checked_add(row))
+                        .and_then(|value| value.checked_mul(n))
+                        .and_then(|value| value.checked_add(col))
+                        .ok_or_else(|| {
+                            EngineError::message("raw cta_group=2 output index overflow")
+                        })?;
+                    session.write_cell(
+                        lane,
+                        column,
+                        &cell_dtype.encode(output_values[output_index]),
+                    )?;
                 }
-                // Pair-word split is the documented inference; see
-                // `raw_tcgen05_cta2_f32_tmem_footprints`.
-                if ((disable_output_lane[target_offset * 4 + lane / 32] >> (lane % 32)) & 1) != 0 {
-                    continue;
-                }
-                let column = base_col
-                    .checked_add(physical_col)
-                    .ok_or_else(|| EngineError::message("raw cta_group=2 column overflow"))?;
-                let output_index = target_offset
-                    .checked_mul(rows_per_cta)
-                    .and_then(|value| value.checked_add(row))
-                    .and_then(|value| value.checked_mul(n))
-                    .and_then(|value| value.checked_add(col))
-                    .ok_or_else(|| EngineError::message("raw cta_group=2 output index overflow"))?;
-                physical.tmem().write_cell_bytes(
-                    &view,
-                    lane,
-                    column,
-                    0,
-                    &cell_dtype.encode(output_values[output_index]),
-                )?;
             }
-        }
+            Ok::<(), EngineError>(())
+        })??;
     }
     Ok(())
 }

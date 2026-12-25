@@ -3488,6 +3488,37 @@ impl OwnerPrivateReadSession<'_> {
             .expect("validated owner-private read offset overflow")
     }
 
+    #[inline(always)]
+    pub(crate) fn bytes_are_initialized_prevalidated(
+        &self,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> bool {
+        let absolute = self.absolute_prevalidated(byte_offset, byte_len);
+        private_range_fully_valid(self.data, absolute, byte_len)
+    }
+
+    /// Copy a range whose bounds are known; an uninitialized byte is an error,
+    /// or reads as zero with a review, by the read policy.
+    #[inline(always)]
+    pub(crate) fn read_bytes_into_prevalidated(
+        &mut self,
+        byte_offset: usize,
+        target: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        if !self.reviewing {
+            self.validate_initialized_bytes_prevalidated(byte_offset, target.len())?;
+        }
+        let absolute = self.absolute_prevalidated(byte_offset, target.len());
+        self.reviews.extend(copy_private_bytes_zero_filled(
+            self.allocation,
+            self.data,
+            absolute,
+            target,
+        ));
+        Ok(())
+    }
+
     /// Validate one range during the instruction's preflight pass.
     #[inline(always)]
     pub(crate) fn validate_initialized_bytes_prevalidated(
