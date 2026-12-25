@@ -77,20 +77,20 @@ output[lane] = b[lane]
 """
 
 
-@pytest.mark.parametrize("start", ["128"])
+@pytest.mark.parametrize("start", ["128", "n * 32"])
 def test_two_pool_arrays_written_through_data_keep_their_values(start, tmp_path) -> None:
     module = transpile(_kernel(SEPARATE, start), cache_dir=tmp_path)
     result = Engine().run(module, _inputs(), outputs=("output",))
     np.testing.assert_array_equal(result.outputs["output"], _inputs()["source"])
 
 
-@pytest.mark.parametrize("start", ["128"])
+@pytest.mark.parametrize("start", ["128", "n * 32"])
 @pytest.mark.parametrize("checker", [racecheck, synccheck])
 def test_two_pool_arrays_written_through_data_do_not_overlap(checker, start) -> None:
     assert checker(_kernel(SEPARATE, start), _inputs()).verdict == "clean"
 
 
-@pytest.mark.parametrize("start", ["128"])
+@pytest.mark.parametrize("start", ["128", "n * 32"])
 def test_a_race_through_data_of_an_offset_view_is_found(start) -> None:
     report = racecheck(_kernel(HIDDEN_RACE, start), _inputs())
     assert report.verdict == "error"
@@ -98,6 +98,23 @@ def test_a_race_through_data_of_an_offset_view_is_found(start) -> None:
     # b starts at byte 128: every overlap lies inside it.
     for finding in report.findings:
         assert 128 <= finding.details["overlap"]["byte_offset"] < 256
+
+
+@pytest.mark.parametrize("start", ["128", "n * 32"])
+def test_an_element_pointer_reaches_a_view_beside_one_of_its_size(start, tmp_path) -> None:
+    function = _kernel(
+        """
+a[lane] = source[lane]
+T.ptx.st.shared.f32(b.ptr_to([31 - lane]), source[32 + lane])
+T.cuda.cta_sync()
+output[lane] = a[lane]
+output[32 + lane] = b[31 - lane]
+""",
+        start,
+    )
+    result = Engine().run(transpile(function, cache_dir=tmp_path), _inputs(), outputs=("output",))
+    np.testing.assert_array_equal(result.outputs["output"], _inputs()["source"])
+    assert racecheck(function, _inputs()).verdict == "clean"
 
 
 def test_data_of_a_view_of_a_parameter_starts_at_the_view(tmp_path) -> None:

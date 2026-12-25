@@ -311,11 +311,18 @@ impl<'a> Emitter<'a> {
             else {
                 continue;
             };
-            let key = (
-                backing,
-                plan.layout.elem_offset * plan.layout.itemsize,
-                count * plan.layout.itemsize,
-            );
+            // A view that starts at a runtime offset may name any byte of its
+            // backing, so its range is the backing's, never that of a static
+            // view which happens to have the same size.
+            let backing_len = self.memory_plan.backings[backing].byte_len;
+            let key = match (&plan.layout.dynamic_elem_offset, backing_len) {
+                (Some(_), Some(len)) => (backing, 0, len),
+                _ => (
+                    backing,
+                    plan.layout.elem_offset * plan.layout.itemsize,
+                    count * plan.layout.itemsize,
+                ),
+            };
             if !selected.iter().any(|(existing, _)| *existing == key) {
                 selected.push((key, position));
             }
