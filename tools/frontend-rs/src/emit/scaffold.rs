@@ -92,7 +92,7 @@ fn allows_large_transfer_body_split(loop_stmt: &ForObj, thresholds: &SplitThresh
         .is_some_and(|extent| extent <= thresholds.max_large_transfer_for_body_split_extent)
 }
 
-fn is_rust_identifier(text: &str) -> bool {
+pub(super) fn is_rust_identifier(text: &str) -> bool {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}

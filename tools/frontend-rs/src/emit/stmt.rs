@@ -19,6 +19,7 @@ use super::super::analyze::util::{buffer_dtype, buffer_name, dtype_text, expr_ty
 use super::super::analyze::vector::classify_contiguous_ramp;
 use std::collections::{HashMap, HashSet};
 use super::abi;
+use super::scaffold::is_rust_identifier;
 use super::{ControlProvenance, Emitter, NestedLoadSite, RustValue, Uniformity};
 use crate::tables::{
     dtype_byte_len, is_integer_rust_type, json_string, stmt_rust_scalar_by_dtype,
@@ -193,7 +194,9 @@ impl<'a> Emitter<'a> {
         name
     }
 
-    /// The runtime pointer behind a decoded buffer projection.
+    /// The runtime pointer behind a decoded buffer projection: a byte pointer
+    /// into the storage root, at the byte where the projected view starts. Its
+    /// bounds stay those of the storage, as for any pointer arithmetic.
     pub fn emit_buffer_data_pointer(&mut self, expression: &ObjectRef) -> AResult<RustValue> {
         let source = projected_buffer(expression)?;
         let source_plan = match &source {
@@ -210,6 +213,16 @@ impl<'a> Emitter<'a> {
                 ));
             }
         }
+        let (view_start, runtime_start) = match source_plan.map(|plan| &plan.layout) {
+            Some(layout) => (
+                layout.elem_offset * layout.itemsize,
+                layout
+                    .dynamic_elem_offset
+                    .clone()
+                    .map(|offset| (offset, layout.itemsize)),
+            ),
+            None => (0, None),
+        };
         let backing_index = source_plan.and_then(|plan| plan.backing_index);
         let mut candidates: Vec<usize> = Vec::new();
         for (position, (buffer, code)) in self.buffers.iter().enumerate() {
@@ -262,8 +275,23 @@ impl<'a> Emitter<'a> {
         }
         let root_buffer = self.buffers[best].0.clone();
         let reference = self.buffer_ref(&root_buffer)?;
+        if let Some((offset, itemsize)) = runtime_start {
+            let elements = self.emit_expr(&oref(offset))?;
+            let elements = self.as_i64(elements)?;
+            let elements = self.as_warp_value(elements);
+            let start = self.control_name("view_start");
+            self.emit_line(&format!(
+                "let {start}: WarpValue<i64> = {{ let elements = {}; WarpValue::from_fn(|lane| elements[lane].wrapping_mul({itemsize}_i64)) }};",
+                elements.code
+            ));
+            return Ok(RustValue::new(
+                format!("PhysicalPtr::new({reference}.clone(), {start}.clone(), 1)"),
+                "PhysicalPtr",
+                Uniformity::Varying,
+            ));
+        }
         Ok(RustValue::new(
-            format!("PhysicalPtr::new({reference}.clone(), WarpValue::splat(0_i64), 1)"),
+            format!("PhysicalPtr::new({reference}.clone(), WarpValue::splat({view_start}_i64), 1)"),
             "PhysicalPtr",
             Uniformity::Uniform,
         ))
@@ -272,6 +300,27 @@ impl<'a> Emitter<'a> {
     // ------------------------------------------------------------------
     // Raw address candidates.
     // ------------------------------------------------------------------
+
+    /// `(backing, start, length)` in bytes: views of one range are one candidate.
+    /// A view that starts at a runtime offset may name any byte of its backing,
+    /// so its range is the backing's, never that of a static view of its size.
+    pub(super) fn candidate_byte_range(
+        &self,
+        plan: &BufferPlan,
+        backing: usize,
+        element_count: i64,
+    ) -> (usize, i64, i64) {
+        let layout = &plan.layout;
+        if layout.dynamic_elem_offset.is_some() {
+            let length = self.memory_plan.backings[backing].byte_len;
+            return (backing, 0, length.unwrap_or(i64::MAX));
+        }
+        (
+            backing,
+            layout.elem_offset * layout.itemsize,
+            element_count * layout.itemsize,
+        )
+    }
 
     pub fn raw_shared_candidate_storage_indices(&self) -> AResult<Vec<usize>> {
         let mut selected: Vec<((usize, i64, i64), usize)> = Vec::new();
@@ -284,11 +333,7 @@ impl<'a> Emitter<'a> {
             else {
                 continue;
             };
-            let key = (
-                backing,
-                plan.layout.elem_offset * plan.layout.itemsize,
-                count * plan.layout.itemsize,
-            );
+            let key = self.candidate_byte_range(plan, backing, count);
             if !selected.iter().any(|(existing, _)| *existing == key) {
                 selected.push((key, position));
             }
@@ -329,11 +374,7 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let count = plan.layout.element_count.expect("candidate element count");
-            let key = (
-                backing,
-                plan.layout.elem_offset * plan.layout.itemsize,
-                count * plan.layout.itemsize,
-            );
+            let key = self.candidate_byte_range(plan, backing, count);
             if !shared_views.iter().any(|(existing, _)| *existing == key) {
                 shared_views.push((key, position));
             }
@@ -1020,7 +1061,28 @@ impl<'a> Emitter<'a> {
         ))
     }
 
+    /// Evaluate the offsets of `view` that load from memory, once.
+    fn bind_loaded_offsets(&mut self, view: &Var) -> AResult<()> {
+        for loaded in self.buffer_bindings.loaded_offsets(view).to_vec() {
+            // C arithmetic: an 8- or 16-bit product is an `int`, as in CUDA code.
+            let value = self.emit_c_expr(&oref(loaded.value))?;
+            let value = self.as_i64(value)?;
+            let mut value = self.materialize(value, "view_offset")?;
+            if !is_rust_identifier(&value.code) {
+                let binding = self.temp("view_offset");
+                self.emit_line(&format!("let {binding} = {};", value.code));
+                value.code = binding;
+            }
+            self.variables.set(oref(loaded.variable), value);
+        }
+        Ok(())
+    }
+
     fn emit_decl_tensor(&mut self, tensor: &Var, data: &Expr) -> AResult<()> {
+        // A view rooted at a pointer evaluates its whole address below.
+        if self.memory_plan.resolve(tensor)?.dynamic_data_var.is_none() {
+            self.bind_loaded_offsets(tensor)?;
+        }
         let (name, dynamic_data_var, referenced, elem_offset, itemsize, element_count, alignment) = {
             let plan = self.memory_plan.resolve(tensor)?;
             (
