@@ -36,13 +36,14 @@ def _branch(condition: str, *lines: str, indent: int = 4) -> str:
 
 
 def _kernel(body: str, count: int = 1):
-    """Barriers ``a`` (``count`` arrivals) and ``b`` (one), a shared slot, two warps."""
+    """Barriers ``a`` (``count`` arrivals) and ``b`` (one), shared memory, two warps."""
     return tvm_tirx.script.from_source(
         f"""@T.function
-def kernel(output: T.Tensor((2,), "int32")):
+def kernel(output: T.Tensor((4,), "int32")):
     T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
     tid = T.cuda.warp_id() * 32 + T.cuda.lane_id()
     slot = T.alloc_shared((1,), "int32")
+    big = T.alloc_shared((4,), "int32", align=16)
     a = T.alloc_shared((1,), "uint64")
     b = T.alloc_shared((1,), "uint64")
     if tid == 0:
@@ -57,7 +58,7 @@ def kernel(output: T.Tensor((2,), "int32")):
 
 
 def _inputs() -> dict[str, np.ndarray]:
-    return {"output": np.zeros(2, dtype=np.int32)}
+    return {"output": np.zeros(4, dtype=np.int32)}
 
 
 def _kinds(report) -> set[str]:
@@ -73,6 +74,24 @@ COPY = (
     "T.ptx.cp.async_.mbarrier.arrive.shared.b64(a.ptr_to([0]))",
     _arrive("a"),
 )
+
+
+# A thread writes ``big`` and starts an asynchronous copy of it to the output.
+STORE = (
+    *(f"big[{index}] = 7" for index in range(4)),
+    "T.ptx.fence.proxy.async_.shared__cta()",
+    'T.ptx["cp.async.bulk.global.shared::cta.bulk_group"]'
+    "(output.ptr_to([0]), big.ptr_to([0]), 16)",
+    "T.ptx.cp.async_.bulk.commit_group()",
+)
+WAIT_GROUP = "T.ptx.cp.async_.bulk.wait_group(0)"
+SLEEP = "    T.cuda.nano_sleep(T.uint32(1))\n"
+
+
+def _many(branches: int) -> str:
+    """Lanes 0, 2, 3, ... wait, each in its own branch; lane 1 signals last."""
+    lanes = [0, *range(2, 32)]
+    return "".join(_branch(f"tid == {lanes[at % 31]}", _wait("a")) for at in range(branches))
 
 
 def _copy_in_else(waiter: tuple[str, ...], copier: tuple[str, ...]) -> str:
@@ -106,6 +125,13 @@ FINISHES = {
     + _branch("tid == 2", WRITE, _arrive("b"), _arrive("a")),
     "both_directions": _branch("tid == 0", _wait("a"), READ, _arrive("b"))
     + _branch("tid == 1", WRITE, _arrive("a"), _wait("b"), "slot[0] = 8"),
+    "signal_after_a_bulk_store": _branch("tid == 0", _wait("a"), "big[0] = 9")
+    + _branch("tid == 1", *STORE, WAIT_GROUP, _arrive("a")),
+    "bulk_store_after_the_wait": _branch("tid == 0", _wait("a"), *STORE, WAIT_GROUP)
+    + _branch("tid == 1", "big[0] = 1", _arrive("a")),
+    "signal_after_a_sleep": WAITER + SLEEP + SIGNALLER,
+    "seven_branches_wait": _many(7) + WAITER + SIGNALLER,
+    "sixteen_branches_wait": _many(16) + WAITER + SIGNALLER,
 }
 
 
@@ -132,6 +158,13 @@ RACES = {
     # The signal orders lanes 0 and 1 only.
     "a_third_lane_did_not_wait": HANDOVER + _branch("tid == 2", "output[1] = slot[0]"),
     "read_before_the_wait": _branch("tid == 0", READ, _wait("a")) + SIGNALLER,
+    "source_of_a_bulk_store_that_still_reads": _branch("tid == 0", _wait("a"), "big[0] = 9")
+    + _branch("tid == 1", *STORE, _arrive("a")),
+    # A bulk group belongs to one thread: lane 0 waits for its own, which is empty.
+    "wait_group_of_another_thread": _branch(
+        "tid == 0", _wait("a"), "T.ptx.cp.async_.bulk.commit_group()", WAIT_GROUP, "big[0] = 9"
+    )
+    + _branch("tid == 1", *STORE, _arrive("a")),
 }
 
 
@@ -163,6 +196,23 @@ def test_synccheck_does_not_call_an_unproven_order_clean() -> None:
     body = _branch("tid == 0", _wait("a")) + _branch("tid == 1", _arrive("a"), _arrive("a"))
     report = synccheck(_kernel(body), _inputs())
     assert report.verdict != "clean"
+
+
+TWICE = _branch("tid == 0", _wait("a")) + _branch("tid == 1", _arrive("a"), _arrive("a"))
+INIT_AGAIN = _branch("tid == 0", _wait("b"), _arrive("a")) + _branch(
+    "tid == 1", "T.ptx.mbarrier.init.shared.b64(a.ptr_to([0]), 1)", _arrive("b")
+)
+
+
+@pytest.mark.parametrize("checker", [synccheck, racecheck])
+@pytest.mark.parametrize("body", [TWICE, INIT_AGAIN], ids=["arrive_twice", "init_again"])
+def test_a_protocol_error_behind_the_wait_is_the_finding(checker, body) -> None:
+    """As with the second thread in another warp, the finding is about the barrier."""
+
+    same_warp = _kinds(checker(_kernel(body), _inputs()))
+    other_warp = _kinds(checker(_kernel(body.replace("tid == 1", "tid == 32")), _inputs()))
+    for kinds in (same_warp, other_warp):
+        assert kinds and all(kind.startswith("mbarrier_") for kind in kinds)
 
 
 DEADLOCKS = {
@@ -197,7 +247,76 @@ DEADLOCKS = {
 )
 @pytest.mark.parametrize("checker", [synccheck, racecheck])
 def test_a_real_deadlock_stays_a_finding(checker, body, count) -> None:
-    assert _kinds(checker(_kernel(body, count), _inputs())) == {"deadlock"}
+    report = checker(_kernel(body, count), _inputs())
+    assert _kinds(report) == {"deadlock"}
+    assert _stuck(report) == {"proven": True, "reason": None}
+    assert "No thread can run on" in report.format()
+
+
+def _stuck(report) -> dict:
+    return report.native_payload["execution_error"]["stuck"]
+
+
+# The GPU finishes these, or may; the simulation cannot run the lanes apart.
+NOT_MODELED = {
+    "signal_in_a_later_iteration": "    for i in range(2):\n"
+    + _branch("tid == 1 and i == 1", _arrive("a"), indent=8)
+    + _branch("tid == 0 and i == 0", _wait("a"), indent=8),
+    "break_after_the_wait": "    for i in range(2):\n"
+    + _branch("tid == 0", _wait("a"), "break", indent=8)
+    + _branch("tid == 1 and i == 0", _arrive("a"), indent=8),
+    "copy": _copy_in_else((_wait("a"),), ()),
+    # Whether a barrier still counts threads that have ended is not modeled.
+    "sync_after_other_threads_ended": WAITER + _branch("T.cuda.warp_id() == 1", SYNC.strip()),
+}
+
+
+@pytest.mark.parametrize("body", [pytest.param(v, id=k) for k, v in NOT_MODELED.items()])
+@pytest.mark.parametrize("checker", [synccheck, racecheck])
+def test_what_the_simulation_cannot_run_apart_is_not_proven_stuck(checker, body) -> None:
+    report = checker(_kernel(body), _inputs())
+    assert _kinds(report) == {"deadlock"}
+    assert _stuck(report)["proven"] is False
+    assert _stuck(report)["reason"]
+    text = report.format()
+    assert "This does not prove that the GPU gets stuck" in text
+    assert "No thread can run on" not in text
+
+
+def test_the_text_names_every_group_of_lanes_and_its_wait() -> None:
+    body = _branch("tid == 0", _wait("a"), _arrive("b")) + _branch(
+        "tid == 1", _wait("b"), _arrive("a")
+    )
+    text = racecheck(_kernel(body + SYNC), _inputs()).format()
+    assert "Blocked warps 0, lanes 0: await mbarrier.try_wait" in text
+    assert "Blocked warps 0, lanes 1: await mbarrier.try_wait" in text
+    assert "Blocked warps 0, lanes 2-31: await cta_sync, which needs all lanes" in text
+    assert "holds back" not in text
+
+
+@pytest.mark.parametrize("branches", [40, 70])
+def test_any_number_of_waiting_branches_leaves_a_result(branches) -> None:
+    report = racecheck(_kernel(_many(branches) + SIGNALLER), _inputs())
+    if _kinds(report):
+        assert _kinds(report) == {"deadlock"}
+        assert _stuck(report)["proven"] is False
+    else:
+        assert report.verdict == "clean"
+
+
+@pytest.mark.parametrize("checker", [synccheck, racecheck])
+def test_a_second_run_without_a_result_leaves_the_first(checker, monkeypatch) -> None:
+    from tirx_harness.numsim import apart
+
+    def crash(function, *arguments, seconds):
+        return run_apart("os:abort", seconds=seconds)
+
+    run_apart = apart.run_apart
+    monkeypatch.setattr(apart, "run_apart", crash)
+    report = checker(_kernel(HANDOVER), _inputs())
+    assert _kinds(report) == {"deadlock"}
+    assert _stuck(report)["proven"] is False
+    assert "SIGABRT" in report.native_payload["lane_groups"]
 
 
 @pytest.mark.parametrize("checker", [synccheck, racecheck])
