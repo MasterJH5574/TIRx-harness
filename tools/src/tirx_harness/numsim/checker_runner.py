@@ -23,6 +23,7 @@ from .errors import (
     NumSimError,
     NumSimExecutionError,
     UnsupportedTIRxError,
+    is_kernel_error,
 )
 from .host_abi import HostAbiContract, HostBindingSlot, build_host_abi
 from .transpiler.frontend import _extract_topology
@@ -1053,26 +1054,6 @@ def transpile_native_checker_artifact(
     )
 
 
-# The second run ends in one of these for reasons of the simulator. Any other error is
-# something the kernel did, and a true reason to refuse it where the deadlock of the
-# first run may be a false one.
-_SIMULATOR_ERRORS = frozenset(
-    {
-        "analysis_incomplete",
-        "async_group_issuer_violation",
-        "duplicate_warp_id",
-        "engine_error",
-        "native_loop_iteration_limit",
-        "poll_limit",
-        "setmaxnreg_divergence",
-        "setmaxnreg_pool_deadlock",
-        "transition_limit",
-        "warp_collective_divergence",
-        "warp_outside_topology",
-        "warp_panicked",
-        "worker_failed",
-    }
-)
 _LANE_GROUP_SECONDS = 120.0
 
 
@@ -1248,8 +1229,7 @@ def _is_kernel_error(payload: dict[str, Any]) -> bool:
     findings = [*payload["findings"], *((payload.get("sync") or {}).get("findings") or ())]
     if any(finding.get("status", "error") == "error" for finding in findings):
         return True
-    kind = str(payload["execution_error"].get("kind"))
-    return kind not in _SIMULATOR_ERRORS and not kind.startswith("synchronization_")
+    return is_kernel_error(payload["execution_error"].get("kind"))
 
 
 def _lane_group_payload(

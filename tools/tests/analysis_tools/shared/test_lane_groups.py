@@ -15,6 +15,7 @@ import pytest
 import tvm_tirx
 from tirx_harness import racecheck, synccheck
 from tirx_harness.numsim import Engine, transpile
+from tirx_harness.numsim.errors import NumSimExecutionError
 from tvm_tirx.script import tirx as T
 
 WRITE = "slot[0] = 7"
@@ -328,6 +329,30 @@ def test_lanes_that_wait_for_another_barrier_are_not_called_free() -> None:
     text = racecheck(_kernel(body), _inputs()).format()
     assert "at a wait that is not theirs" in text
     assert "do not wait themselves" not in text
+
+
+def test_the_second_run_of_the_simulator_starts_from_the_inputs() -> None:
+    """The first run has already added one to ``output[3]`` when it gets stuck."""
+
+    memory = np.arange(8, dtype=np.int32)
+    inputs = {"output": memory[2:6]}
+    function = _kernel(_branch("tid == 0", "output[3] = output[3] + 1") + HANDOVER)
+    result = Engine().run(transpile(function), inputs)
+    assert result.outputs["output"].tolist() == [7, 3, 4, 6]
+    assert memory.tolist() == [0, 1, 7, 3, 4, 6, 6, 7]
+
+
+def test_an_error_of_the_kernel_in_the_second_run_of_the_simulator_is_raised() -> None:
+    function = _kernel(HANDOVER + _branch("tid == 3", "output[5000] = 1"))
+    with pytest.raises(NumSimExecutionError) as raised:
+        Engine().run(transpile(function), _inputs())
+    assert raised.value.kind == "oob"
+
+
+def test_a_deadlock_of_the_simulator_stays_when_the_second_run_gets_stuck() -> None:
+    with pytest.raises(NumSimExecutionError, match="executor deadlock after") as raised:
+        Engine().run(transpile(_kernel(_branch("tid == 0", _wait("b")))), _inputs())
+    assert raised.value.kind == "deadlock"
 
 
 def test_the_text_names_every_group_of_lanes_and_its_wait() -> None:

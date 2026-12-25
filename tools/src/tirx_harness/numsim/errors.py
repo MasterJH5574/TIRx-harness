@@ -50,7 +50,69 @@ class NumSimBuildError(NumSimError):
 
 
 class NumSimExecutionError(NumSimError):
-    """Raised when a compiled NumSim artifact fails during execution."""
+    """Raised when a compiled NumSim artifact fails during execution.
+
+    ``kind`` is the engine's name of the failure when the engine reported one.
+    """
+
+    def __init__(self, message: str, *, kind: str | None = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+# The engine errors that show something the kernel itself did wrong, by the names of
+# ``engine_error_kind`` in executor.rs. Every other kind can also come from the
+# simulator or from one of its limits, so it proves nothing about the kernel.
+# tests/numsim/registry/test_error_kinds.py asks for a decision about each new kind.
+_KERNEL_ERRORS = frozenset(
+    {
+        "cluster_barrier_duplicate_wait",
+        "cluster_barrier_early_arrival",
+        "cluster_barrier_partial_warp",
+        "cluster_barrier_rearrival_without_wait",
+        "cluster_barrier_wait_before_arrival",
+        "mbarrier_arrival_overflow",
+        "mbarrier_duplicate_arrival_target",
+        "mbarrier_invalid_expected_arrivals",
+        "mbarrier_invalid_phase",
+        "mbarrier_invalid_state_token",
+        "mbarrier_local_arrive_remote_address",
+        "mbarrier_reinit_before_consumption",
+        "mbarrier_reinit_while_active",
+        "mbarrier_reinit_without_inval",
+        "mbarrier_use_before_init",
+        "oob",
+        "ptx_contract_violation",
+        "register_oversubscription",
+        "setmaxnreg_incomplete_warpgroup",
+        "setmaxnreg_invalid_count",
+        "setmaxnreg_invalid_direction",
+        "setmaxnreg_missing_warpgroup_sync",
+        "setmaxnreg_partial_warp_participation",
+        "tcgen_alloc_after_relinquish",
+        "tcgen_allocation_size_increase",
+        "tcgen_allocation_unavailable",
+        "tcgen_collective_argument_mismatch",
+        "tcgen_cta_group_mismatch",
+        "tcgen_deallocation_mismatch",
+        "tcgen_invalid_columns",
+        "tcgen_invalid_cta_group",
+        "tcgen_live_allocations_at_exit",
+        "tcgen_missing_peer_cta",
+        "tcgen_partial_warp_participation",
+        "tma_shared_address_misaligned",
+        "tmem_access_invalid_target",
+        "tmem_access_out_of_bounds",
+        "tmem_access_outside_live_allocation",
+        "tmem_access_range_overflow",
+    }
+)
+
+
+def is_kernel_error(kind: str | None) -> bool:
+    """Whether an execution error of this kind is certainly the kernel's."""
+
+    return kind in _KERNEL_ERRORS
 
 
 class InvalidLaunchError(NumSimExecutionError):

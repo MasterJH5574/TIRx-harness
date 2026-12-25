@@ -29,39 +29,46 @@ def run_apart(function: str, *arguments: Any, seconds: float) -> Any:
     ``function`` is ``"module:name"``. Arguments and result are pickled.
     """
 
-    with tempfile.TemporaryDirectory(prefix="numsim-apart-") as name:
-        folder = Path(name)
-        try:
-            request = pickle.dumps((function, arguments))
-        except Exception as error:
-            raise ApartError(f"the arguments cannot be sent: {_text(error)}") from error
-        (folder / _REQUEST).write_bytes(request)
-        start = (
-            f"import sys; sys.path[:] = {sys.path!r}; "
-            f"from {__name__} import _main; _main({name!r})"
-        )
-        with (folder / _LOG).open("wb") as log:
-            try:
-                code = subprocess.run(
-                    [sys.executable, "-c", start],
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=log,
-                    timeout=seconds,
-                ).returncode
-            except subprocess.TimeoutExpired:
-                raise ApartError(f"it took longer than {seconds:g} seconds") from None
-            except OSError as error:
-                raise ApartError(f"it did not start: {_text(error)}") from error
-        if code < 0:
-            raise ApartError(f"it was ended by {_signal_name(-code)}")
-        try:
-            done, value = pickle.loads((folder / _RESULT).read_bytes())
-        except Exception as error:
-            raise ApartError(f"it ended with code {code} and no result") from error
+    try:
+        request = pickle.dumps((function, arguments))
+    except Exception as error:
+        raise ApartError(f"the arguments cannot be sent: {_text(error)}") from error
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="numsim-apart-", ignore_cleanup_errors=True
+        ) as name:
+            done, value = _run_in(Path(name), request, seconds)
+    except OSError as error:
+        # No temporary folder, a full disk, or no new process.
+        raise ApartError(f"it did not start: {_text(error)}") from error
     if not done:
         raise ApartError(value)
     return value
+
+
+def _run_in(folder: Path, request: bytes, seconds: float) -> tuple[bool, Any]:
+    (folder / _REQUEST).write_bytes(request)
+    start = (
+        f"import sys; sys.path[:] = {sys.path!r}; "
+        f"from {__name__} import _main; _main({str(folder)!r})"
+    )
+    with (folder / _LOG).open("wb") as log:
+        try:
+            code = subprocess.run(
+                [sys.executable, "-c", start],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                timeout=seconds,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            raise ApartError(f"it took longer than {seconds:g} seconds") from None
+    if code < 0:
+        raise ApartError(f"it was ended by {_signal_name(-code)}")
+    try:
+        return pickle.loads((folder / _RESULT).read_bytes())
+    except Exception as error:
+        raise ApartError(f"it ended with code {code} and no result") from error
 
 
 def _signal_name(number: int) -> str:

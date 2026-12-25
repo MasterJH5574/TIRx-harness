@@ -22,7 +22,7 @@ from .cases import (
     ExecutionAssumptions,
     NumSimCase,
 )
-from .errors import NumSimBuildError, NumSimError, NumSimExecutionError
+from .errors import NumSimBuildError, NumSimError, NumSimExecutionError, is_kernel_error
 from .host_abi import HostAbiContract, HostAbiError, HostBindingSlot, build_host_abi
 from .report import Mismatch, NumSimReport
 from .transpiler import native_frontend
@@ -35,6 +35,8 @@ from .transpiler.semantic_ir import cache_semantic_ir_serializations
 _DEFAULT_NATIVE_LOOP_ITERATION_BUDGET = 1_000_000
 _DEFAULT_NATIVE_LOOP_RESCHEDULE_QUANTUM = 64
 _LANE_GROUP_SECONDS = 120.0
+# How the engine names a launch in which no warp can go on.
+_DEADLOCK_KINDS = frozenset({"deadlock", "setmaxnreg_divergence", "setmaxnreg_pool_deadlock"})
 _MAX_U64 = (1 << 64) - 1
 
 
@@ -463,43 +465,40 @@ class Engine:
         assumptions: ExecutionAssumptions | None = None,
         outputs: Iterable[str] | Mapping[str, str] | None = None,
     ) -> NumSimResult:
-        options = {"subset": subset, "assumptions": assumptions, "outputs": outputs}
+        execution = self._prepare_execution(
+            module, inputs, outputs=outputs, assumptions=assumptions
+        )
+        # A run writes into the caller's arrays; a second one starts from this copy.
+        # Only lane groups can need it, and the inputs can hold many gigabytes.
+        before = (
+            replace(execution, bindings=execution.bindings.freeze())
+            if _has_lane_groups(module)
+            else None
+        )
         try:
-            return self._run_once(module, inputs, **options)
+            return self._execute_prepared(module, execution, subset=subset)
         except NumSimExecutionError as error:
-            if "executor deadlock after" not in str(error) or not _has_lane_groups(module):
+            if before is None or error.kind not in _DEADLOCK_KINDS:
                 raise
             from .apart import ApartError, run_apart
 
             try:
-                return run_apart(
+                payload = run_apart(
                     f"{__name__}:_run_lane_groups",
                     self,
                     replace(module, artifact=None, spec=None),
-                    inputs,
-                    options,
+                    before.bindings.to_payload(),
+                    _execution_subset_payload(subset, kernel_count=len(module.spec.kernels)),
                     seconds=_LANE_GROUP_SECONDS,
                 )
             except ApartError:
                 # The second build only settles a deadlock when it runs to the end.
                 raise error from error.__cause__
-
-    def _run_once(
-        self,
-        module: CompiledModule,
-        inputs: dict[str, Any],
-        *,
-        subset: ExecutionSubsetSelection | None,
-        assumptions: ExecutionAssumptions | None,
-        outputs: Iterable[str] | Mapping[str, str] | None,
-    ) -> NumSimResult:
-        execution = self._prepare_execution(
-            module,
-            inputs,
-            outputs=outputs,
-            assumptions=assumptions,
-        )
-        return self._execute_prepared(module, execution, subset=subset)
+            if isinstance(payload, NumSimExecutionError):
+                if is_kernel_error(payload.kind):
+                    raise payload from None
+                raise error from error.__cause__
+            return _execution_result(before, payload)
 
     def run_synccheck_phase(
         self,
@@ -850,9 +849,15 @@ class Engine:
         *,
         subset: ExecutionSubsetSelection | None,
     ) -> NumSimResult:
-        prepared = execution.bindings
-        output_names = set(execution.output_names)
-        external_names = execution.external_names
+        subset_payload = _execution_subset_payload(subset, kernel_count=len(module.spec.kernels))
+        payload = self._run_native(module, execution.bindings.to_payload(), subset_payload)
+        return _execution_result(execution, payload)
+
+    def _run_native(
+        self, module: CompiledModule, bindings: dict[str, Any], subset: Any
+    ) -> dict[str, Any]:
+        """Run the artifact on ``PreparedBindings.to_payload`` and return its raw result."""
+
         native = module.load()
         metadata = _native_metadata_for_execution(module, native)
         for name, expected in abi_metadata().items():
@@ -862,36 +867,41 @@ class Engine:
                     f"NumSim artifact {name} does not match the Python ABI: "
                     f"artifact={actual!r}, python={expected!r}"
                 )
-        subset_payload = _execution_subset_payload(subset, kernel_count=len(module.spec.kernels))
         try:
             with _blas_thread_context():
                 payload = native.run(
-                    prepared.to_payload(),
-                    subset_payload,
+                    bindings,
+                    subset,
                     self._max_workers,
                     self._execution_policy.native_loop_iteration_budget,
                     self._execution_policy.native_loop_reschedule_quantum,
                 )
         except Exception as error:  # PyO3 exception boundary
-            raise NumSimExecutionError(f"NumSim artifact execution failed: {error}") from error
+            raise NumSimExecutionError(
+                f"NumSim artifact execution failed: {error}", kind=getattr(error, "kind", None)
+            ) from error
         if not isinstance(payload, dict):
             raise NumSimExecutionError(
                 f"NumSim artifact returned {type(payload).__name__}, expected dict"
             )
-        allocation_bytes = payload.get("allocation_bytes")
-        if not isinstance(allocation_bytes, list):
-            raise NumSimExecutionError("NumSim artifact did not return physical allocation bytes")
-        logical_outputs = prepared.apply_allocation_bytes(
-            allocation_bytes, output_names=output_names
-        )
-        remapped_outputs = {
-            external_names.get(name, name): value for name, value in logical_outputs.items()
-        }
-        return NumSimResult(
-            outputs=remapped_outputs,
-            diagnostics=list(payload.get("diagnostics", [])),
-            stats=dict(payload.get("stats", {})),
-        )
+        return payload
+
+
+def _execution_result(execution: _PreparedExecution, payload: dict[str, Any]) -> NumSimResult:
+    """Write the outputs of a run into the caller's arrays and return them."""
+
+    allocation_bytes = payload.get("allocation_bytes")
+    if not isinstance(allocation_bytes, list):
+        raise NumSimExecutionError("NumSim artifact did not return physical allocation bytes")
+    logical_outputs = execution.bindings.apply_allocation_bytes(
+        allocation_bytes, output_names=set(execution.output_names)
+    )
+    external_names = execution.external_names
+    return NumSimResult(
+        outputs={external_names.get(name, name): value for name, value in logical_outputs.items()},
+        diagnostics=list(payload.get("diagnostics", [])),
+        stats=dict(payload.get("stats", {})),
+    )
 
 
 def _host_abi(module: CompiledModule) -> HostAbiContract:
@@ -1107,9 +1117,9 @@ def _has_lane_groups(module: CompiledModule) -> bool:
 
 
 def _run_lane_groups(
-    engine: Engine, module: CompiledModule, inputs: dict[str, Any], options: dict[str, Any]
-) -> NumSimResult:
-    """Build ``module`` again with lane groups and run it once."""
+    engine: Engine, module: CompiledModule, bindings: dict[str, Any], subset: Any
+) -> dict[str, Any] | NumSimExecutionError:
+    """Build ``module`` again with lane groups; return its raw result or how it failed."""
 
     from .transpiler.suspend_scaffold import lane_groups
 
@@ -1121,7 +1131,10 @@ def _run_lane_groups(
             _analysis_capable=module._analysis_capable,
             _analysis_checker=module._analysis_checker,
         )
-    return engine._run_once(split, inputs, **options)
+    try:
+        return engine._run_native(split, bindings, subset)
+    except NumSimExecutionError as error:
+        return error
 
 
 def dump_rust(module: CompiledModule) -> str:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+
 import pytest
 
 from tirx_harness.numsim.apart import ApartError, run_apart
@@ -25,6 +27,22 @@ def test_the_result_comes_back() -> None:
 def test_every_failure_is_one_error_that_says_how(function, arguments, expected) -> None:
     with pytest.raises(ApartError, match=expected):
         run_apart(function, *arguments, seconds=60)
+
+
+def test_a_missing_temporary_folder_or_a_full_disk_is_the_same_error(monkeypatch) -> None:
+    from tirx_harness.numsim import apart
+
+    with monkeypatch.context() as patch:
+        patch.setattr(apart.tempfile, "tempdir", "/nowhere")
+        with pytest.raises(ApartError, match="it did not start: FileNotFoundError"):
+            run_apart("operator:add", 1, 2, seconds=60)
+
+    def full(*_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(apart.Path, "write_bytes", full)
+    with pytest.raises(ApartError, match="No space left on device"):
+        run_apart("operator:add", 1, 2, seconds=60)
 
 
 def test_an_endless_run_is_ended() -> None:

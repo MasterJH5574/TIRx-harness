@@ -6,8 +6,8 @@ use super::tensor_map::{
 };
 use super::tensor_map_registry::RuntimeTensorMapRegistry;
 use crate::{
-    bf16_bits_to_f32, f32_to_bf16_bits, f32_to_fp16_bits, fp16_bits_to_f32, profile_reset,
-    profile_snapshot, AllocationId, BufferView, ExecutionStats, GlobalMemory, LaunchTopology,
+    bf16_bits_to_f32, engine_error_kind, f32_to_bf16_bits, f32_to_fp16_bits, fp16_bits_to_f32, profile_reset,
+    profile_snapshot, AllocationId, BufferView, EngineError, ExecutionStats, GlobalMemory, LaunchTopology,
     PhysicalAllocationId, PhysicalUninitializedReadReview, WarpValue, NUMSIM_ABI_VERSION,
 };
 use numsim_host_buffer::{HostByteBuffer, HostByteSource};
@@ -94,6 +94,7 @@ impl RunResultBuilder {
             );
     }
 
+    /// Run one kernel. The Python error has the engine's name of the failure as `kind`.
     pub fn run_phase<F>(
         &mut self,
         py: Python<'_>,
@@ -103,14 +104,19 @@ impl RunResultBuilder {
         run: F,
     ) -> PyResult<()>
     where
-        F: Ungil + FnOnce() -> Result<ExecutionStats, String>,
+        F: Ungil + FnOnce() -> Result<ExecutionStats, EngineError>,
     {
         profile_reset();
-        let stats = py.detach(run).map_err(|error| {
-            PyRuntimeError::new_err(format!(
-                "NumSim kernel phase {kernel_index} failed: {error}"
-            ))
-        })?;
+        let stats = match py.detach(run) {
+            Ok(stats) => stats,
+            Err(error) => {
+                let raised = PyRuntimeError::new_err(format!(
+                    "NumSim kernel phase {kernel_index} failed: {error}"
+                ));
+                raised.value(py).setattr("kind", engine_error_kind(&error))?;
+                return Err(raised);
+            }
+        };
         self.record_phase(kernel_index, name, topology, stats, profile_snapshot());
         Ok(())
     }
@@ -1681,11 +1687,13 @@ mod tests {
             assert_eq!(builder.phases[0].name, "phase");
 
             let error = builder
-                .run_phase(py, 4, "broken", topology, || Err("failure".to_string()))
+                .run_phase(py, 4, "broken", topology, || Err(EngineError::message("failure")))
                 .unwrap_err();
             assert!(error
                 .to_string()
                 .contains("NumSim kernel phase 4 failed: failure"));
+            let kind = error.value(py).getattr("kind").unwrap();
+            assert_eq!(kind.extract::<String>().unwrap(), "engine_error");
         });
     }
 
