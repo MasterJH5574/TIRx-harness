@@ -37,6 +37,7 @@ from .cache import (
     rustc_host_target,
     rustc_version,
 )
+from .cache_limit import link_or_copy, make_room
 from .frontend import ModuleSpec, module_spec_from_manifest
 from .semantic_ir import semantic_ir_json
 
@@ -1377,6 +1378,11 @@ def _remove_cache_entry(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _manifest_text(manifest: Mapping[str, Any]) -> str:
+    # Without indentation: the module's specification is in it, tens of MB for a large kernel.
+    return json.dumps(manifest, separators=(",", ":"), sort_keys=True)
+
+
 def _materialize_artifact(
     shared_directory: Path,
     artifact_dir: Path,
@@ -1387,8 +1393,7 @@ def _materialize_artifact(
     if shared_directory == artifact_dir:
         return
 
-    manifest_text = (shared_directory / "manifest.json").read_text()
-    manifest = json.loads(manifest_text)
+    manifest = json.loads((shared_directory / "manifest.json").read_text())
     original_reasons = manifest.get("cache_rebuild_reasons")
     manifest["cache_rebuild_reasons"] = list(
         dict.fromkeys((*manifest.get("cache_rebuild_reasons", ()), *cache_rejections))
@@ -1401,14 +1406,15 @@ def _materialize_artifact(
     candidate = materialize_dir / "artifact"
     try:
         candidate.mkdir()
-        shutil.copy2(shared_directory / "module.so", candidate / "module.so")
+        link_or_copy(shared_directory / "module.so", candidate / "module.so")
         shared_source = shared_directory / "src" / "lib.rs"
         if shared_source.is_file():
             (candidate / "src").mkdir()
-            shutil.copy2(shared_source, candidate / "src" / "lib.rs")
+            link_or_copy(shared_source, candidate / "src" / "lib.rs")
         if manifest["cache_rebuild_reasons"] != original_reasons:
-            manifest_text = json.dumps(manifest, indent=2, sort_keys=True)
-        (candidate / "manifest.json").write_text(manifest_text)
+            (candidate / "manifest.json").write_text(_manifest_text(manifest))
+        else:
+            link_or_copy(shared_directory / "manifest.json", candidate / "manifest.json")
         _remove_cache_entry(artifact_dir)
         artifact_dir.parent.mkdir(parents=True, exist_ok=True)
         os.replace(candidate, artifact_dir)
@@ -1502,6 +1508,7 @@ def build_artifact(
                 fcntl.flock(shared_lock_file.fileno(), fcntl.LOCK_EX)
                 shared = read_cached(shared_artifact_dir, shared_rejections)
                 if shared is None:
+                    make_room(root, build_root)
                     _remove_cache_entry(shared_artifact_dir)
                     temp_root = build_root / "tmp"
                     temp_root.mkdir(parents=True, exist_ok=True)
@@ -1583,9 +1590,7 @@ def build_artifact(
                             "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
                             "library_sha256": library_sha256,
                         }
-                        (build_dir / "manifest.json").write_text(
-                            json.dumps(manifest, indent=2, sort_keys=True)
-                        )
+                        (build_dir / "manifest.json").write_text(_manifest_text(manifest))
                         shared_artifact_dir.parent.mkdir(parents=True, exist_ok=True)
                         os.replace(build_dir, shared_artifact_dir)
                     except Exception:

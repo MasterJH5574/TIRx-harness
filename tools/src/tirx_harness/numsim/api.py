@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import time
+import weakref
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -1088,6 +1089,7 @@ def transpile(
         load_cached_generated_artifact,
         prepare_generated_artifact,
     )
+    from .transpiler.cache_limit import EntryUse
     from .transpiler.compile_cache import compile_module_cached
     from .transpiler.host_prelude import normalize_transpile_source
 
@@ -1115,6 +1117,8 @@ def transpile(
         analysis_checker=_analysis_checker,
         default_opt_level=_default_generated_opt_level,
     )
+    # Held while the artifact is in use: another check must not make room by removing it.
+    use = EntryUse(prepared.key, prepared.root, prepared.build_root)
     artifact = load_cached_generated_artifact(prepared)
     if artifact is None:
         spec, source_template = compiled or compile_module_cached(
@@ -1139,6 +1143,7 @@ def transpile(
             raise NumSimBuildError(
                 f"generated artifact cache module spec does not match its source: {error}"
             ) from error
+    weakref.finalize(artifact, use.release)
     resolved_cache = None if cache_dir is None else Path(cache_dir).expanduser().resolve()
     return CompiledModule(
         spec=spec,

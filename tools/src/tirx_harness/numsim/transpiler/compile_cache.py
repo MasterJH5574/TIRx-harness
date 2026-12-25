@@ -35,6 +35,7 @@ from . import suspend_scaffold
 from .artifact_template import compile_native_module, render_native_module
 from .build import artifact_kind, generated_source_identity
 from .cache import default_cache_root
+from .cache_limit import EntryUse, make_room
 from .frontend import (
     ModuleSpec,
     attach_source_nodes,
@@ -297,18 +298,20 @@ def compile_module_cached(
     root = default_cache_root() / "compile"
     _ensure_cache_root(root)
     directory = root / "entries" / key
-    cached = _read_cached(directory, key, identity, funcs)
+    locks = root / "locks"
+    with EntryUse(key, root):
+        cached = _read_cached(directory, key, identity, funcs)
     if cached is not None:
         return cached
 
-    locks = root / "locks"
     locks.mkdir(parents=True, exist_ok=True)
-    with (locks / f"{key}.lock").open("a+") as lock_file:
+    with EntryUse(key, root), (locks / f"{key}.lock").open("a+") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         cached = _read_cached(directory, key, identity, funcs)
         if cached is not None:
             return cached
 
+        make_room()
         sibling = _SIBLING_CHECKER.get(analysis_checker) if analysis_capable else None
         compiled = compile_native_module(
             funcs,
@@ -320,9 +323,10 @@ def compile_module_cached(
         verify(spec)
         generated = render_native_module(compiled, spec)
         payload = json.dumps(spec.to_manifest(), sort_keys=True, separators=(",", ":"))
-        _write_cached(root, directory, key, identity, payload, generated)
+        # This check has its result; a full disk only costs the next one its reuse.
+        with suppress(OSError):
+            _write_cached(root, directory, key, identity, payload, generated)
         if sibling is not None and compiled[5] is not None:
-            # This check has its result; a full disk only costs the sibling its reuse.
             with suppress(OSError):
                 _write_sibling_cached(root, source_identity, sibling, payload, compiled[5])
     return spec, generated

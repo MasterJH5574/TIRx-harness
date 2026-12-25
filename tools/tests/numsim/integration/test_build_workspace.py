@@ -743,6 +743,31 @@ def test_identical_artifacts_in_distinct_cache_roots_compile_once(monkeypatch, t
     assert second.library_path.read_bytes() == b"shared-artifact"
 
 
+def test_a_limited_cache_stores_a_kernel_once_and_drops_the_older_kernel(monkeypatch, tmp_path):
+    _mock_build_environment(monkeypatch, tmp_path)
+    monkeypatch.setenv("NUMSIM_CACHE_DIR", str(tmp_path / "unused"))
+    monkeypatch.setenv("NUMSIM_CACHE_MAX_BYTES", "1")
+
+    def fake_run(args, *, cwd, env, capture_output, text):
+        del cwd, capture_output, text
+        if args[0] == "/tool/cargo":
+            return _fake_dependency_build(args, env=env)
+        library = _direct_output(args)
+        library.parent.mkdir(parents=True, exist_ok=True)
+        library.write_bytes(b"library")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(build.subprocess, "run", fake_run)
+    first = _build_generated(no_op_kernel, "__NUMSIM_MODULE__ // 1", tmp_path / "cache")
+    shared = build._build_cache_root() / "artifacts" / first.key
+    for name in ("module.so", "manifest.json", "src/lib.rs"):
+        assert (shared / name).samefile(first.directory / name)
+    second = _build_generated(lane_add, "__NUMSIM_MODULE__ // 2", tmp_path / "cache")
+    assert second.library_path.read_bytes() == b"library"
+    assert not first.directory.exists() and not shared.exists()
+    assert (build._build_cache_root() / "dependencies").is_dir()
+
+
 def test_corrupt_shared_artifact_is_recompiled_for_a_new_cache_root(monkeypatch, tmp_path):
     _mock_build_environment(monkeypatch, tmp_path)
     builds = 0
