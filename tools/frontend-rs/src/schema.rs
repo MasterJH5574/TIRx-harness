@@ -10,20 +10,79 @@ use tvm_tirx::tvm_ffi::{Any, Array, Map, Result, String as FfiString};
 use crate::analyze::util::{ffi_error, Json};
 use crate::registry::{self, OpRow};
 
+/// Helpers outside the PTX table that involve other threads than the one that
+/// executes them, or whose body is unknown.
+const COLLECTIVE_HELPERS: &[&str] = &[
+    "tirx.cuda.__shfl_down_sync",
+    "tirx.cuda.__shfl_sync",
+    "tirx.cuda.__shfl_up_sync",
+    "tirx.cuda.__shfl_xor_sync",
+    "tirx.cuda.any_sync",
+    "tirx.cuda.ballot_sync",
+    "tirx.cuda.bmma_sync",
+    "tirx.cuda.cluster_sync",
+    "tirx.cuda.cta_reduce",
+    "tirx.cuda.cta_sync",
+    "tirx.cuda.elect_sync",
+    "tirx.cuda.func_call",
+    "tirx.cuda.grid_sync",
+    "tirx.cuda.mma_fill",
+    "tirx.cuda.mma_store",
+    "tirx.cuda.reduce_add_sync_u32",
+    "tirx.cuda.reduce_min_sync_u32",
+    "tirx.cuda.syncthreads_and",
+    "tirx.cuda.syncthreads_or",
+    "tirx.cuda.warp_reduce",
+    "tirx.cuda.warp_sync",
+    "tirx.cuda.warpgroup_sync",
+    "tirx.gpu_storage_sync",
+    "tirx.gpu_warp_shuffle",
+    "tirx.gpu_warp_shuffle_down",
+    "tirx.gpu_warp_shuffle_up",
+    "tirx.gpu_warp_shuffle_xor",
+    "tirx.ptx_legacy.ldmatrix",
+    "tirx.ptx_legacy.mma",
+];
+
+/// Operations of one thread that the model does not treat so.
+///
+/// `cp.async`: Racecheck orders the completion of a copy for the whole warp, so
+/// lanes that run apart could hide a race with a copy of another lane.
+/// `activemask` returns the lanes that happen to run together, and the engine
+/// parks the whole warp in `wait_until`.
+fn modeled_for_the_warp(name: &str) -> bool {
+    let cp_async = name
+        .strip_prefix("tirx.ptx.cp_async_")
+        .is_some_and(|rest| !rest.starts_with("bulk"));
+    cp_async
+        || matches!(
+            name,
+            "tirx.ptx.activemask"
+                | "tirx.cuda.__activemask"
+                | "tirx.gpu_warp_activemask"
+                | "tirx.cuda.wait_until"
+        )
+}
+
 /// One registry row as the Python registry export spells it.
-fn row_json(ir_name: &str, row: &OpRow) -> Json {
+fn row_json(ir_name: &str, row: &OpRow, per_thread: bool) -> Json {
     json_object(vec![
         ("ir_name", Json::from(ir_name)),
         ("family", Json::from(row.family)),
         ("support", Json::from(row.support)),
         ("reason", Json::from(row.reason)),
         ("suspends", Json::Bool(row.suspends)),
+        ("per_thread", Json::Bool(per_thread)),
     ])
 }
 
 #[derive(Default)]
 pub struct Schema {
     pub registered_ops: HashMap<String, OpRow>,
+    /// PTX operations that involve other threads than the one that executes them:
+    /// PTX spells them with `.sync` or `.aligned`, or they are CTA or cluster
+    /// barriers.
+    pub ptx_collectives: HashSet<String>,
     pub supported_cast_dtypes: HashSet<String>,
     pub supported_buffer_dtypes: HashSet<String>,
     pub supported_parameter_scalar_dtypes: HashSet<String>,
@@ -171,6 +230,7 @@ impl Schema {
         }
         Ok(Schema {
             registered_ops,
+            ptx_collectives: strings(map, "ptx_collectives")?.into_iter().collect(),
             supported_cast_dtypes: crate::dtypes::with_capability("cast"),
             supported_buffer_dtypes: crate::dtypes::with_capability("buffer"),
             supported_parameter_scalar_dtypes: crate::dtypes::with_capability("scalar"),
@@ -197,6 +257,15 @@ impl Schema {
         })
     }
 
+    /// Whether each thread executes this operation for itself, whatever the other
+    /// lanes of its warp do.
+    pub fn acts_per_thread(&self, name: &str) -> bool {
+        self.registered_ops.get(name).is_some_and(|row| row.support != "rejected")
+            && !self.ptx_collectives.contains(name)
+            && !COLLECTIVE_HELPERS.contains(&name)
+            && !modeled_for_the_warp(name)
+    }
+
     /// Registry rows in name order, the public helper policy, contextual
     /// paths and tile operation names.
     pub fn registry_json(&self) -> Json {
@@ -208,7 +277,7 @@ impl Schema {
                 Json::Array(
                     names
                         .iter()
-                        .map(|name| row_json(name, &self.registered_ops[*name]))
+                        .map(|name| row_json(name, &self.registered_ops[*name], self.acts_per_thread(name)))
                         .collect(),
                 ),
             ),
@@ -220,7 +289,7 @@ impl Schema {
                         .map(|(name, row)| {
                             json_object(vec![
                                 ("name", Json::from(*name)),
-                                ("op", row_json(row.ir_name, row)),
+                                ("op", row_json(row.ir_name, row, self.acts_per_thread(row.ir_name))),
                             ])
                         })
                         .collect(),

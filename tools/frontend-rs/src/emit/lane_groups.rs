@@ -6,7 +6,8 @@
 //! awaited signal. With `split_lane_groups` set, a varying branch that can wait
 //! runs as two parts that take turns: the lanes that take the branch and the
 //! lanes that do not. Each part also runs the statements after the branch, up to
-//! the first one that is not known to act for each thread alone, that defines a
+//! the first one that does not act for each thread alone (`Schema::acts_per_thread`),
+//! that defines a
 //! value used later, or that ends the block. There both parts join.
 //!
 //! A part never executes an instruction of the whole warp, so nothing that must
@@ -19,40 +20,6 @@ use tvm_tirx::tvm_ffi::ObjectRefCore;
 use super::super::analyze::util::{oref, scalar_bind, unsupported, AResult, IdSet};
 use super::{abi, ControlProvenance, Emitter, RustValue, Uniformity};
 use crate::decode::{call_name, projected_buffer, tensor_decl, DECL_TENSOR};
-
-/// Whether each thread executes this instruction for itself, whatever the other
-/// lanes of its warp do. Anything not listed ends the split.
-fn acts_per_thread(name: &str, family: &str) -> bool {
-    match family {
-        "synchronization" => {
-            name.contains(".mbarrier_")
-                || name.starts_with("tirx.ptx.fence")
-                || name == "tirx.cuda.thread_fence"
-        }
-        "tcgen_control" => {
-            name == "tirx.ptx.tcgen05_fence" || name.starts_with("tirx.ptx.tcgen05_commit")
-        }
-        "raw_memory" => !name.contains("ldmatrix"),
-        // The race model orders a cp.async completion for the whole warp.
-        "atomic_bulk_memory" => name != "tirx.ptx.cp_async_mbarrier_arrive",
-        "raw_tcgen" => name.starts_with("tirx.cuda.tcgen05_encode_"),
-        "pure_scalar" => ![
-            "sync", "shfl", "shuffle", "mask", "reduce", "ballot", "timer", "iket", "clock",
-        ]
-        .iter()
-        .any(|word| name.contains(word)),
-        "raw_tcgen_mma"
-        | "raw_tcgen_shift"
-        | "raw_tcgen_copy"
-        | "raw_tma"
-        | "destination_passing_arithmetic"
-        | "ptx_address"
-        | "ptx_address_wrapper"
-        | "ptx_cache_hint"
-        | "cache_policy" => true,
-        _ => family.starts_with("register_"),
-    }
-}
 
 impl<'a> Emitter<'a> {
     pub fn splits_lane_groups(&self) -> bool {
@@ -67,11 +34,12 @@ impl<'a> Emitter<'a> {
             let Some(name) = call_name(&node)? else {
                 continue;
             };
-            let known = match self.ctx.schema.registered_ops.get(&name) {
-                Some(row) => acts_per_thread(&name, row.family),
+            let known = if self.ctx.schema.registered_ops.contains_key(&name) {
+                self.ctx.schema.acts_per_thread(&name)
+            } else {
                 // A declaration runs nothing: its storage exists from the launch on.
-                None if matches!(name.as_str(), DECL_TENSOR | "tirx.alloc_tensor") => true,
-                None => projected_buffer(&node)?.is_some(),
+                matches!(name.as_str(), DECL_TENSOR | "tirx.alloc_tensor")
+                    || projected_buffer(&node)?.is_some()
             };
             if !known {
                 return Ok(false);

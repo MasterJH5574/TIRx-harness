@@ -100,6 +100,23 @@ def _build_schema_index() -> Mapping[str, InstructionEntry]:
 PTX_SCHEMA_BY_OP_NAME = _build_schema_index()
 
 
+def ptx_collectives() -> frozenset[str]:
+    """The table operations that involve other threads than the executing one.
+
+    PTX spells an instruction that the threads of a warp run together with ``.sync``
+    or ``.aligned``. The CTA and cluster barriers count threads of the whole CTA or
+    cluster, also in the forms without either word.
+    """
+
+    def is_collective(entry: InstructionEntry) -> bool:
+        words = entry.ptx_name.split(".")
+        for slot in entry.slots:
+            words += [word for token in slot.choices for word in token.split(".")]
+        return words[0] in {"bar", "barrier"} or not {"sync", "aligned"}.isdisjoint(words)
+
+    return frozenset(name for name, entry in PTX_SCHEMA_BY_OP_NAME.items() if is_collective(entry))
+
+
 @dataclass(frozen=True)
 class DecodedPtxCall:
     """One structurally validated PTX instruction call.
