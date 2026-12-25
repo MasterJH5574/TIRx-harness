@@ -23,12 +23,15 @@ use crate::{
 };
 
 // Very large generated artifacts deliberately compile at opt-level=0 to keep
-// cold builds tractable. Rust then preserves large fixed-size kernel state and
-// clone temporaries as stack slots; real kernels have produced nested frames
-// larger than the platform's usual spawned-thread stack. Native targets reserve
-// this virtual range and commit pages on demand. Preserve a larger caller-set
-// RUST_MIN_STACK because Builder::stack_size would otherwise override it.
-const MIN_NATIVE_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+// cold builds tractable. Rust then gives every temporary of a function its own
+// stack slot, so the stack a kernel needs grows with its unrolled source: a
+// 21 MB module used 48 MB, about 2.3 bytes per source byte, and overflowed a
+// 16 MB stack. Reserve far more than any module that can be compiled in a
+// check needs. The reserve is address space only: pages are committed when a
+// frame touches them, so a small kernel pays nothing for it. Preserve a larger
+// caller-set RUST_MIN_STACK because Builder::stack_size would otherwise
+// override it.
+const MIN_NATIVE_WORKER_STACK_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_LOCAL_POLLS_BEFORE_PENDING_CLUSTER_CLAIM: usize = 128;
 // The periodic claim above has a cadence of its interval only while a worker
 // holds fewer unfinished clusters than this; past it, each further unfinished
@@ -2336,7 +2339,7 @@ mod tests {
 
     #[inline(never)]
     fn exercise_large_native_frame() {
-        let mut frame = [0_u8; 3 * 1024 * 1024];
+        let mut frame = [0_u8; 128 * 1024 * 1024];
         frame[frame.len() - 1] = 1;
         std::hint::black_box(&mut frame);
     }
