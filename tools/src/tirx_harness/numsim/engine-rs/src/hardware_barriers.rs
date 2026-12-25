@@ -3225,6 +3225,13 @@ impl CompletionSource for NamedBarrierHub {
         let mut blocked = Vec::new();
         for (id, entry) in &*state {
             for waiter_key @ &(generation, warp_id, mask) in entry.waiters.keys() {
+                // Lanes of this warp that reached `barrier.sync` on another path
+                // wait here too, although only the last path registers the wait.
+                let waiting = entry
+                    .contributors
+                    .get(&(warp_id, true))
+                    .copied()
+                    .unwrap_or(WarpMask::from_bits(mask));
                 blocked.push(
                     BlockedOperation::new(
                         warp_id,
@@ -3241,8 +3248,8 @@ impl CompletionSource for NamedBarrierHub {
                     )
                     .with_operation(entry.waiter_operations.get(waiter_key).cloned())
                     .with_lanes(Some(WaitingLanes::new(
-                        WarpMask::from_bits(mask),
-                        WarpMask::from_bits(mask),
+                        waiting,
+                        waiting,
                         self.launch_mask(warp_id),
                     ))),
                 );
