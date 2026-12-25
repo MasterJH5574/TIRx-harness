@@ -19,6 +19,7 @@ use super::super::analyze::util::{buffer_dtype, buffer_name, dtype_text, expr_ty
 use super::super::analyze::vector::classify_contiguous_ramp;
 use std::collections::{HashMap, HashSet};
 use super::abi;
+use super::scaffold::is_rust_identifier;
 use super::{ControlProvenance, Emitter, NestedLoadSite, RustValue, Uniformity};
 use crate::tables::{
     dtype_byte_len, is_integer_rust_type, json_string, stmt_rust_scalar_by_dtype,
@@ -1060,7 +1061,26 @@ impl<'a> Emitter<'a> {
         ))
     }
 
+    /// Evaluate the offsets of `view` that load from memory, once.
+    fn bind_loaded_offsets(&mut self, view: &Var) -> AResult<()> {
+        for loaded in self.buffer_bindings.loaded_offsets(view).to_vec() {
+            let value = self.emit_expr(&oref(loaded.value))?;
+            let mut value = self.materialize(value, "view_offset")?;
+            if !is_rust_identifier(&value.code) {
+                let binding = self.temp("view_offset");
+                self.emit_line(&format!("let {binding} = {};", value.code));
+                value.code = binding;
+            }
+            self.variables.set(oref(loaded.variable), value);
+        }
+        Ok(())
+    }
+
     fn emit_decl_tensor(&mut self, tensor: &Var, data: &Expr) -> AResult<()> {
+        // A view rooted at a pointer evaluates its whole address below.
+        if self.memory_plan.resolve(tensor)?.dynamic_data_var.is_none() {
+            self.bind_loaded_offsets(tensor)?;
+        }
         let (name, dynamic_data_var, referenced, elem_offset, itemsize, element_count, alignment) = {
             let plan = self.memory_plan.resolve(tensor)?;
             (
