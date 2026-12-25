@@ -34,6 +34,7 @@ from .transpiler.semantic_ir import cache_semantic_ir_serializations
 
 _DEFAULT_NATIVE_LOOP_ITERATION_BUDGET = 1_000_000
 _DEFAULT_NATIVE_LOOP_RESCHEDULE_QUANTUM = 64
+_LANE_GROUP_SECONDS = 120.0
 _MAX_U64 = (1 << 64) - 1
 
 
@@ -462,28 +463,43 @@ class Engine:
         assumptions: ExecutionAssumptions | None = None,
         outputs: Iterable[str] | Mapping[str, str] | None = None,
     ) -> NumSimResult:
-        def execute(module: CompiledModule) -> NumSimResult:
-            execution = self._prepare_execution(
-                module,
-                inputs,
-                outputs=outputs,
-                assumptions=assumptions,
-            )
-            return self._execute_prepared(module, execution, subset=subset)
-
+        options = {"subset": subset, "assumptions": assumptions, "outputs": outputs}
         try:
-            return execute(module)
+            return self._run_once(module, inputs, **options)
         except NumSimExecutionError as error:
-            if "executor deadlock after" not in str(error):
+            if "executor deadlock after" not in str(error) or not _has_lane_groups(module):
                 raise
-            split = _lane_group_module(module)
-            if split is None:
-                raise
+            from .apart import ApartError, run_apart
+
             try:
-                return execute(split)
-            except NumSimError:
+                return run_apart(
+                    f"{__name__}:_run_lane_groups",
+                    self,
+                    replace(module, artifact=None, spec=None),
+                    inputs,
+                    options,
+                    seconds=_LANE_GROUP_SECONDS,
+                )
+            except ApartError:
                 # The second build only settles a deadlock when it runs to the end.
                 raise error from error.__cause__
+
+    def _run_once(
+        self,
+        module: CompiledModule,
+        inputs: dict[str, Any],
+        *,
+        subset: ExecutionSubsetSelection | None,
+        assumptions: ExecutionAssumptions | None,
+        outputs: Iterable[str] | Mapping[str, str] | None,
+    ) -> NumSimResult:
+        execution = self._prepare_execution(
+            module,
+            inputs,
+            outputs=outputs,
+            assumptions=assumptions,
+        )
+        return self._execute_prepared(module, execution, subset=subset)
 
     def run_synccheck_phase(
         self,
@@ -1070,14 +1086,14 @@ def transpile(
     )
 
 
-def _lane_group_module(module: CompiledModule) -> CompiledModule | None:
-    """The build that runs both sides of a branch that can wait in turns, if it differs."""
+def _has_lane_groups(module: CompiledModule) -> bool:
+    """Whether a build that runs both sides of a branch that can wait in turns differs."""
 
     from .transpiler.compile_cache import compile_module_cached
     from .transpiler.suspend_scaffold import lane_groups
 
     if module.source is None:
-        return None
+        return False
     try:
         with lane_groups():
             _spec, generated = compile_module_cached(
@@ -1085,17 +1101,27 @@ def _lane_group_module(module: CompiledModule) -> CompiledModule | None:
                 analysis_capable=module._analysis_capable,
                 analysis_checker=module._analysis_checker,
             )
-            if "control::run_lane_groups(" not in generated:
-                return None
-            return transpile(
-                module.source,
-                cache_dir=module.cache_dir,
-                _default_generated_opt_level=module._generated_opt_level,
-                _analysis_capable=module._analysis_capable,
-                _analysis_checker=module._analysis_checker,
-            )
     except NumSimError:
-        return None
+        return False
+    return "control::run_lane_groups(" in generated
+
+
+def _run_lane_groups(
+    engine: Engine, module: CompiledModule, inputs: dict[str, Any], options: dict[str, Any]
+) -> NumSimResult:
+    """Build ``module`` again with lane groups and run it once."""
+
+    from .transpiler.suspend_scaffold import lane_groups
+
+    with lane_groups():
+        split = transpile(
+            module.source,
+            cache_dir=module.cache_dir,
+            _default_generated_opt_level=module._generated_opt_level,
+            _analysis_capable=module._analysis_capable,
+            _analysis_checker=module._analysis_checker,
+        )
+    return engine._run_once(split, inputs, **options)
 
 
 def dump_rust(module: CompiledModule) -> str:

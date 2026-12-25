@@ -1,0 +1,32 @@
+"""A failure of a process of its own never reaches the caller."""
+
+from __future__ import annotations
+
+import pytest
+
+from tirx_harness.numsim.apart import ApartError, run_apart
+
+
+def test_the_result_comes_back() -> None:
+    assert run_apart("operator:add", [1], [2], seconds=60) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "function, arguments, expected",
+    [
+        ("os:abort", (), "SIGABRT"),
+        ("ctypes:string_at", (0,), "SIGSEGV"),
+        ("os:_exit", (3,), "code 3"),
+        ("operator:truediv", (1, 0), "ZeroDivisionError"),
+        ("no_such_module:f", (), "ModuleNotFoundError"),
+        ("operator:add", (lambda: 0, 1), "cannot be sent"),
+    ],
+)
+def test_every_failure_is_one_error_that_says_how(function, arguments, expected) -> None:
+    with pytest.raises(ApartError, match=expected):
+        run_apart(function, *arguments, seconds=60)
+
+
+def test_an_endless_run_is_ended() -> None:
+    with pytest.raises(ApartError, match="longer than 0.5 seconds"):
+        run_apart("time:sleep", 60, seconds=0.5)
