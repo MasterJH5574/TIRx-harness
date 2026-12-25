@@ -193,7 +193,9 @@ impl<'a> Emitter<'a> {
         name
     }
 
-    /// The runtime pointer behind a decoded buffer projection.
+    /// The runtime pointer behind a decoded buffer projection: a byte pointer
+    /// into the storage root, at the byte where the projected view starts. Its
+    /// bounds stay those of the storage, as for any pointer arithmetic.
     pub fn emit_buffer_data_pointer(&mut self, expression: &ObjectRef) -> AResult<RustValue> {
         let source = projected_buffer(expression)?;
         let source_plan = match &source {
@@ -210,6 +212,16 @@ impl<'a> Emitter<'a> {
                 ));
             }
         }
+        let (view_start, runtime_start) = match source_plan.map(|plan| &plan.layout) {
+            Some(layout) => (
+                layout.elem_offset * layout.itemsize,
+                layout
+                    .dynamic_elem_offset
+                    .clone()
+                    .map(|offset| (offset, layout.itemsize)),
+            ),
+            None => (0, None),
+        };
         let backing_index = source_plan.and_then(|plan| plan.backing_index);
         let mut candidates: Vec<usize> = Vec::new();
         for (position, (buffer, code)) in self.buffers.iter().enumerate() {
@@ -262,8 +274,23 @@ impl<'a> Emitter<'a> {
         }
         let root_buffer = self.buffers[best].0.clone();
         let reference = self.buffer_ref(&root_buffer)?;
+        if let Some((offset, itemsize)) = runtime_start {
+            let elements = self.emit_expr(&oref(offset))?;
+            let elements = self.as_i64(elements)?;
+            let elements = self.as_warp_value(elements);
+            let start = self.control_name("view_start");
+            self.emit_line(&format!(
+                "let {start}: WarpValue<i64> = {{ let elements = {}; WarpValue::from_fn(|lane| elements[lane].wrapping_mul({itemsize}_i64)) }};",
+                elements.code
+            ));
+            return Ok(RustValue::new(
+                format!("PhysicalPtr::new({reference}.clone(), {start}.clone(), 1)"),
+                "PhysicalPtr",
+                Uniformity::Varying,
+            ));
+        }
         Ok(RustValue::new(
-            format!("PhysicalPtr::new({reference}.clone(), WarpValue::splat(0_i64), 1)"),
+            format!("PhysicalPtr::new({reference}.clone(), WarpValue::splat({view_start}_i64), 1)"),
             "PhysicalPtr",
             Uniformity::Uniform,
         ))
