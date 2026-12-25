@@ -32,6 +32,7 @@ from .cache import (
     default_build_cache_root,
     default_cache_root,
     hash_engine_build_inputs,
+    native_cpu_identity,
     rust_tool,
     rustc_host_target,
     rustc_version,
@@ -487,6 +488,7 @@ def _build_identity(
     cargo_identity: str,
     rustc_identity: str,
     rust_target: str,
+    native_cpu: str,
 ) -> dict[str, Any]:
     identity = {
         "engine_hash": engine_hash,
@@ -502,6 +504,8 @@ def _build_identity(
         "rustc": rustc_identity,
         "rustc_path": rustc_path,
         "rust_target": rust_target,
+        # What the profile's target CPU "native" stands for: machines that share a cache may differ.
+        "native_cpu": native_cpu,
         "generated_backend": _GENERATED_BACKEND,
         "generated_profile": dict(generated_profile),
         "build_inputs": _build_input_environment(cache_root),
@@ -728,6 +732,7 @@ def prepare_generated_artifact(
         cargo_identity=cargo_identity,
         rustc_identity=rustc_identity,
         rust_target=rust_target,
+        native_cpu=native_cpu_identity(rustc_path),
     )
     target_dir = _cargo_target_dir(build_root, build_identity)
     codegen_fingerprint = _codegen_fingerprint()
