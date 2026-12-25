@@ -50,7 +50,16 @@ class NumSimBuildError(NumSimError):
 
 
 class NumSimExecutionError(NumSimError):
-    """Raised when a compiled NumSim artifact fails during execution."""
+    """Raised when a compiled NumSim artifact fails during execution.
+
+    ``finding`` has the shape of a checker's finding (kind, message, details with
+    the operation and its source, and the operand and memory cells), or is None
+    when the engine named none of them.
+    """
+
+    def __init__(self, message: str, *, finding: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.finding = finding
 
 
 class InvalidLaunchError(NumSimExecutionError):

@@ -1722,6 +1722,9 @@ pub(crate) fn engine_error_to_py<'py>(
     let value = PyDict::new(py);
     value.set_item("kind", engine_error_kind(error))?;
     value.set_item("message", error.to_string())?;
+    if let Some(subject) = error.subject() {
+        value.set_item("subject", error_subject_to_py(py, subject)?)?;
+    }
     if let Some(operation) = error.operation_context() {
         value.set_item("operation", dynamic_op_to_py(py, operation.id())?)?;
     } else if let Some((operation, related)) = error.synchronization_operations().split_first() {
@@ -2163,6 +2166,29 @@ fn named_barrier_error_kind(error: &StrictNamedBarrierError) -> &'static str {
             "full_cta_aligned_control"
         }
     }
+}
+
+/// The operand and memory cells of an error, with the keys that
+/// `EngineError::text_with_facts` gives them.
+fn error_subject_to_py<'py>(
+    py: Python<'py>,
+    subject: &crate::executor::ErrorSubject,
+) -> PyResult<Bound<'py, PyDict>> {
+    let value = PyDict::new(py);
+    value.set_item("operand", subject.operand)?;
+    value.set_item("index", subject.index)?;
+    let cells = PyList::empty(py);
+    for cell in &subject.cells {
+        let item = PyDict::new(py);
+        item.set_item("cta_in_cluster", cell.cta_in_cluster)?;
+        item.set_item("lane", cell.lane)?;
+        item.set_item("column", cell.column)?;
+        item.set_item("byte", cell.byte)?;
+        item.set_item("value", cell.value)?;
+        cells.append(item)?;
+    }
+    value.set_item("cells", cells)?;
+    Ok(value)
 }
 
 pub(crate) fn dynamic_op_to_py<'py>(

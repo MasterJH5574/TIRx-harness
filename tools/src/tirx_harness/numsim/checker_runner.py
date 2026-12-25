@@ -423,13 +423,7 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
         return
 
     sites = {
-        (kernel_index, source.op_id): {
-            "source_op_id": source.op_id,
-            "kind": source.kind,
-            **({"op_name": source.op_name} if source.op_name is not None else {}),
-            "source_text": source.text,
-            "source_span": serialize_source_span(source.span),
-        }
+        (kernel_index, source.op_id): source.site()
         for kernel_index, kernel in enumerate(module.spec.kernels)
         for source in kernel.source_map
     }

@@ -576,6 +576,9 @@ fn finding_to_py<'py>(
         )?;
         value.set_item("proxy_bridge", details)?;
     }
+    if finding.prior_issued_first() {
+        value.set_item("issued_first", "prior")?;
+    }
     if finding.values_differ() {
         value.set_item("written_values", "different")?;
     }
