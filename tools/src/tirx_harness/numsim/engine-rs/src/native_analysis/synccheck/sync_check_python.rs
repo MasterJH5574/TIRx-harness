@@ -1801,6 +1801,7 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
         item.set_item("phase", blocked.phase)?;
         item.set_item("description", blocked.to_string())?;
         if let Some(lanes) = blocked.lanes() {
+            item.set_item("launched_lanes", lanes.launched().iter().collect::<Vec<_>>())?;
             item.set_item("waiting_lanes", lanes.waiting().iter().collect::<Vec<_>>())?;
             item.set_item(
                 "held_back_lanes",
