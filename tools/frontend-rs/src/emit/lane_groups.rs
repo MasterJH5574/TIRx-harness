@@ -158,8 +158,17 @@ impl<'a> Emitter<'a> {
         Ok(end)
     }
 
+    /// Whether `stmt` is a branch whose sides may have to run in turns.
+    fn may_split_lane_groups(&mut self, stmt: &Stmt) -> AResult<bool> {
+        Ok(stmt.downcast_ref::<IfObj>().is_some()
+            && !self.contains_current_loop_transfer(stmt)?
+            && self.acts_per_thread(stmt)?
+            && self.can_wait(stmt)?)
+    }
+
     /// The statements of one block, with every branch that can wait split into
-    /// lane groups. The caller owns the scope.
+    /// lane groups. What lies between two such branches becomes helpers of bounded
+    /// size, as in the normal build. The caller owns the scope.
     pub fn emit_lane_group_sequence(
         &mut self,
         statements: &[Stmt],
@@ -168,12 +177,20 @@ impl<'a> Emitter<'a> {
         let mut previous = previous_sequence_stmt.cloned();
         let mut index = 0;
         while index < statements.len() {
-            let stmt = &statements[index];
-            let next = self.emit_lane_group_stmt(statements, index, previous.as_ref())?;
+            let mut next = self.emit_lane_group_stmt(statements, index, previous.as_ref())?;
             if next == index {
-                self.emit_stmt(stmt, previous.as_ref())?;
+                // The next branch that may split has to see the statements after it.
+                let mut end = index + 1;
+                while end < statements.len() && !self.may_split_lane_groups(&statements[end])? {
+                    end += 1;
+                }
+                next += self.emit_inner_async_run(&statements[..end], index, previous.as_ref())?;
             }
-            index = next.max(index + 1);
+            if next == index {
+                self.emit_stmt(&statements[index], previous.as_ref())?;
+                next += 1;
+            }
+            index = next;
             previous = Some(statements[index - 1].clone());
         }
         Ok(())
@@ -191,10 +208,7 @@ impl<'a> Emitter<'a> {
         let Some(branch) = stmt.downcast_ref::<IfObj>() else {
             return Ok(index);
         };
-        if self.contains_current_loop_transfer(stmt)?
-            || !self.acts_per_thread(stmt)?
-            || !self.can_wait(stmt)?
-        {
+        if !self.may_split_lane_groups(stmt)? {
             return Ok(index);
         }
         let mut end = self.lane_group_end(statements, index + 1)?;

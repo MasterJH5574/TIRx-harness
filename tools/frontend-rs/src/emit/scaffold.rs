@@ -889,7 +889,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_inner_async_run(
+    pub(super) fn emit_inner_async_run(
         &mut self,
         statements: &[Stmt],
         start: usize,
