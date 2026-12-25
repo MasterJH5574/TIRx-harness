@@ -111,6 +111,12 @@ def test_codegen_key_still_hashes_every_transpiler_source() -> None:
     assert {path.resolve() for path in _transpiler_sources()} <= hashed
 
 
+def test_codegen_key_hashes_the_ptx_instruction_table() -> None:
+    from tvm_tirx.backend.cuda.ptx import table
+
+    assert Path(table.__file__).resolve() in codegen_dependency_paths()
+
+
 def test_native_frontend_binary_invalidates_all_compile_caches(tmp_path, monkeypatch):
     from tirx_harness.numsim.transpiler import compile_cache, native_frontend
 

@@ -69,6 +69,21 @@ def rustc_host_target(tool: str | None = None) -> str:
     raise RuntimeError("rustc --version --verbose did not report a host target")
 
 
+@cache
+def native_cpu_identity(rustc: str) -> str:
+    """The CPU ``rustc`` compiles for with ``-C target-cpu=native`` on this machine."""
+
+    completed = subprocess.run(
+        [rustc, "-C", "target-cpu=native", "--print", "target-cpus", "--print", "cfg"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    lines = [line.strip() for line in completed.stdout.splitlines()]
+    # "native - Select the CPU of the current host (currently znver4).", then its features.
+    return "\n".join(line for line in lines if line.startswith(("native ", "target_feature=")))
+
+
 def hash_tree(root: Path) -> str:
     digest = hashlib.sha256()
     for directory, dirnames, filenames in os.walk(root):

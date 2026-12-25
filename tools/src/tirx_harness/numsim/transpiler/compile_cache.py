@@ -73,6 +73,8 @@ def codegen_dependency_paths() -> tuple[Path, ...]:
         paths.extend((tvm_root / "tirx").rglob("*.py"))
         paths.extend((tvm_root / "ir").rglob("*.py"))
         paths.extend((tvm_root / "arith").rglob("*.py"))
+        # ptx_dialect.py reads the PTX instruction table.
+        paths.extend((tvm_root / "backend" / "cuda" / "ptx").rglob("*.py"))
     try:
         import tvm_ffi
     except ImportError:

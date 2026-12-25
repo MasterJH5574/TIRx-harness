@@ -94,6 +94,7 @@ def _mock_build_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(build, "cargo_version", lambda *_args: "cargo-test")
     monkeypatch.setattr(build, "rustc_version", lambda *_args: "rustc-test")
     monkeypatch.setattr(build, "rustc_host_target", lambda *_args: "test-target")
+    monkeypatch.setattr(build, "native_cpu_identity", lambda _rustc: "test-cpu")
     monkeypatch.setattr(build, "rust_tool", lambda name: f"/tool/{name}")
     monkeypatch.setattr(build, "default_cache_root", lambda: shared_cache_root)
     monkeypatch.setattr(build, "default_build_cache_root", lambda: shared_cache_root / "build")
@@ -130,6 +131,7 @@ def test_build_identity_records_the_numsim_abi_version(tmp_path):
         cargo_identity="cargo-test",
         rustc_identity="rustc-test",
         rust_target="test-target",
+        native_cpu="test-cpu",
     )
 
     for name, expected in abi_metadata().items():
@@ -153,6 +155,7 @@ def test_build_identity_records_the_numsim_abi_version(tmp_path):
         cargo_identity="cargo-test",
         rustc_identity="rustc-test",
         rust_target="test-target",
+        native_cpu="test-cpu",
     )
     assert analysis_identity["artifact_kind"] == "synccheck"
 
@@ -261,6 +264,42 @@ def test_opt_level_keeps_the_same_engine_build(checker, monkeypatch, tmp_path):
 def test_analysis_checker_requires_analysis_capable_codegen():
     with pytest.raises(ValueError, match="requires analysis-capable"):
         build._generated_build_config(analysis_checker="racecheck")
+
+
+def test_native_cpu_identity_names_the_cpu_and_its_features(tmp_path):
+    rustc = tmp_path / "rustc"
+    rustc.write_text(
+        "#!/bin/sh\n"
+        'test "$1 $2" = "-C target-cpu=native" || exit 1\n'
+        "cat <<'END'\n"
+        "Available CPUs for this target:\n"
+        "    native                  - Select the CPU of the current host (currently znver4).\n"
+        "    znver5\n"
+        "debug_assertions\n"
+        'target_feature="avx512f"\n'
+        "END\n"
+    )
+    rustc.chmod(0o755)
+
+    assert cache.native_cpu_identity(str(rustc)).splitlines() == [
+        "native                  - Select the CPU of the current host (currently znver4).",
+        'target_feature="avx512f"',
+    ]
+
+
+def test_another_cpu_shares_neither_artifact_nor_engine_build(monkeypatch, tmp_path):
+    _mock_build_environment(monkeypatch, tmp_path)
+    monkeypatch.setattr(build, "generated_source_identity", lambda _source: "source-identity")
+    monkeypatch.setattr(build, "_codegen_fingerprint", lambda: "codegen-fingerprint")
+
+    def prepare(cpu):
+        monkeypatch.setattr(build, "native_cpu_identity", lambda _rustc: cpu)
+        return build.prepare_generated_artifact(no_op_kernel, cache_dir=tmp_path / "artifacts")
+
+    first, again, other = prepare("cpu-a"), prepare("cpu-a"), prepare("cpu-b")
+    assert (first.key, first.target_dir) == (again.key, again.target_dir)
+    assert first.key != other.key
+    assert first.target_dir != other.target_dir
 
 
 def test_generated_profile_changes_artifacts_without_splitting_dependency_target(tmp_path):
