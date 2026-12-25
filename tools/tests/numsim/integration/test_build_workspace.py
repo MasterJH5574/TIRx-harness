@@ -319,6 +319,20 @@ def test_generated_profile_changes_artifacts_without_splitting_dependency_target
     )
 
 
+def test_the_engine_profile_selects_its_own_engine_build(monkeypatch, tmp_path):
+    _mock_build_environment(monkeypatch, tmp_path)
+
+    def prepare():
+        return build.prepare_generated_artifact(no_op_kernel, cache_dir=tmp_path / "artifacts")
+
+    first, again = prepare(), prepare()
+    monkeypatch.setattr(build, "_ENGINE_PROFILE", {"opt_level": 3, "codegen_units": 16})
+    other = prepare()
+    assert (first.key, first.target_dir) == (again.key, again.target_dir)
+    assert first.key != other.key
+    assert first.target_dir != other.target_dir
+
+
 def test_link_profile_changes_split_dependency_target(tmp_path):
     default_identity = _test_build_identity()
     alternate_identity = deepcopy(default_identity)

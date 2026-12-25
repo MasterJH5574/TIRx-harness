@@ -29,6 +29,11 @@ def test_generated_cargo_uses_a_stable_package_and_artifact_specific_library_tar
     assert f"opt-level = {build._GENERATED_OPT_LEVEL}" in manifest
     assert f"codegen-units = {build._GENERATED_CODEGEN_UNITS}" in manifest
     assert f'[profile.release]\nlto = "{build._GENERATED_ARTIFACT_RUSTC_LTO}"' in manifest
+    assert (
+        f'[profile.release.package."{build._ENGINE_PACKAGE_NAME}"]\n'
+        f"opt-level = {build._ENGINE_PROFILE['opt_level']}\n"
+        f"codegen-units = {build._ENGINE_PROFILE['codegen_units']}\n"
+    ) in manifest
     assert first_target != second_target
 
 

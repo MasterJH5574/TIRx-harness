@@ -68,6 +68,10 @@ _LARGE_GENERATED_CODEGEN_UNITS = 256
 # once per kernel, defeating the v2 ABI boundary.
 _GENERATED_ARTIFACT_RUSTC_LTO: str | None = "off"
 _GENERATED_ARTIFACT_TARGET_CPU = "native"
+# With LTO off, rustc inlines nothing between the codegen units of one crate, and the engine is one
+# large crate of small helpers. One unit lets it inline them; the engine is built once per identity.
+_ENGINE_PACKAGE_NAME = "numsim-engine"
+_ENGINE_PROFILE = {"opt_level": 3, "codegen_units": 1}
 _RACECHECK_GENERATED_TARGET_CPU = _GENERATED_ARTIFACT_TARGET_CPU
 _GENERATED_OPT_LEVEL_ENV = "NUMSIM_GENERATED_OPT_LEVEL"
 _GENERATED_STRIP_ENV = "NUMSIM_GENERATED_STRIP"
@@ -513,6 +517,8 @@ def _build_identity(
         "native_cpu": native_cpu,
         "generated_backend": _GENERATED_BACKEND,
         "generated_profile": dict(generated_profile),
+        # Not part of the engine hash, which covers only the engine's own files.
+        "engine_profile": dict(_ENGINE_PROFILE),
         "build_inputs": _build_input_environment(cache_root),
     }
     identity["artifact_kind"] = (
@@ -1036,7 +1042,11 @@ crate-type = ["cdylib"]
 numsim-engine = {{ path = {json.dumps(str(engine_root))}, features = {json.dumps(engine_features)} }}
 pyo3 = {{ version = "={PYO3_VERSION}", features = ["extension-module"] }}
 
-{lto_profile}[profile.release.package.{json.dumps(_CARGO_PACKAGE_NAME)}]
+{lto_profile}[profile.release.package.{json.dumps(_ENGINE_PACKAGE_NAME)}]
+opt-level = {_ENGINE_PROFILE["opt_level"]}
+codegen-units = {_ENGINE_PROFILE["codegen_units"]}
+
+[profile.release.package.{json.dumps(_CARGO_PACKAGE_NAME)}]
 opt-level = {profile["opt_level"]}
 codegen-units = {profile["codegen_units"]}
 {strip_line}
