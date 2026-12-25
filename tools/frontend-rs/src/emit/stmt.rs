@@ -300,6 +300,27 @@ impl<'a> Emitter<'a> {
     // Raw address candidates.
     // ------------------------------------------------------------------
 
+    /// `(backing, start, length)` in bytes: views of one range are one candidate.
+    /// A view that starts at a runtime offset may name any byte of its backing,
+    /// so its range is the backing's, never that of a static view of its size.
+    pub(super) fn candidate_byte_range(
+        &self,
+        plan: &BufferPlan,
+        backing: usize,
+        element_count: i64,
+    ) -> (usize, i64, i64) {
+        let layout = &plan.layout;
+        if layout.dynamic_elem_offset.is_some() {
+            let length = self.memory_plan.backings[backing].byte_len;
+            return (backing, 0, length.unwrap_or(i64::MAX));
+        }
+        (
+            backing,
+            layout.elem_offset * layout.itemsize,
+            element_count * layout.itemsize,
+        )
+    }
+
     pub fn raw_shared_candidate_storage_indices(&self) -> AResult<Vec<usize>> {
         let mut selected: Vec<((usize, i64, i64), usize)> = Vec::new();
         for (position, (_, code)) in self.buffers.iter().enumerate() {
@@ -311,18 +332,7 @@ impl<'a> Emitter<'a> {
             else {
                 continue;
             };
-            // A view that starts at a runtime offset may name any byte of its
-            // backing, so its range is the backing's, never that of a static
-            // view which happens to have the same size.
-            let backing_len = self.memory_plan.backings[backing].byte_len;
-            let key = match (&plan.layout.dynamic_elem_offset, backing_len) {
-                (Some(_), Some(len)) => (backing, 0, len),
-                _ => (
-                    backing,
-                    plan.layout.elem_offset * plan.layout.itemsize,
-                    count * plan.layout.itemsize,
-                ),
-            };
+            let key = self.candidate_byte_range(plan, backing, count);
             if !selected.iter().any(|(existing, _)| *existing == key) {
                 selected.push((key, position));
             }
@@ -363,11 +373,7 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let count = plan.layout.element_count.expect("candidate element count");
-            let key = (
-                backing,
-                plan.layout.elem_offset * plan.layout.itemsize,
-                count * plan.layout.itemsize,
-            );
+            let key = self.candidate_byte_range(plan, backing, count);
             if !shared_views.iter().any(|(existing, _)| *existing == key) {
                 shared_views.push((key, position));
             }

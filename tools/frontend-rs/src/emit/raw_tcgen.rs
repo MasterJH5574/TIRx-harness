@@ -1361,11 +1361,7 @@ impl<'a> Emitter<'a> {
                     "shared physical view has no static element count",
                 )));
             };
-            let key = (
-                backing_index,
-                plan.layout.elem_offset * plan.layout.itemsize,
-                element_count * plan.layout.itemsize,
-            );
+            let key = self.candidate_byte_range(plan, backing_index, element_count);
             if !selected.iter().any(|(existing, _)| *existing == key) {
                 selected.push((key, buffer.clone()));
             }
