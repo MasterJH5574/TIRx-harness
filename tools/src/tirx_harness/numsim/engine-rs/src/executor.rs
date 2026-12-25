@@ -696,6 +696,25 @@ impl ClusterBarrierParticipantExitEvidence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineError(EngineErrorKind);
 
+/// The operand an error is about, the element of it, and the tensor-memory
+/// bytes that were read for that element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ErrorSubject {
+    pub(crate) operand: &'static str,
+    pub(crate) index: usize,
+    pub(crate) cells: Vec<TmemByte>,
+}
+
+/// One byte of tensor memory, with its value where the reader still has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TmemByte {
+    pub(crate) cta_in_cluster: usize,
+    pub(crate) lane: usize,
+    pub(crate) column: usize,
+    pub(crate) byte: usize,
+    pub(crate) value: Option<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EngineErrorKind {
     DuplicateWarpId {
@@ -721,6 +740,7 @@ pub(crate) enum EngineErrorKind {
     Context {
         context: String,
         operation: Option<OperationContext>,
+        subject: Option<Box<ErrorSubject>>,
         source: Box<EngineError>,
     },
     WarpFailed {
@@ -967,6 +987,7 @@ impl EngineError {
             kind => Self::from_kind(EngineErrorKind::Context {
                 context: context.to_string(),
                 operation: None,
+                subject: None,
                 source: Box::new(Self::from_kind(kind)),
             }),
         }
@@ -979,6 +1000,7 @@ impl EngineError {
         Self::from_kind(EngineErrorKind::Context {
             context: format!("{operation}: "),
             operation: Some(operation.clone()),
+            subject: None,
             source: Box::new(self),
         })
     }
@@ -992,8 +1014,72 @@ impl EngineError {
         Self::from_kind(EngineErrorKind::Context {
             context: String::new(),
             operation: Some(operation.clone()),
+            subject: None,
             source: Box::new(self),
         })
+    }
+
+    /// Attach the operand and the memory cells an error is about without
+    /// changing its kind or message.
+    pub(crate) fn with_subject(self, subject: ErrorSubject) -> Self {
+        Self::from_kind(EngineErrorKind::Context {
+            context: String::new(),
+            operation: None,
+            subject: Some(Box::new(subject)),
+            source: Box::new(self),
+        })
+    }
+
+    pub(crate) fn subject(&self) -> Option<&ErrorSubject> {
+        match self.kind() {
+            EngineErrorKind::Context {
+                subject: Some(subject),
+                ..
+            } => Some(&**subject),
+            EngineErrorKind::Context { source, .. }
+            | EngineErrorKind::WarpFailed { source, .. } => source.subject(),
+            _ => None,
+        }
+    }
+
+    /// The error's text and, on a last line of its own, its kind, operation and
+    /// subject as JSON. An ordinary run ends in one Python exception, whose
+    /// text would otherwise drop them; `api._execution_error` takes the line off.
+    pub fn text_with_facts(&self) -> String {
+        let operation = self
+            .operation_context()
+            .map(OperationContext::id)
+            .or_else(|| self.synchronization_operations().first());
+        let mut facts = vec![format!("\"kind\":\"{}\"", engine_error_kind(self))];
+        if let Some(id) = operation {
+            facts.push(format!(
+                "\"operation\":{{\"kernel_index\":{},\"global_warp_id\":{},\"per_warp_sequence\":{},\"source_op_id\":{}}}",
+                id.kernel_index(),
+                id.global_warp_id(),
+                id.per_warp_sequence(),
+                id.source_op_id().get(),
+            ));
+        }
+        if let Some(subject) = self.subject() {
+            let cells = subject
+                .cells
+                .iter()
+                .map(|cell| {
+                    let value = cell.value.map_or("null".to_owned(), |value| value.to_string());
+                    format!(
+                        "{{\"cta_in_cluster\":{},\"lane\":{},\"column\":{},\"byte\":{},\"value\":{value}}}",
+                        cell.cta_in_cluster, cell.lane, cell.column, cell.byte
+                    )
+                })
+                .collect::<Vec<_>>();
+            facts.push(format!(
+                "\"subject\":{{\"operand\":\"{}\",\"index\":{},\"cells\":[{}]}}",
+                subject.operand,
+                subject.index,
+                cells.join(",")
+            ));
+        }
+        format!("{self}\nnumsim-facts: {{{}}}", facts.join(","))
     }
 
     pub(crate) const fn operation_context(&self) -> Option<&OperationContext> {
@@ -2332,6 +2418,43 @@ fn blocked_operations(completions: &[Arc<dyn CompletionSource>]) -> Vec<BlockedO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_keeps_its_operation_and_cells_in_its_text() {
+        let operation = OperationContext::new(
+            crate::DynamicOpId::new(0, 41, 12, crate::StaticOpId::new(146), []),
+            crate::OperationKind::TcgenWork,
+            crate::WarpMask::EMPTY,
+        );
+        let cell = |lane, value| TmemByte {
+            cta_in_cluster: 1,
+            lane,
+            column: 64,
+            byte: 0,
+            value,
+        };
+        let error = EngineError::message("copies disagree")
+            .with_subject(ErrorSubject {
+                operand: "B",
+                index: 5,
+                cells: vec![cell(5, Some(127)), cell(37, None)],
+            })
+            .with_located_operation(&operation);
+        let error = EngineError::warp_failed(41, error);
+        assert_eq!(error.to_string(), "warp 41 failed: copies disagree");
+        assert_eq!(engine_error_kind(&error), "engine_error");
+        assert_eq!(
+            error.text_with_facts(),
+            concat!(
+                "warp 41 failed: copies disagree\nnumsim-facts: {\"kind\":\"engine_error\",",
+                "\"operation\":{\"kernel_index\":0,\"global_warp_id\":41,",
+                "\"per_warp_sequence\":12,\"source_op_id\":146},",
+                "\"subject\":{\"operand\":\"B\",\"index\":5,\"cells\":[",
+                "{\"cta_in_cluster\":1,\"lane\":5,\"column\":64,\"byte\":0,\"value\":127},",
+                "{\"cta_in_cluster\":1,\"lane\":37,\"column\":64,\"byte\":0,\"value\":null}]}}",
+            )
+        );
+    }
     use crate::scheduling::{poll_recheck_waker, reschedule};
     use crate::{CompletionProgress, GlobalMemory, LaunchTopology, WarpMask};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

@@ -92,6 +92,7 @@ fn zero_column_mask_shift_contract() {
     );
 }
 
+use crate::executor::{ErrorSubject, TmemByte};
 #[cfg(feature = "python")]
 use crate::numpy_backend::{matmul_f32_abt, F32Matrix};
 use crate::profile::{ProfileKind, ProfileTimer};
@@ -2320,6 +2321,7 @@ fn raw_tcgen05_mxf8_scale_layout(
 
 /// Read every required copy before selecting the common scale value. Missing
 /// or contradictory copies have no valid block-scaled matrix semantics.
+#[allow(clippy::too_many_arguments)]
 fn raw_tcgen05_mxf8_scale_values(
     physical: &PhysicalMemory,
     view: &TmemView,
@@ -2327,6 +2329,8 @@ fn raw_tcgen05_mxf8_scale_values(
     scale_id: usize,
     rows: usize,
     layout: RawTcgenScaleLayout,
+    operand: &'static str,
+    cta_in_cluster: usize,
 ) -> Result<Vec<f32>, EngineError> {
     if scale_id >= 4 {
         return Err(EngineError::message("raw TCGEN scale byte is outside TMEM"));
@@ -2353,8 +2357,8 @@ fn raw_tcgen05_mxf8_scale_values(
             }
         }
         let mut values = Vec::with_capacity(rows);
-        for copies in locations.chunks_exact(layout.replicas()) {
-            let mut common = None;
+        for (index, copies) in locations.chunks_exact(layout.replicas()).enumerate() {
+            let mut common: Option<TmemByte> = None;
             for &(lane, column) in copies {
                 let mut bits = [0_u8; 1];
                 if reviewed {
@@ -2366,15 +2370,29 @@ fn raw_tcgen05_mxf8_scale_values(
                         lane, column, scale_id, &mut bits,
                     );
                 }
-                if common.is_some_and(|value| value != bits[0]) {
+                let copy = TmemByte {
+                    cta_in_cluster,
+                    lane,
+                    column,
+                    byte: scale_id,
+                    value: Some(bits[0]),
+                };
+                if let Some(first) = common.filter(|first| first.value != copy.value) {
                     return Err(EngineError::message(
                         "raw TCGEN block-scale replicas disagree",
-                    ));
+                    )
+                    .with_subject(ErrorSubject {
+                        operand,
+                        index,
+                        cells: vec![first, copy],
+                    }));
                 }
-                common = Some(bits[0]);
+                common = Some(copy);
             }
             values.push(raw_tcgen05_decode_ue8m0_scale(
-                common.expect("scale has replicas"),
+                common
+                    .and_then(|copy| copy.value)
+                    .expect("scale has replicas"),
             )?);
         }
         Ok(values)
@@ -7666,6 +7684,7 @@ fn raw_tcgen05_gather_mxf8f6f4_matrix(
         let scales = if lanes_per_column == 32 {
             raw_tcgen05_mxf8_scale_values(
                 physical, &view, scale_address, scale_id, rows, scale_layout,
+                if scale_rows_are_joint { "B" } else { "A" }, target_cta,
             )?
         } else {
             (0..rows).map(|row| raw_tcgen05_read_block_scale(
@@ -7674,10 +7693,24 @@ fn raw_tcgen05_gather_mxf8f6f4_matrix(
             )).collect::<Result<Vec<_>, _>>()?
         };
         if scale_rows_are_joint {
-            if joint_scales.as_ref().is_some_and(|previous| {
-                previous.iter().zip(&scales).any(|(a, b)| a.to_bits() != b.to_bits())
-            }) {
-                return Err(EngineError::message("raw TCGEN SFB copies disagree across CTAs"));
+            let differs = joint_scales.as_ref().and_then(|previous| {
+                previous.iter().zip(&scales).position(|(a, b)| a.to_bits() != b.to_bits())
+            });
+            if let Some(index) = differs {
+                let (lane, column) = scale_layout.location(scale_address, index, 0)?;
+                let copy = |cta_in_cluster| TmemByte {
+                    cta_in_cluster,
+                    lane,
+                    column,
+                    byte: scale_id,
+                    value: None,
+                };
+                return Err(EngineError::message("raw TCGEN SFB copies disagree across CTAs")
+                    .with_subject(ErrorSubject {
+                        operand: "B",
+                        index,
+                        cells: vec![copy(first_cta), copy(target_cta)],
+                    }));
             }
             joint_scales = Some(scales.clone());
         }

@@ -3587,6 +3587,9 @@ pub struct PhysicalRaceFinding {
     reviewed_tmem_load_handle: Option<RegisteredOperation>,
     /// Two writes that were seen to store different bytes.
     values_differ: bool,
+    /// Accesses of two proxies whose threads are synchronized: `prior` was
+    /// issued before `current`, and only the proxy ordering is incomplete.
+    prior_issued_first: bool,
 }
 
 impl PhysicalRaceFinding {
@@ -3605,6 +3608,7 @@ impl PhysicalRaceFinding {
             overlap,
             reviewed_tmem_load_handle: None,
             values_differ: false,
+            prior_issued_first: false,
         }
     }
 
@@ -3617,6 +3621,13 @@ impl PhysicalRaceFinding {
     /// also when their values are not known.
     pub(crate) const fn values_differ(&self) -> bool {
         self.values_differ
+    }
+
+    /// Whether synchronization is known to put the issue of `prior` before
+    /// `current` although their proxies are not ordered; `false` also when
+    /// neither direction is known.
+    pub(crate) const fn prior_issued_first(&self) -> bool {
+        self.prior_issued_first
     }
 
     pub const fn kind(&self) -> PhysicalRaceKind {
@@ -3650,6 +3661,7 @@ impl PhysicalRaceFinding {
             overlap: span_hull(self.overlap, other.overlap),
             reviewed_tmem_load_handle: self.reviewed_tmem_load_handle,
             values_differ: self.values_differ || other.values_differ,
+            prior_issued_first: self.prior_issued_first && other.prior_issued_first,
         }
     }
 
@@ -5032,6 +5044,23 @@ impl ClockedWitness {
         }
     }
 
+    /// Whether ordinary synchronization puts this access's issue before
+    /// `current`, whatever their proxies. The lane history refines the
+    /// warp-level clock where it applies.
+    fn issued_before(
+        &self,
+        registry: &OperationRegistry,
+        current_clock: &RaceVectorClock,
+        current: &PhysicalRaceWitnessRef,
+        current_timestamp: RaceEventTimestamp,
+        current_lane_order: Option<&RaceLaneOrder<'_>>,
+    ) -> bool {
+        self.observed_by_lane(registry, current_lane_order, current.lane()) != Some(false)
+            && self
+                .timestamp
+                .ordinary_observed_by(current_timestamp, current_clock, registry)
+    }
+
     fn cross_proxy_ordered_before(
         &self,
         registry: &OperationRegistry,
@@ -6197,6 +6226,18 @@ fn physical_race_finding(
         current.materialize(registry),
         witness_overlap(registry, &prior.witness, current),
     );
+    if matches!(
+        finding.ordering_failure(),
+        PhysicalRaceOrderingFailure::MissingProxyBridge { .. }
+    ) {
+        finding.prior_issued_first = prior.issued_before(
+            registry,
+            current_clock,
+            current,
+            current_timestamp,
+            current_lane_order,
+        );
+    }
     if finding.ordering_failure() == PhysicalRaceOrderingFailure::AsyncLifetimeNotDrained {
         let prior_is_tmem_load = prior.witness.resolved_kind(registry).reads()
             && registry.is_tmem_load_register_source(prior.witness.operation(registry));
@@ -13396,6 +13437,51 @@ mod tests {
         ));
         run(Some(ProxyAsyncFenceScope::SharedCta)).unwrap();
         run(Some(ProxyAsyncFenceScope::All)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_proxy_fence_after_a_barrier_names_the_first_access() {
+        let race = |barrier: bool| {
+            let mut shadow = RaceShadow::new(2);
+            shadow
+                .check_batch(single_proxy(
+                    0,
+                    0,
+                    505,
+                    PhysicalAccessKind::Write,
+                    51,
+                    MemoryProxy::Generic,
+                    ProxyMemoryDomain::SharedCta,
+                ))
+                .unwrap();
+            if barrier {
+                let payload = shadow.barrier_release(0).unwrap();
+                shadow.barrier_acquire(1, &payload).unwrap();
+            }
+            let issue = operation(1, 0, 506, 1);
+            let token = AsyncTokenId::new(issue.id().clone(), 0);
+            let token_clock = shadow.fork_async_token(1, &token).unwrap();
+            finding(
+                shadow
+                    .check_batch_at_clock_for_async_token(
+                        &single_proxy(
+                            1,
+                            0,
+                            506,
+                            PhysicalAccessKind::Read,
+                            51,
+                            MemoryProxy::Async,
+                            ProxyMemoryDomain::SharedCta,
+                        ),
+                        &token_clock,
+                        &token,
+                    )
+                    .unwrap_err(),
+            )
+        };
+        assert!(race(true).prior_issued_first());
+        assert!(!race(false).prior_issued_first());
+        assert_eq!(race(true).ordering_failure(), race(false).ordering_failure());
     }
 
     #[test]

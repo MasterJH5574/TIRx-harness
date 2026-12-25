@@ -44,8 +44,15 @@ def test_raw_mxf8_cta2_rejects_invalid_scale_copies(fault, tmp_path):
         for name, value in arguments.items()
     }
     module = numsim.transpile(kernel, cache_dir=tmp_path)
-    with pytest.raises(NumSimExecutionError, match=diagnostic):
+    with pytest.raises(NumSimExecutionError, match=diagnostic) as stopped:
         numsim.Engine().run(module, bindings)
+    assert "numsim-facts" not in str(stopped.value)
+    finding = stopped.value.finding
+    assert finding["details"]["operation"]["source"]["source_span"] is not None
+    if fault == "conflicting_ctas":
+        subject = finding["details"]["subject"]
+        assert subject["operand"] == "B"
+        assert [cell["cta_in_cluster"] for cell in subject["cells"]] == [0, 1]
     for checker in (synccheck, racecheck):
         report = checker(kernel, bindings)
         assert report.verdict != "clean", report.to_dict()

@@ -199,6 +199,16 @@ class SourceEntry:
             result["op_name"] = self.op_name
         return result
 
+    def site(self) -> dict[str, Any]:
+        """The source of an operation as a finding's ``operation`` carries it."""
+        return {
+            "source_op_id": self.op_id,
+            "kind": self.kind,
+            **({"op_name": self.op_name} if self.op_name is not None else {}),
+            "source_text": self.text,
+            "source_span": serialize_source_span(self.span),
+        }
+
 
 __all__ = [
     "SequentialSourceSpan",

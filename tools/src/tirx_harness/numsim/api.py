@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
@@ -842,7 +843,7 @@ class Engine:
                     self._execution_policy.native_loop_reschedule_quantum,
                 )
         except Exception as error:  # PyO3 exception boundary
-            raise NumSimExecutionError(f"NumSim artifact execution failed: {error}") from error
+            raise _execution_error(module.spec, error) from error
         if not isinstance(payload, dict):
             raise NumSimExecutionError(
                 f"NumSim artifact returned {type(payload).__name__}, expected dict"
@@ -861,6 +862,34 @@ class Engine:
             diagnostics=list(payload.get("diagnostics", [])),
             stats=dict(payload.get("stats", {})),
         )
+
+
+_ERROR_FACTS = "\nnumsim-facts: "
+
+
+def _execution_error(spec: ModuleSpec, error: Exception) -> NumSimExecutionError:
+    """The error of a run that stopped, with what the engine recorded about it.
+
+    The engine appends its facts as a last line (``EngineError::text_with_facts``).
+    They leave the message here, also that of ``error``, and become the finding.
+    """
+
+    text, separator, line = str(error).rpartition(_ERROR_FACTS)
+    if not separator:
+        return NumSimExecutionError(f"NumSim artifact execution failed: {error}")
+    error.args = (text,)
+    message = f"NumSim artifact execution failed: {text}"
+    facts = json.loads(line)
+    operation = facts.get("operation")
+    if operation is not None:
+        kernel = spec.kernels[operation["kernel_index"]]
+        source = next((s for s in kernel.source_map if s.op_id == operation["source_op_id"]), None)
+        if source is not None:
+            operation["source"] = source.site()
+    kind = facts.pop("kind")
+    return NumSimExecutionError(
+        message, finding={"status": "error", "kind": kind, "message": text, "details": facts}
+    )
 
 
 def _host_abi(module: CompiledModule) -> HostAbiContract:

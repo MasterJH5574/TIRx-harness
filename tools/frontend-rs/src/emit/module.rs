@@ -1376,7 +1376,7 @@ const EXECUTE_TEMPLATE: &str = r#"fn __NUMSIM_EXECUTE_FUNCTION__(
             ))
         },
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.text_with_facts())
 }"#;
 
 const RUN_PHASE_TEMPLATE: &str = r#"    if selected_phase.is_none() || selected_phase >= Some(__NUMSIM_INDEX___usize) {
