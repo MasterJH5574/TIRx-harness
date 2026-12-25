@@ -3,8 +3,9 @@
 PTX ISA 9.5, 3.2 (Independent Thread Scheduling) gives every thread its own
 progress and names waiting "for data to be produced by another" thread as a use.
 NumSim runs a warp as one task, so a wait inside a branch also holds back the
-lanes outside it. Until it can run those lanes on, its deadlock finding must say
-which lanes wait and which are held back, and real deadlocks must stay findings.
+lanes outside it. A second build runs both sides in turns (test_lane_groups.py).
+Where it cannot, the deadlock finding must say which lanes wait and which are held
+back, and real deadlocks must stay findings.
 """
 
 from __future__ import annotations
@@ -22,6 +23,12 @@ ARRIVE_A = "T.ptx.mbarrier.arrive.shared.b64(a.ptr_to([0]))"
 ARRIVE_B = "T.ptx.mbarrier.arrive.shared.b64(b.ptr_to([0]))"
 WRITE = "slot[0] = 7"
 READ = "output[0] = slot[0]"
+# A copy into the slot whose completion and an arrival signal ``a``.
+COPY = [
+    'T.ptx["cp.async.ca.shared.global"](T.address_of(slot[0]), T.address_of(output[0]), 4)',
+    "T.ptx.cp.async_.mbarrier.arrive.shared.b64(a.ptr_to([0]))",
+    ARRIVE_A,
+]
 
 
 def _kernel(first: tuple, second: tuple, count: int = 1, later_sync: bool = False):
@@ -99,7 +106,8 @@ def test_a_real_deadlock_is_still_found(checker, first, second, count) -> None:
 def test_a_same_warp_wait_names_the_lanes_it_holds_back(later_sync) -> None:
     # The GPU finishes this kernel: thread 1 signals what thread 0 waits for. With the
     # later sync thread 1 does depend on thread 0, but only after it has signalled.
-    function = _kernel((0, [WAIT_A, READ]), (1, [WRITE, ARRIVE_A]), later_sync=later_sync)
+    # The second build leaves a branch with a cp.async whole, so the deadlock stands.
+    function = _kernel((0, [WAIT_A, READ]), (1, COPY), later_sync=later_sync)
     report = _check(synccheck, function)
     (blocked,) = (item for item in _blocked(report) if item["waiting_lanes"] == [0])
     assert blocked["held_back_lanes"] == list(range(1, 32))
