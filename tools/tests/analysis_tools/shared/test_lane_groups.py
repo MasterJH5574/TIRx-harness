@@ -92,6 +92,12 @@ FINISHES = {
     "nested": "    if tid < 2:\n"
     + _branch("tid == 0", _wait("a"), READ, indent=8)
     + _branch("tid == 1", WRITE, _arrive("a"), indent=8),
+    "private_array_in_the_waiting_branch": _branch(
+        "tid == 0", _wait("a"), "local = T.alloc_local((2,), 'int32')", "local[0] = slot[0]", "output[0] = local[0]"
+    )
+    + SIGNALLER,
+    "private_array_in_the_signalling_branch": WAITER
+    + _branch("tid == 1", "local = T.alloc_local((2,), 'int32')", "local[0] = 7", "slot[0] = local[0]", _arrive("a")),
     "two_branches_wait": WAITER
     + _branch("tid == 1", _wait("a"), "output[1] = slot[0]")
     + _branch("tid == 2", WRITE, _arrive("a")),
@@ -134,16 +140,15 @@ def test_running_in_turns_does_not_order_the_two_sides(body) -> None:
     assert "data_race" in _kinds(racecheck(_kernel(body), _inputs()))
 
 
-def test_a_copy_is_ordered_for_the_side_that_waits_for_it() -> None:
-    body = _copy_in_else((_wait("a"), READ), ())
-    assert racecheck(_kernel(body), _inputs()).verdict == "clean"
+@pytest.mark.parametrize(
+    "copier", [(), (_wait("b"), "slot[0] = 9")], ids=["ordered", "races_with_its_own_copy"]
+)
+def test_a_branch_with_an_async_copy_is_not_split(copier) -> None:
+    """The race model orders a copy's completion for the whole warp, which could hide
+    the race of the second case, so the deadlock of the first run stands."""
 
-
-def test_a_copy_is_not_ordered_for_the_side_that_does_not_wait_for_it() -> None:
-    """Lane 1 waits for warp 1 only, so its write can meet its own copy."""
-
-    body = _copy_in_else((_wait("a"),), (_wait("b"), "slot[0] = 9"))
-    assert "data_race" in _kinds(racecheck(_kernel(body), _inputs()))
+    body = _copy_in_else((_wait("a"),), copier)
+    assert _kinds(racecheck(_kernel(body), _inputs())) == {"deadlock"}
 
 
 def test_an_access_out_of_bounds_behind_the_wait_is_shown() -> None:

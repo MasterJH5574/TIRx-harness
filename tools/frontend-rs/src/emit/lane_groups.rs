@@ -18,7 +18,7 @@ use tvm_tirx::tvm_ffi::ObjectRefCore;
 
 use super::super::analyze::util::{oref, scalar_bind, unsupported, AResult, IdSet};
 use super::{abi, ControlProvenance, Emitter, RustValue, Uniformity};
-use crate::decode::{call_name, projected_buffer, tensor_decl};
+use crate::decode::{call_name, projected_buffer, tensor_decl, DECL_TENSOR};
 
 /// Whether each thread executes this instruction for itself, whatever the other
 /// lanes of its warp do. Anything not listed ends the split.
@@ -33,6 +33,8 @@ fn acts_per_thread(name: &str, family: &str) -> bool {
             name == "tirx.ptx.tcgen05_fence" || name.starts_with("tirx.ptx.tcgen05_commit")
         }
         "raw_memory" => !name.contains("ldmatrix"),
+        // The race model orders a cp.async completion for the whole warp.
+        "atomic_bulk_memory" => name != "tirx.ptx.cp_async_mbarrier_arrive",
         "raw_tcgen" => name.starts_with("tirx.cuda.tcgen05_encode_"),
         "pure_scalar" => ![
             "sync", "shfl", "shuffle", "mask", "reduce", "ballot", "timer", "iket", "clock",
@@ -43,7 +45,6 @@ fn acts_per_thread(name: &str, family: &str) -> bool {
         | "raw_tcgen_shift"
         | "raw_tcgen_copy"
         | "raw_tma"
-        | "atomic_bulk_memory"
         | "destination_passing_arithmetic"
         | "ptx_address"
         | "ptx_address_wrapper"
@@ -68,6 +69,8 @@ impl<'a> Emitter<'a> {
             };
             let known = match self.ctx.schema.registered_ops.get(&name) {
                 Some(row) => acts_per_thread(&name, row.family),
+                // A declaration runs nothing: its storage exists from the launch on.
+                None if matches!(name.as_str(), DECL_TENSOR | "tirx.alloc_tensor") => true,
                 None => projected_buffer(&node)?.is_some(),
             };
             if !known {
