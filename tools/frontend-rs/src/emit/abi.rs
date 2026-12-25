@@ -26,6 +26,11 @@ pub fn call(
     )
 }
 
+/// The start of a call whose argument is emitted line by line; the caller closes it.
+pub fn open_call(function: &str) -> String {
+    format!("v2::{function}(")
+}
+
 pub fn site_expr(expression: &str) -> String {
     format!("v2::SiteId::new({expression})")
 }

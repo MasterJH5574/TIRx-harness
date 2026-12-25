@@ -362,7 +362,10 @@ impl<'a> Emitter<'a> {
         let after_arm = if helper.is_some() { Next::Other } else { meet };
         for (side, _, arm) in sides {
             let mask = format!("{side}_mask_{suffix}");
-            self.emit_line(&format!("let {side}_lanes_{suffix} = v2::control::lane_group(async {{"));
+            self.emit_line(&format!(
+                "let {side}_lanes_{suffix} = {}async {{",
+                abi::open_call("control::lane_group")
+            ));
             self.indent += 1;
             self.emit_line(&format!("let warp = &mut {side}_warp_{suffix};"));
             self.emit_line(&format!("let mut ctx = {};", select(&format!("v2_mask({mask})"), variant)));

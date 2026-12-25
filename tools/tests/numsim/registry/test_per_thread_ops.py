@@ -6,6 +6,10 @@ what the threads of a warp run together with ``.sync`` or ``.aligned``.
 
 from __future__ import annotations
 
+import json
+
+import tvm_ffi
+
 from tirx_harness.numsim.transpiler import native_frontend
 from tirx_harness.numsim.transpiler.ptx_dialect import PTX_SCHEMA_BY_OP_NAME, ptx_collectives
 
@@ -17,7 +21,7 @@ def test_the_table_decides_for_ptx_operations() -> None:
     apart = {
         name for name in PTX_SCHEMA_BY_OP_NAME if ROWS[name]["support"] != "rejected"
     } - ptx_collectives()
-    # Per thread in PTX, but not in the model; schema.rs gives the reasons.
+    # Per thread in PTX, but not in the model; `OpRow::per_thread` gives the reasons.
     not_modeled = apart - PER_THREAD
     assert not_modeled == {"tirx.ptx.activemask"} | {
         name
@@ -64,8 +68,17 @@ def test_known_operations_are_on_the_right_side() -> None:
         assert ptx + name in ptx_collectives(), name
 
 
-def test_a_helper_named_after_a_collective_is_one() -> None:
-    """A new helper of this kind has to be added to the list in schema.rs."""
+def test_an_operation_outside_the_table_is_per_thread_only_if_its_row_says_so() -> None:
+    """Leave the table empty: nothing decides then but the rows themselves."""
+
+    schema = {**native_frontend._schema_payload(), "ptx_table_names": [], "ptx_collectives": []}
+    rows = json.loads(str(native_frontend._call("numsim_registry", tvm_ffi.convert(schema))))["ops"]
+    stated = {row["ir_name"] for row in rows if row["per_thread"]}
+    outside = PER_THREAD - set(PTX_SCHEMA_BY_OP_NAME)
+    assert outside and outside == stated
+
+
+def test_no_row_calls_a_helper_named_after_a_collective_per_thread() -> None:
 
     words = ("sync", "shfl", "shuffle", "reduce", "ballot", "mask", "mma_", "ldmatrix", "matrix")
     helpers = PER_THREAD - set(PTX_SCHEMA_BY_OP_NAME)

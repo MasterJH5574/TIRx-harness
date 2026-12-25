@@ -46,7 +46,9 @@ pin private row counts.
 **3. Bind the registry callback.** The row's `emit` field points directly to
 the family function; `family` is a documentation label. `schema.rs` rejects
 target TVM PTX names without a row; reviewed rows remain registered even when
-absent from the target table.
+absent from the target table. For an operation outside that table, add
+`.per_thread(true)` only if each thread executes it for itself; without it the
+operation counts as one of the whole warp.
 
 **4. Bind the lowering.** Implement
 `fn(&mut Emitter, &Decoded) -> AResult<Option<RustValue>>` in
