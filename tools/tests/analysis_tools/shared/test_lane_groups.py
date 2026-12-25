@@ -35,12 +35,12 @@ def _branch(condition: str, *lines: str, indent: int = 4) -> str:
     return f"{pad}if {condition}:\n" + "".join(f"{pad}    {line}\n" for line in lines)
 
 
-def _kernel(body: str, count: int = 1):
-    """Barriers ``a`` (``count`` arrivals) and ``b`` (one), shared memory, two warps."""
+def _kernel(body: str, count: int = 1, block: int = 64):
+    """Barriers ``a`` (``count`` arrivals) and ``b`` (one), shared memory, ``block`` threads."""
     return tvm_tirx.script.from_source(
         f"""@T.function
 def kernel(output: T.Tensor((4,), "int32")):
-    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block={block}))
     tid = T.cuda.warp_id() * 32 + T.cuda.lane_id()
     slot = T.alloc_shared((1,), "int32")
     big = T.alloc_shared((4,), "int32", align=16)
@@ -250,7 +250,13 @@ def test_a_real_deadlock_stays_a_finding(checker, body, count) -> None:
     report = checker(_kernel(body, count), _inputs())
     assert _kinds(report) == {"deadlock"}
     assert _stuck(report) == {"proven": True, "reason": None}
-    assert "No thread can run on" in report.format()
+    assert PROVEN_TEXT in report.format()
+
+
+PROVEN_TEXT = (
+    "In the order the simulation ran the threads, no thread can run on: each one has "
+    "ended or waits, and nothing is left that could end a wait."
+)
 
 
 def _stuck(report) -> dict:
@@ -280,7 +286,48 @@ def test_what_the_simulation_cannot_run_apart_is_not_proven_stuck(checker, body)
     assert _stuck(report)["reason"]
     text = report.format()
     assert "This does not prove that the GPU gets stuck" in text
-    assert "No thread can run on" not in text
+    assert PROVEN_TEXT not in text
+
+
+@pytest.mark.parametrize("checker", [synccheck, racecheck])
+@pytest.mark.parametrize(
+    "waiting_warp, signalling_thread, count",
+    [
+        pytest.param(1, 0, "dec.sync.aligned.u32(40)", id="dec"),
+        pytest.param(0, 33, "dec.sync.aligned.u32(40)", id="dec_swapped"),
+        pytest.param(1, 0, "inc.sync.aligned.u32(248)", id="inc"),
+    ],
+)
+def test_a_warp_at_setmaxnreg_is_never_proven_stuck(
+    checker, waiting_warp, signalling_thread, count
+) -> None:
+    """PTX: a thread waits there for its own warp only. The simulation waits for the
+    whole warpgroup, so it stops although the GPU finishes."""
+
+    body = (
+        _branch(f"T.cuda.warp_id() == {waiting_warp}", _wait("a"))
+        + f"    T.ptx.setmaxnreg.{count}\n"
+        + _branch(f"tid == {signalling_thread}", _arrive("a"))
+    )
+    report = checker(_kernel(body, block=128), _inputs())
+    assert _stuck(report)["proven"] is False
+    assert "is in setmaxnreg" in _stuck(report)["reason"]
+    assert PROVEN_TEXT not in report.format()
+
+
+def test_lanes_that_wait_for_another_barrier_are_not_called_free() -> None:
+    """One instruction, one barrier for each half of the warp; nobody signals."""
+
+    init = [f"T.ptx.mbarrier.init.shared.b64(pair.ptr_to([{at}]), 1)" for at in range(2)]
+    body = (
+        '    pair = T.alloc_shared((2,), "uint64")\n'
+        + _branch("tid == 0", *init)
+        + SYNC
+        + _branch("tid < 32", "T.cuda.mbarrier_wait(pair.ptr_to([tid & 1]), 0)")
+    )
+    text = racecheck(_kernel(body), _inputs()).format()
+    assert "at a wait that is not theirs" in text
+    assert "do not wait themselves" not in text
 
 
 def test_the_text_names_every_group_of_lanes_and_its_wait() -> None:

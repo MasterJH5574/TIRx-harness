@@ -4,10 +4,15 @@
 //! that PTX lets run apart (PTX ISA, 3.2 Independent Thread Scheduling), and it
 //! does not model every way in which a wait can end. So "stuck" is proven only if
 //! nothing is left that could act. Every lane of every warp that has not ended
-//! either waits in an instruction that only another thread can release, or stands
-//! before an instruction that all lanes of its warp run together while one of them
-//! waits like that; no asynchronous work is pending, and the whole launch ran.
-//! The proof is about the order in which the simulation ran the threads.
+//! either is in one of the few waits listed in [`unproven_reason`], whose end the
+//! simulation models exactly, or stands before an instruction that all lanes of its
+//! warp run together while one of them waits like that; no asynchronous work is
+//! pending, and the whole launch ran.
+//!
+//! The proof holds in the order in which the simulation ran the threads, not in
+//! every order. An mbarrier wait names only the parity of its phase, so a thread
+//! that comes late, after the phase has passed twice, waits in one order and passes
+//! in another. "Proven" therefore does not say that the GPU cannot finish.
 
 use crate::{AwaitedOperation, BlockedOperation, WarpMask};
 
@@ -36,13 +41,13 @@ pub(crate) fn unproven_reason(
         let (mut accounted, mut launched) = (WarpMask::EMPTY, None);
         for wait in blocked.iter().filter(|wait| wait.warp_id == warp_id) {
             let awaited = wait.awaited_operation();
+            // Only waits listed here count as a proof; every other one is the last arm.
             let counts_threads = match awaited {
                 AwaitedOperation::PhysicalMbarrierTryWait | AwaitedOperation::LaneGroupKernelEnd => {
                     false
                 }
                 AwaitedOperation::NamedBarrierSync
                 | AwaitedOperation::ClusterBarrierWait
-                | AwaitedOperation::Setmaxnreg
                 | AwaitedOperation::LaneGroupAllLanes(_) => true,
                 AwaitedOperation::LaneGroupJoin => {
                     return Some(format!(
@@ -50,19 +55,10 @@ pub(crate) fn unproven_reason(
                          all lanes together, and the GPU may run them on"
                     ));
                 }
-                AwaitedOperation::SetmaxnregPool
-                | AwaitedOperation::CollectivePublish
-                | AwaitedOperation::CpAsyncWaitGroup
-                | AwaitedOperation::CpAsyncWaitGroupRead
-                | AwaitedOperation::BulkWaitGroup
-                | AwaitedOperation::BulkWaitGroupRead
-                | AwaitedOperation::BulkWaitGroupProxyAsync
-                | AwaitedOperation::AtomicLinearization
-                | AwaitedOperation::SemanticProgress
-                | AwaitedOperation::DeclaredWordWait => {
+                _ => {
                     return Some(format!(
-                        "warp {warp_id} is in {awaited}, which more than the signal of another \
-                         thread can end"
+                        "warp {warp_id} is in {awaited}, and the simulation does not model \
+                         exactly when the GPU passes it"
                     ));
                 }
             };
@@ -77,12 +73,8 @@ pub(crate) fn unproven_reason(
                     accounted = accounted.union(lanes.waiting());
                     launched = Some(lanes.launched());
                 }
-                // These two need the whole warp; the engine rejects a part of it.
-                None if matches!(
-                    awaited,
-                    AwaitedOperation::ClusterBarrierWait | AwaitedOperation::Setmaxnreg
-                ) =>
-                {
+                // This one needs the whole warp; the engine rejects a part of it.
+                None if awaited == AwaitedOperation::ClusterBarrierWait => {
                     accounted = WarpMask::FULL;
                 }
                 None => {}
@@ -93,8 +85,8 @@ pub(crate) fn unproven_reason(
         }
         if launched.is_some_and(|launched| !launched.difference(accounted).is_empty()) {
             return Some(format!(
-                "the simulation holds lanes of warp {warp_id} back that do not wait themselves, \
-                 and the GPU may run them on"
+                "the simulation stops lanes of warp {warp_id} at a wait that is not theirs, and \
+                 does not know whether the GPU runs them on"
             ));
         }
     }
@@ -170,7 +162,7 @@ mod tests {
         let proven = StoppedLaunch::default();
         let cases = [
             (vec![], proven, ""),
-            (vec![wait(0, PhysicalMbarrierTryWait, Some(1))], proven, "do not wait themselves"),
+            (vec![wait(0, PhysicalMbarrierTryWait, Some(1))], proven, "a wait that is not theirs"),
             (
                 vec![
                     wait(0, PhysicalMbarrierTryWait, Some(1)),
@@ -181,6 +173,8 @@ mod tests {
             ),
             (vec![wait(0, SemanticProgress, None)], proven, "engine.semantic_progress"),
             (vec![wait(0, BulkWaitGroup, None)], proven, "wait_group"),
+            // PTX: a thread waits there only for its own warp, the simulation for four.
+            (vec![stuck(), wait(1, Setmaxnreg, None)], proven, "is in setmaxnreg, and"),
             (vec![stuck(), wait(0, CollectivePublish, None)], proven, "collective.publish"),
             (
                 vec![

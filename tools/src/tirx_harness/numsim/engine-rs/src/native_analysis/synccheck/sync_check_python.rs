@@ -1776,7 +1776,8 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
         engine_error_to_py(py, error)?
     };
 
-    // Recorded only: neither the verdict nor the kind of the finding uses it.
+    // Proven in the order the simulator took, see `stuck.rs`; another order may finish.
+    // Neither the verdict nor the kind of the finding uses it.
     let stuck = PyDict::new(py);
     stuck.set_item("proven", unproven.is_none())?;
     stuck.set_item("reason", unproven)?;
