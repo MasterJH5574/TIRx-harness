@@ -140,3 +140,58 @@ output[32 + lane] = high[lane]
     result = Engine().run(transpile(function, cache_dir=tmp_path), _inputs(), outputs=("output",))
     np.testing.assert_array_equal(result.outputs["output"], _inputs()["source"])
     _assert_only_the_alias_advisory(racecheck(function, _inputs()))
+
+
+def test_a_view_declared_in_a_branch_keeps_its_offset(tmp_path) -> None:
+    function = _kernel(
+        f"""
+low = {_half("0")}
+low[lane] = T.float32(0)
+T.cuda.cta_sync()
+if lane < 16:
+    c = {_half("stage[0] * 128").replace(chr(10), chr(10) + "    ")}
+    stage[0] = 1 - stage[0]
+    c[lane] = source[lane]
+T.cuda.cta_sync()
+output[lane] = low[lane]
+"""
+    )
+    result = Engine().run(transpile(function, cache_dir=tmp_path), _inputs(), outputs=("output",))
+    np.testing.assert_array_equal(result.outputs["output"][:16], _inputs()["source"][:16])
+    np.testing.assert_array_equal(result.outputs["output"][16:32], np.zeros(16))
+    _assert_only_the_alias_advisory(racecheck(function, _inputs()))
+
+
+def test_a_narrow_offset_is_computed_as_an_int(tmp_path) -> None:
+    # 2 * 64 is 128 in C and -128 in int8.
+    function = _kernel(
+        f"""
+high = {_half("128")}
+small = T.alloc_local((1,), "int8")
+small[0] = T.int8(2)
+c = {_half("small[0] * 64")}
+small[0] = T.int8(0)
+c[lane] = source[lane]
+T.cuda.cta_sync()
+output[lane] = high[lane]
+"""
+    )
+    result = Engine().run(transpile(function, cache_dir=tmp_path), _inputs(), outputs=("output",))
+    np.testing.assert_array_equal(result.outputs["output"][:32], _inputs()["source"][:32])
+
+
+def test_a_loaded_offset_adds_to_a_fixed_one(tmp_path) -> None:
+    function = _kernel(
+        f"""
+upper = {_half("64", count=48)}
+stage[0] = 1
+c = {_half("stage[0] * 64", parent="upper")}
+stage[0] = 0
+high = {_half("128")}
+c[lane] = source[lane]
+T.cuda.cta_sync()
+output[lane] = high[lane]
+"""
+    )
+    result = Engine().run(transpile(function, cache_dir=tmp_path), _inputs(), outputs=("output",))
+    np.testing.assert_array_equal(result.outputs["output"][:32], _inputs()["source"][:32])

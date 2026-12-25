@@ -10,8 +10,8 @@ use tvm_tirx::tvm_ffi::ObjectRefCore;
 
 
 use super::util::{
-    as_buffer, buffer_name, buffer_ref, dtype_text, ffi_text, oref, prim_type, same, unsupported,
-    AResult, IdMap, PrimExprExt,
+    as_buffer, buffer_name, buffer_ref, ffi_text, oref, prim_type, same, unsupported, AResult,
+    IdMap,
 };
 
 /// Name of the op called by a `Call` node, if the callee is an `Op`.
@@ -39,6 +39,7 @@ pub struct BufferBindings {
 pub struct LoadedOffset {
     /// Position among the byte offsets of the declared data.
     position: usize,
+    /// An `int64`, as pointer arithmetic uses it.
     pub variable: Var,
     pub value: Expr,
 }
@@ -55,10 +56,9 @@ impl LoadedOffset {
                 .any(|node| node.downcast_ref::<TensorLoadObj>().is_some());
             if loads {
                 let name = format!("{}_start", buffer_name(tensor));
-                let ty = prim_type(&dtype_text(value.dtype()))?;
                 loaded.push(Self {
                     position,
-                    variable: Var::new(&name, ty, UNKNOWN_LOC),
+                    variable: Var::new(&name, prim_type("int64")?, UNKNOWN_LOC),
                     value,
                 });
             }

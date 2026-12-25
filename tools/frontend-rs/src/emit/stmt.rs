@@ -1064,7 +1064,9 @@ impl<'a> Emitter<'a> {
     /// Evaluate the offsets of `view` that load from memory, once.
     fn bind_loaded_offsets(&mut self, view: &Var) -> AResult<()> {
         for loaded in self.buffer_bindings.loaded_offsets(view).to_vec() {
-            let value = self.emit_expr(&oref(loaded.value))?;
+            // C arithmetic: an 8- or 16-bit product is an `int`, as in CUDA code.
+            let value = self.emit_c_expr(&oref(loaded.value))?;
+            let value = self.as_i64(value)?;
             let mut value = self.materialize(value, "view_offset")?;
             if !is_rust_identifier(&value.code) {
                 let binding = self.temp("view_offset");
