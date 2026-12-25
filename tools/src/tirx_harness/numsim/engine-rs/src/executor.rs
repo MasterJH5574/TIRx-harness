@@ -1974,6 +1974,7 @@ impl WorkerPool {
                             format!("failed to spawn worker thread: {error}"),
                         );
                         control.fail_worker(worker_id, error.clone());
+                        pending_clusters.close(); // or the workers wait for more clusters for ever
                         for worker in workers {
                             let _ = worker.thread.join();
                         }
