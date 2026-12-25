@@ -624,7 +624,7 @@ def test_real_native_deadlock_report_names_the_blocked_kernel_statement(tmp_path
     assert [finding.kind for finding in report.findings] == ["deadlock"]
     rendered = report.format()
     assert "execution cannot make progress; blocked warps 0" in rendered
-    assert "Blocked warps 0: await mbarrier.try_wait; phase 0" in rendered
+    assert "Blocked warps 0, lanes 0: await mbarrier.try_wait; phase 0" in rendered
     assert "TIRx: T.cuda.mbarrier_wait(T.address_of(barriers[0]), 0)" in rendered
     wait_line = next(
         line_number
