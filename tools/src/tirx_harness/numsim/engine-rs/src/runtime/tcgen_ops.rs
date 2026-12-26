@@ -92,7 +92,6 @@ fn zero_column_mask_shift_contract() {
     );
 }
 
-use crate::executor::{ErrorSubject, TmemByte};
 #[cfg(feature = "python")]
 use crate::numpy_backend::{matmul_f32_abt, F32Matrix};
 use crate::profile::{ProfileKind, ProfileTimer};
@@ -1999,6 +1998,22 @@ struct RawTcgenMxf4InstructionDescriptor {
     block_elements: usize,
 }
 
+impl RawTcgenMxf4InstructionDescriptor {
+    fn scales(
+        self,
+        cta_group: usize,
+        sfa_address: u32,
+        sfb_address: u32,
+    ) -> (RawTcgenScales, RawTcgenScales) {
+        RawTcgenScales::of_mma(
+            (self.m, self.n, cta_group),
+            self.k / self.block_elements,
+            (sfa_address, self.sfa_id, self.sfa_lanes),
+            (sfb_address, self.sfb_id, 32),
+        )
+    }
+}
+
 #[cfg(test)]
 fn decode_raw_tcgen_mxf4_instruction_descriptor(
     descriptor: u32,
@@ -2097,9 +2112,11 @@ fn decode_raw_tcgen_mxf4_instruction_descriptor_for_cta_group(
         .ok_or_else(|| EngineError::message(format!("{label} N overflow")))?;
     let expected_m = 128 * cta_group;
     let n_granularity = 8 * cta_group;
-    if m != expected_m || !(n_granularity..=256).contains(&n) || n % n_granularity != 0 {
+    // PTX MMA shape table: a pair may also compute M=128 when K=64.
+    let valid_m = m == expected_m || (cta_group == 2 && m == 128 && k == 64);
+    if !valid_m || !(n_granularity..=256).contains(&n) || n % n_granularity != 0 {
         return Err(EngineError::message(format!(
-            "{label} tcgen05.mma cta_group={cta_group} requires M={expected_m} and N in {n_granularity}..=256 by {n_granularity}, got M={m}, N={n}"
+            "{label} tcgen05.mma cta_group={cta_group} requires M={expected_m} (also M=128 for CTA2 K=64) and N in {n_granularity}..=256 by {n_granularity}, got M={m}, N={n}"
         )));
     }
     let sfa_id = usize::try_from((descriptor >> 29) & 0x3)
@@ -2275,432 +2292,351 @@ fn raw_tcgen05_scale_columns(
     Ok(last_address as usize + rows.div_ceil(lanes_per_column))
 }
 
-/// SM100 block scales repeat across 32-lane TMEM partitions. M128 CTA2
-/// splits SFB's N dimension between the lower and upper pair of partitions.
-/// See CUTLASS tmem_sf_frg (ScaleFactorDuplicated4by1 / Duplicated2by2).
+/// The tensor-memory cells that hold the block scales of one MMA operand.
+///
+/// `cells` is the one place that says which of them an accumulator reads. An
+/// accumulator uses only the scales in the 32 lanes that it lies in itself:
+/// lanes 32p..32p+31 need every scale that their own accumulators use, and
+/// nothing reads the other cells. Measured on a B200 for `mxf8f6f4` with one
+/// and `mxf4nvf4` with four scales per row, by one CTA (M=128, N=128) and by a
+/// pair (M=256 N=128 and M=128 N=256). The other scale formats and counts,
+/// larger N, sparse A, A in tensor memory and the 128-lane SFA layout of SM107
+/// follow the same rule without a measurement.
 #[derive(Clone, Copy)]
-enum RawTcgenScaleLayout {
-    Replicated,
-    SplitB { rows_per_half: usize },
-}
-
-impl RawTcgenScaleLayout {
-    fn replicas(self) -> usize {
-        match self {
-            Self::Replicated => 4,
-            Self::SplitB { .. } => 2,
-        }
-    }
-
-    fn location(
-        self,
-        address: u32,
-        row: usize,
-        replica: usize,
-    ) -> Result<(usize, usize), EngineError> {
-        let (base_lane, base_column) = raw_tcgen05_block_scale_address(address)?;
-        let (partition, row) = match self {
-            Self::Replicated => (replica, row),
-            Self::SplitB { rows_per_half } => {
-                (2 * (row / rows_per_half) + replica, row % rows_per_half)
-            }
-        };
-        let lane = base_lane + partition * 32 + row % 32;
-        let column = base_column + row / 32;
-        if lane >= 128 || column > 0xffff {
-            return Err(EngineError::refused(
-                crate::ErrorType::OutsideTmem,
-                "raw TCGEN scale replica is outside TMEM",
-            ));
-        }
-        Ok((lane, column))
-    }
-}
-
-fn raw_tcgen05_mxf8_scale_layout(
-    m: usize,
-    n: usize,
-    cta_group: usize,
-    is_b: bool,
-) -> RawTcgenScaleLayout {
-    if is_b && cta_group == 2 && m == 128 {
-        RawTcgenScaleLayout::SplitB {
-            rows_per_half: n / 2,
-        }
-    } else {
-        RawTcgenScaleLayout::Replicated
-    }
-}
-
-/// Read every required copy before selecting the common scale value. Missing
-/// or contradictory copies have no valid block-scaled matrix semantics.
-#[allow(clippy::too_many_arguments)]
-fn raw_tcgen05_mxf8_scale_values(
-    physical: &PhysicalMemory,
-    view: &TmemView,
+struct RawTcgenScales {
     address: u32,
     scale_id: usize,
+    /// Scales per row, one for each block of K.
+    count: usize,
+    /// Rows of the operand that one accumulator lane can use: the CTA's rows
+    /// of A, or the columns of D that a lane holds.
     rows: usize,
-    layout: RawTcgenScaleLayout,
-    operand: &'static str,
-    cta_in_cluster: usize,
-) -> Result<Vec<f32>, EngineError> {
-    if scale_id >= 4 {
-        return Err(EngineError::refused(
-            crate::ErrorType::OutsideTmem,
-            "raw TCGEN scale byte is outside TMEM",
-        ));
+    is_b: bool,
+    lanes_per_column: usize,
+}
+
+/// Accumulator lanes that read one common set of scale cells.
+const SCALE_LANES: usize = 32;
+/// Sets of accumulator lanes in one CTA.
+const SCALE_PARTITIONS: usize = 128 / SCALE_LANES;
+
+impl RawTcgenScales {
+    /// The scales of A and of B for one instruction. Each operand is the
+    /// address, the scale ID and the lanes per tensor-memory column.
+    fn of_mma(
+        (m, n, cta_group): (usize, usize, usize),
+        count: usize,
+        a: (u32, usize, usize),
+        b: (u32, usize, usize),
+    ) -> (Self, Self) {
+        let rows = m / cta_group;
+        // A CTA with 64 rows of D holds the two halves of N in lanes 0..63
+        // and 64..127.
+        let banks = 128 / rows;
+        let scales = |(address, scale_id, lanes_per_column), rows, is_b| Self {
+            address,
+            scale_id,
+            count,
+            rows,
+            is_b,
+            lanes_per_column,
+        };
+        (scales(a, rows, false), scales(b, n / banks, true))
     }
-    let mut locations = Vec::with_capacity(rows * layout.replicas());
-    let mut lane_end = 0;
-    let mut column_end = 0;
-    for row in 0..rows {
-        for replica in 0..layout.replicas() {
-            let location = layout.location(address, row, replica)?;
-            lane_end = lane_end.max(location.0 + 1);
-            column_end = column_end.max(location.1 + 1);
-            locations.push(location);
-        }
-    }
-    physical
-        .tmem()
-        .validate_cell_rectangle(view, lane_end, column_end)?;
-    physical.tmem().with_read_session(view, |session| {
-        let reviewed = session.records_uninitialized_read_reviews();
-        if !reviewed && !session.all_bytes_initialized() {
-            for &(lane, column) in &locations {
-                session.validate_initialized_cell_bytes_prevalidated(lane, column, scale_id, 1)?;
+
+    /// `(lane, column, byte)` of every scale that the accumulators of one CTA
+    /// read, by accumulator partition, then row, then block of K.
+    fn cells(self) -> Result<Vec<(usize, usize, usize)>, EngineError> {
+        let mut cells = Vec::with_capacity(SCALE_PARTITIONS * self.rows * self.count);
+        for partition in 0..SCALE_PARTITIONS {
+            // One lane holds one row of A, but every column of its D.
+            let rows = if self.is_b {
+                0..self.rows
+            } else {
+                let first = partition * SCALE_LANES % self.rows;
+                first..first + SCALE_LANES
+            };
+            for row in rows {
+                for index in 0..self.count {
+                    let (address, byte) = raw_tcgen05_scale_chunk(
+                        self.address,
+                        self.scale_id,
+                        index,
+                        self.rows,
+                        self.lanes_per_column,
+                    )?;
+                    let (base_lane, base_column) = raw_tcgen05_block_scale_address(address)?;
+                    let lane = base_lane + partition * SCALE_LANES + row % SCALE_LANES;
+                    if lane >= 128 {
+                        return Err(EngineError::refused(
+                            crate::ErrorType::OutsideTmem,
+                            format!(
+                                "raw TCGEN scale location lane={lane}, byte={byte} is outside TMEM"
+                            ),
+                        ));
+                    }
+                    cells.push((lane, base_column + row / self.lanes_per_column, byte));
+                }
             }
         }
-        let mut values = Vec::with_capacity(rows);
-        for (index, copies) in locations.chunks_exact(layout.replicas()).enumerate() {
-            let mut common: Option<TmemByte> = None;
-            for &(lane, column) in copies {
-                let mut bits = [0_u8; 1];
-                if reviewed {
-                    session.read_reviewed_cell_bytes_into_prevalidated(
-                        lane, column, scale_id, &mut bits,
-                    );
-                } else {
-                    session.read_initialized_cell_bytes_into_prevalidated(
-                        lane, column, scale_id, &mut bits,
-                    );
+        Ok(cells)
+    }
+
+    /// Decode the scales of every CTA of the instruction, in the order of `cells`.
+    #[allow(clippy::too_many_arguments)]
+    fn read(
+        self,
+        physical: &PhysicalMemory,
+        context: &WarpContext,
+        lifecycle: &TcgenLifecycleHub,
+        access_mode: TmemAccessMode,
+        anchor: &RuntimeBuffer,
+        cta_group: usize,
+        decode: RawTcgenScaleDecoder,
+    ) -> Result<Vec<f32>, EngineError> {
+        let cells = self.cells()?;
+        let (_, column) = raw_tcgen05_block_scale_address(self.address)?;
+        let columns =
+            raw_tcgen05_scale_columns(self.rows, self.scale_id, self.count, self.lanes_per_column)?;
+        let first_cta = context.cta_id_in_cluster() & !(cta_group - 1);
+        let mut values = Vec::with_capacity(cta_group * cells.len());
+        for cta in first_cta..first_cta + cta_group {
+            validate_raw_tcgen05_tmem_columns(
+                lifecycle,
+                access_mode,
+                context,
+                cta,
+                column,
+                columns,
+            )?;
+            let view = raw_tcgen05_tmem_view(physical, context, anchor, cta)?;
+            physical
+                .tmem()
+                .validate_cell_rectangle(&view, 128, column + columns)?;
+            physical.tmem().with_read_session(&view, |session| {
+                let reviewed = session.records_uninitialized_read_reviews();
+                if !reviewed && !session.all_bytes_initialized() {
+                    for &(lane, column, byte) in &cells {
+                        session
+                            .validate_initialized_cell_bytes_prevalidated(lane, column, byte, 1)?;
+                    }
                 }
-                let copy = TmemByte {
-                    cta_in_cluster,
-                    lane,
-                    column,
-                    byte: scale_id,
-                    value: Some(bits[0]),
-                };
-                if let Some(first) = common.filter(|first| first.value != copy.value) {
-                    return Err(EngineError::refused(
-                        crate::ErrorType::ScaleCopiesDiffer,
-                        "the tensor-memory copies of one block scale hold different values",
-                    )
-                    .with_subject(ErrorSubject {
-                        operand: Some(operand.into()),
-                        index: Some(index),
-                        cells: vec![first, copy],
-                    }));
+                for &(lane, column, byte) in &cells {
+                    let mut bits = [0_u8; 1];
+                    if reviewed {
+                        session.read_reviewed_cell_bytes_into_prevalidated(
+                            lane, column, byte, &mut bits,
+                        );
+                    } else {
+                        session.read_initialized_cell_bytes_into_prevalidated(
+                            lane, column, byte, &mut bits,
+                        );
+                    }
+                    values.push(decode(bits[0])?);
                 }
-                common = Some(copy);
-            }
-            values.push(raw_tcgen05_decode_ue8m0_scale(
-                common
-                    .and_then(|copy| copy.value)
-                    .expect("scale has replicas"),
-            )?);
+                Ok::<(), EngineError>(())
+            })??;
         }
         Ok(values)
-    })?
-}
-
-/// One block-scale factor: its TMEM byte and the format-exact decode.
-///
-/// `.scale_vec_size` changes only how many bytes of the 32-bit word one
-/// instruction consumes, so `vector_index` walks the same `scale_id`-relative
-/// byte run for every spelling -- see the PTX ISA scale-factor A/B ID layout
-/// sections (`#tcgen05-mma-scale-factor-a`).
-#[allow(clippy::too_many_arguments)]
-fn raw_tcgen05_read_block_scale(
-    physical: &PhysicalMemory,
-    view: &TmemView,
-    address: u32,
-    scale_id: usize,
-    matrix_row: usize,
-    vector_index: usize,
-    decode: RawTcgenScaleDecoder,
-    matrix_rows: usize,
-    lanes_per_column: usize,
-) -> Result<f32, EngineError> {
-    let (address, byte_in_cell) = raw_tcgen05_scale_chunk(
-        address,
-        scale_id,
-        vector_index,
-        matrix_rows,
-        lanes_per_column,
-    )?;
-    let (base_lane, base_col) = raw_tcgen05_block_scale_address(address)?;
-    let lane = base_lane
-        .checked_add(matrix_row % lanes_per_column)
-        .ok_or_else(|| EngineError::message("raw TCGEN scale lane overflow"))?;
-    let column = base_col
-        .checked_add(matrix_row / lanes_per_column)
-        .ok_or_else(|| EngineError::message("raw TCGEN scale column overflow"))?;
-    if lane >= 128 || byte_in_cell >= 4 {
-        return Err(EngineError::refused(
-            crate::ErrorType::OutsideTmem,
-            format!("raw TCGEN scale location lane={lane}, byte={byte_in_cell} is outside TMEM"),
-        ));
     }
-    let mut bytes = [0_u8; 1];
-    physical
-        .tmem()
-        .read_cell_bytes_into(view, lane, column, byte_in_cell, &mut bytes)?;
-    decode(bytes[0])
+
+    /// The same cells as reads of whole byte runs, for the race and
+    /// initialization checks.
+    fn accesses(
+        self,
+        context: &WarpContext,
+        cta_group: usize,
+        issuing_lane: usize,
+    ) -> Result<Vec<RawTcgenTmemAccess>, EngineError> {
+        let cells = self.cells()?;
+        let first_cta = context.cta_id_in_cluster() & !(cta_group - 1);
+        let mut accesses = Vec::with_capacity(cta_group * cells.len());
+        for cta in first_cta..first_cta + cta_group {
+            for scales in cells.chunks_exact(self.count) {
+                for run in scales.chunk_by(|left, right| left.1 == right.1) {
+                    let (lane, column, byte) = run[0];
+                    accesses.push((
+                        issuing_lane,
+                        issuing_lane,
+                        Some(cta),
+                        lane as i64,
+                        byte as i64,
+                        column as i64,
+                        run.len(),
+                    ));
+                }
+            }
+        }
+        Ok(accesses)
+    }
 }
 
+/// Multiply one row of an operand by its scales, one for each block of K.
+fn raw_tcgen05_scale_row(values: &mut [f32], scales: &[f32], negate: bool) {
+    let block = values.len() / scales.len();
+    for (values, &scale) in values.chunks_exact_mut(block).zip(scales) {
+        for value in values {
+            *value *= scale;
+            if negate {
+                *value = -*value;
+            }
+        }
+    }
+}
+
+/// Scale A, given as M rows that all banks of accumulators share or as M rows
+/// for each bank, into M rows for each bank. A row uses the scales that its
+/// accumulator lane reads.
+fn raw_tcgen05_scaled_a(
+    mut values: Vec<f32>,
+    scales: &[f32],
+    negate: bool,
+    m: usize,
+    k: usize,
+    cta_group: usize,
+) -> Vec<f32> {
+    let rows = m / cta_group;
+    let banks = 128 / rows;
+    if values.len() < banks * m * k {
+        values = values.repeat(banks);
+    }
+    let count = scales.len() / (cta_group * 128);
+    for (index, values) in values.chunks_exact_mut(k).enumerate() {
+        let (bank, row) = (index / m, index % m);
+        let lane = row / rows * 128 + bank * rows + row % rows;
+        raw_tcgen05_scale_row(values, &scales[lane * count..][..count], negate);
+    }
+    values
+}
+
+/// Scale rows of B with the scales that one accumulator partition reads.
+fn raw_tcgen05_scaled_b(values: &[f32], scales: &[f32], negate: bool, k: usize) -> Vec<f32> {
+    let mut values = values.to_vec();
+    let count = scales.len() * k / values.len();
+    for (values, scales) in values.chunks_exact_mut(k).zip(scales.chunks_exact(count)) {
+        raw_tcgen05_scale_row(values, scales, negate);
+    }
+    values
+}
+
+/// `D + A * B^T` for scaled A (M rows for each bank) and unscaled B, with the
+/// scales of B that each accumulator partition reads. Partitions that read
+/// equal scales share one product.
 #[allow(clippy::too_many_arguments)]
+fn raw_tcgen05_block_scaled_abt(
+    m: usize,
+    n: usize,
+    k: usize,
+    a_values: &[f32],
+    b_values: &[f32],
+    b_scales: &[f32],
+    negate_b: bool,
+    input_d: Option<(&[f32], f32)>,
+    cta_group: usize,
+) -> Result<Vec<f32>, EngineError> {
+    let banks = 128 * cta_group / m;
+    let columns = n / banks;
+    let bank_partitions = SCALE_PARTITIONS / banks;
+    let partition_scales = b_scales.len() / (cta_group * SCALE_PARTITIONS);
+    let mut output = Vec::new();
+    for bank in 0..banks {
+        let b_bank = &b_values[bank * columns * k..][..columns * k];
+        // The partitions of this bank, each with the next 32 rows of D.
+        let scales = (0..cta_group * bank_partitions)
+            .map(|index| {
+                let partition = index / bank_partitions * SCALE_PARTITIONS
+                    + bank * bank_partitions
+                    + index % bank_partitions;
+                &b_scales[partition * partition_scales..][..partition_scales]
+            })
+            .collect::<Vec<_>>();
+        let mut first_row = 0;
+        for equal in scales.chunk_by(|left, right| {
+            left.iter()
+                .zip(*right)
+                .all(|(left, right)| left.to_bits() == right.to_bits())
+        }) {
+            let rows = first_row..first_row + equal.len() * SCALE_LANES;
+            first_row = rows.end;
+            let b_scaled = raw_tcgen05_scaled_b(b_bank, equal[0], negate_b, k);
+            let bank_d = input_d.filter(|_| banks > 1).map(|(values, _)| {
+                let mut selected = Vec::with_capacity(rows.len() * columns);
+                for row in rows.clone() {
+                    selected.extend_from_slice(&values[row * n + bank * columns..][..columns]);
+                }
+                selected
+            });
+            let product = mma_f32_abt_increasing_k(
+                rows.len(),
+                columns,
+                k,
+                &a_values[(bank * m + rows.start) * k..(bank * m + rows.end) * k],
+                &b_scaled,
+                input_d.map(|(values, scale)| {
+                    let values = bank_d
+                        .as_deref()
+                        .unwrap_or_else(|| &values[rows.start * n..rows.end * n]);
+                    (values, scale)
+                }),
+            )?;
+            if product.len() == m * n {
+                return Ok(product);
+            }
+            output.resize(m * n, 0.0);
+            for (row, values) in rows.zip(product.chunks_exact(columns)) {
+                output[row * n + bank * columns..][..columns].copy_from_slice(values);
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// Decode the packed FP4 rows that each CTA of the instruction holds in its
+/// shared memory.
 fn raw_tcgen05_gather_mxf4_matrix(
     physical: &PhysicalMemory,
     context: &WarpContext,
     source: &RuntimeBuffer,
     descriptor: RawTcgenMatrixDescriptor,
-    rows: usize,
-    scale_view: &TmemView,
-    scale_address: u32,
-    scale_id: usize,
-    scale: RawTcgenMxf4ScaleSpelling,
-    negate: bool,
-    _issuing_lane: usize,
+    rows_per_cta: usize,
     k: usize,
-    block_elements: usize,
-    lanes_per_column: usize,
+    cta_group: usize,
 ) -> Result<Vec<f32>, EngineError> {
-    // The decoded spelling determines how many nibbles each scale covers.
-    let atom_bytes = block_elements / 2;
-    let mut values = Vec::with_capacity(
-        rows.checked_mul(k)
-            .ok_or_else(|| EngineError::message("raw mxf4 gather shape overflow"))?,
-    );
-    let mut source_view = None;
-    for row in 0..rows {
-        let scales = (0..(k / (2 * atom_bytes)))
-            .map(|vector_index| {
-                raw_tcgen05_read_block_scale(
-                    physical,
-                    scale_view,
-                    scale_address,
-                    scale_id,
-                    row,
-                    vector_index,
-                    scale.decoder(),
-                    rows,
-                    lanes_per_column,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if source_view.is_none() {
-            source_view = Some(raw_tcgen05_shared_view_at_cta(
-                physical,
-                context,
-                source,
-                context.cta_id_in_cluster(),
-            )?);
-        }
-        let source_view = source_view
-            .as_ref()
-            .expect("raw mxf4 rows are non-empty after scale reads");
-        for (atom_index, scale_value) in scales.into_iter().enumerate() {
-            let mut sub = 0;
-            while sub < atom_bytes {
-                let column = atom_index * atom_bytes + sub;
-                let chunk_bytes = (atom_bytes - sub)
-                    .min(16)
+    let first_cta = context.cta_id_in_cluster() & !(cta_group - 1);
+    let mut values = Vec::with_capacity(cta_group * rows_per_cta * k);
+    for cta in first_cta..first_cta + cta_group {
+        let view = raw_tcgen05_shared_view_at_cta(physical, context, source, cta)?;
+        for row in 0..rows_per_cta {
+            let mut column = 0;
+            while column < k / 2 {
+                let chunk_bytes = (k / 2 - column)
+                    .min(16 - column % 16)
                     .min(descriptor.swizzle_atom_bytes - column % descriptor.swizzle_atom_bytes);
-
-                let source_offset = raw_tcgen05_shared_byte_offset(
-                    source,
-                    descriptor,
-                    row,
-                    atom_index * atom_bytes + sub,
-                    chunk_bytes,
-                )?;
+                let source_offset =
+                    raw_tcgen05_shared_byte_offset(source, descriptor, row, column, chunk_bytes)?;
                 let mut packed_storage = [0_u8; 16];
                 let packed_bytes = &mut packed_storage[..chunk_bytes];
                 physical
                     .shared()
-                    .read_bytes_into(source_view, source_offset, packed_bytes)?;
+                    .read_bytes_into(&view, source_offset, packed_bytes)?;
                 for &packed in packed_bytes.iter() {
-                    for nibble_index in 0..2 {
-                        let bits = if nibble_index == 0 {
-                            packed & 0xf
-                        } else {
-                            packed >> 4
-                        };
-                        let mut value = float4_e2m1fn_bits_to_f32(bits) * scale_value;
-                        if negate {
-                            value = -value;
-                        }
-                        values.push(value);
-                    }
+                    values.push(float4_e2m1fn_bits_to_f32(packed & 0xf));
+                    values.push(float4_e2m1fn_bits_to_f32(packed >> 4));
                 }
-                sub += chunk_bytes;
+                column += chunk_bytes;
             }
         }
     }
     Ok(values)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn raw_tcgen05_gather_mxf4_cta2_matrix(
-    physical: &PhysicalMemory,
-    context: &WarpContext,
-    lifecycle: &TcgenLifecycleHub,
-    access_mode: TmemAccessMode,
-    anchor: &RuntimeBuffer,
-    source: &RuntimeBuffer,
-    descriptor: RawTcgenMatrixDescriptor,
-    rows_per_cta: usize,
-    scale_rows_are_joint: bool,
-    scale_address: u32,
-    scale_id: usize,
-    scale: RawTcgenMxf4ScaleSpelling,
-    negate: bool,
-    k: usize,
-    block_elements: usize,
-    lanes_per_column: usize,
-) -> Result<Vec<f32>, EngineError> {
-    let pair_base = context.cta_id_in_cluster() & !1_usize;
-    if pair_base + 1 >= context.topology().ctas_per_cluster() {
-        return Err(EngineError::message(
-            "raw mxf4 cta_group=2 tcgen05.mma has no paired CTA",
-        ));
-    }
-    let scale_rows = rows_per_cta * if scale_rows_are_joint { 2 } else { 1 };
-    let atom_bytes = block_elements / 2;
-    let mut values = Vec::with_capacity(
-        rows_per_cta
-            .checked_mul(2)
-            .and_then(|rows| rows.checked_mul(k))
-            .ok_or_else(|| EngineError::message("raw mxf4 cta2 gather shape overflow"))?,
-    );
-    for target_offset in 0..2 {
-        let target_cta = pair_base + target_offset;
-        let first_scale_row = if scale_rows_are_joint {
-            target_offset
-                .checked_mul(rows_per_cta)
-                .ok_or_else(|| EngineError::message("raw mxf4 cta2 scale row overflow"))?
-        } else {
-            0
-        };
-        let last_scale_row = first_scale_row
-            .checked_add(rows_per_cta - 1)
-            .ok_or_else(|| EngineError::message("raw mxf4 cta2 scale row overflow"))?;
-        let (_, scale_base_column) = raw_tcgen05_block_scale_address(scale_address)?;
-        let first_scale_column = scale_base_column
-            .checked_add(first_scale_row / lanes_per_column)
-            .ok_or_else(|| EngineError::message("raw mxf4 cta2 scale column overflow"))?;
-        let (last_address, _) = raw_tcgen05_scale_chunk(
-            scale_address,
-            scale_id,
-            k / (2 * atom_bytes) - 1,
-            scale_rows,
-            lanes_per_column,
-        )?;
-        let (_, last_base_column) = raw_tcgen05_block_scale_address(last_address)?;
-        let last_scale_column = last_base_column
-            .checked_add(last_scale_row / lanes_per_column)
-            .ok_or_else(|| EngineError::message("raw mxf4 cta2 scale column overflow"))?;
-        validate_raw_tcgen05_tmem_columns(
-            lifecycle,
-            access_mode,
-            context,
-            target_cta,
-            first_scale_column,
-            last_scale_column - first_scale_column + 1,
-        )?;
-        let scale_view = raw_tcgen05_tmem_view(physical, context, anchor, target_cta)?;
-        let source_view = raw_tcgen05_shared_view_at_cta(physical, context, source, target_cta)?;
-        for row in 0..rows_per_cta {
-            let matrix_row = if scale_rows_are_joint {
-                target_offset
-                    .checked_mul(rows_per_cta)
-                    .and_then(|value| value.checked_add(row))
-                    .ok_or_else(|| EngineError::message("raw mxf4 cta2 scale row overflow"))?
-            } else {
-                row
-            };
-            let scales = (0..(k / (2 * atom_bytes)))
-                .map(|vector_index| {
-                    raw_tcgen05_read_block_scale(
-                        physical,
-                        &scale_view,
-                        scale_address,
-                        scale_id,
-                        matrix_row,
-                        vector_index,
-                        scale.decoder(),
-                        scale_rows,
-                        lanes_per_column,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            for (atom_index, scale_value) in scales.into_iter().enumerate() {
-                let mut sub = 0;
-                while sub < atom_bytes {
-                    let column = atom_index * atom_bytes + sub;
-                    let chunk_bytes = (atom_bytes - sub).min(16).min(
-                        descriptor.swizzle_atom_bytes - column % descriptor.swizzle_atom_bytes,
-                    );
-
-                    let source_offset = raw_tcgen05_shared_byte_offset(
-                        source,
-                        descriptor,
-                        row,
-                        atom_index * atom_bytes + sub,
-                        chunk_bytes,
-                    )?;
-                    let mut packed_storage = [0_u8; 16];
-                    let packed_bytes = &mut packed_storage[..chunk_bytes];
-                    physical
-                        .shared()
-                        .read_bytes_into(&source_view, source_offset, packed_bytes)?;
-                    for &packed in packed_bytes.iter() {
-                        for nibble_index in 0..2 {
-                            let bits = if nibble_index == 0 {
-                                packed & 0xf
-                            } else {
-                                packed >> 4
-                            };
-                            let mut value = float4_e2m1fn_bits_to_f32(bits) * scale_value;
-                            if negate {
-                                value = -value;
-                            }
-                            values.push(value);
-                        }
-                    }
-                    sub += chunk_bytes;
-                }
-            }
-        }
-    }
-    Ok(values)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn raw_tcgen05_gather_sparse_mxf4_e8m0_matrix(
+fn raw_tcgen05_gather_sparse_mxf4_matrix(
     physical: &PhysicalMemory,
     context: &WarpContext,
     source: &RuntimeBuffer,
     descriptor: RawTcgenMatrixDescriptor,
     rows: usize,
     columns: usize,
-    scale_view: &TmemView,
-    scale_address: u32,
-    scale_id: usize,
-    negate: bool,
 ) -> Result<Vec<f32>, EngineError> {
     if !matches!(columns, 64 | 128) {
         return Err(EngineError::message(
@@ -2712,30 +2648,6 @@ fn raw_tcgen05_gather_sparse_mxf4_e8m0_matrix(
             .ok_or_else(|| EngineError::message("sparse mxf4 gather shape overflow"))?,
     );
     for row in 0..rows {
-        let scales = [
-            raw_tcgen05_read_block_scale(
-                physical,
-                scale_view,
-                scale_address,
-                scale_id,
-                row,
-                0,
-                raw_tcgen05_decode_ue8m0_scale,
-                0,
-                32,
-            )?,
-            raw_tcgen05_read_block_scale(
-                physical,
-                scale_view,
-                scale_address,
-                scale_id,
-                row,
-                1,
-                raw_tcgen05_decode_ue8m0_scale,
-                0,
-                32,
-            )?,
-        ];
         for element in 0..columns {
             let byte_in_row = element / 2;
             let source_offset =
@@ -2753,12 +2665,7 @@ fn raw_tcgen05_gather_sparse_mxf4_e8m0_matrix(
             } else {
                 packed[0] >> 4
             };
-            let mut value =
-                float4_e2m1fn_bits_to_f32(bits) * scales[usize::from(element >= columns / 2)];
-            if negate {
-                value = -value;
-            }
-            values.push(value);
+            values.push(float4_e2m1fn_bits_to_f32(bits));
         }
     }
     Ok(values)
@@ -2884,6 +2791,7 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf4(
             "FP4 block-scale MMA has no paired CTA",
         ));
     }
+    let layout = raw_tcgen05_cta1_dense_tmem_layout(instruction.m / cta_group, true)?;
     let (_, destination_column) = raw_tcgen05_address(destination_address, 0, 0)?;
     for cta in first_cta..first_cta + cta_group {
         validate_raw_tcgen05_tmem_columns(
@@ -2892,81 +2800,23 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf4(
             context,
             cta,
             destination_column,
-            instruction.n,
+            layout.physical_columns(instruction.n)?,
         )?;
     }
-    let cta1_view = if cta_group == 1 {
-        for (address, rows, id, lanes) in [
-            (
-                sfa_address,
-                instruction.m,
-                instruction.sfa_id,
-                instruction.sfa_lanes,
-            ),
-            (sfb_address, instruction.n, instruction.sfb_id, 32),
-        ] {
-            validate_raw_tcgen05_address_columns(
-                lifecycle,
-                access_mode,
-                context,
-                address,
-                raw_tcgen05_scale_columns(
-                    rows,
-                    id,
-                    instruction.k / instruction.block_elements,
-                    lanes,
-                )?,
-            )?;
-        }
-        Some(raw_tcgen05_tmem_view(
+    let (sfa, sfb) = instruction.scales(cta_group, sfa_address, sfb_address);
+    let read_scales = |scales: RawTcgenScales| {
+        scales.read(
             physical,
             context,
+            lifecycle,
+            access_mode,
             anchor,
-            context.cta_id_in_cluster(),
-        )?)
-    } else {
-        None
+            cta_group,
+            scale.decoder(),
+        )
     };
-    let gather_shared =
-        |source: &RuntimeBuffer, descriptor, rows, scale_address, scale_id, negate, b| {
-            if let Some(view) = cta1_view.as_ref() {
-                raw_tcgen05_gather_mxf4_matrix(
-                    physical,
-                    context,
-                    source,
-                    descriptor,
-                    rows,
-                    view,
-                    scale_address,
-                    scale_id,
-                    scale,
-                    negate,
-                    issuing_lane,
-                    instruction.k,
-                    instruction.block_elements,
-                    if b { 32 } else { instruction.sfa_lanes },
-                )
-            } else {
-                raw_tcgen05_gather_mxf4_cta2_matrix(
-                    physical,
-                    context,
-                    lifecycle,
-                    access_mode,
-                    anchor,
-                    source,
-                    descriptor,
-                    rows / 2,
-                    b,
-                    scale_address,
-                    scale_id,
-                    scale,
-                    negate,
-                    instruction.k,
-                    instruction.block_elements,
-                    if b { 32 } else { instruction.sfa_lanes },
-                )
-            }
-        };
+    let a_scales = read_scales(sfa)?;
+    let b_scales = read_scales(sfb)?;
     let a_values = match a_operand {
         RawTcgenMmaA::Shared(bits) => {
             let descriptor = decode_raw_tcgen_packed_matrix_descriptor(
@@ -2981,17 +2831,17 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf4(
                 descriptor.start_address,
                 issuing_lane,
             )?;
-            gather_shared(
+            raw_tcgen05_gather_mxf4_matrix(
+                physical,
+                context,
                 &source,
                 descriptor,
-                instruction.m,
-                sfa_address,
-                instruction.sfa_id,
-                instruction.negate_a,
-                false,
+                instruction.m / cta_group,
+                instruction.k,
+                cta_group,
             )?
         }
-        RawTcgenMmaA::Tmem(address) => raw_tcgen05_gather_scaled_tmem_a(
+        RawTcgenMmaA::Tmem(address) => raw_tcgen05_gather_block_tmem_a(
             physical,
             context,
             lifecycle,
@@ -3002,11 +2852,6 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf4(
             instruction.k,
             instruction.k / 8,
             cta_group,
-            sfa_address,
-            instruction.sfa_id,
-            instruction.block_elements,
-            scale.decoder(),
-            instruction.negate_a,
             |words| {
                 Ok(words
                     .iter()
@@ -3016,18 +2861,35 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf4(
                     })
                     .collect())
             },
-            instruction.sfa_lanes,
         )?,
     };
-    let b_values = gather_shared(
+    let a_values = raw_tcgen05_scaled_a(
+        a_values,
+        &a_scales,
+        instruction.negate_a,
+        instruction.m,
+        instruction.k,
+        cta_group,
+    );
+    let b_values = raw_tcgen05_gather_mxf4_matrix(
+        physical,
+        context,
         &b_source,
         b_descriptor,
-        instruction.n,
-        sfb_address,
-        instruction.sfb_id,
-        instruction.negate_b,
-        true,
+        instruction.n / cta_group,
+        instruction.k,
+        cta_group,
     )?;
+    let cta1_view = if cta_group == 1 {
+        Some(raw_tcgen05_tmem_view(
+            physical,
+            context,
+            anchor,
+            context.cta_id_in_cluster(),
+        )?)
+    } else {
+        None
+    };
     let destination = match cta1_view.as_ref() {
         Some(tmem_view) => RawMmaDestination::LaneCells(RawMmaWindow {
             physical,
@@ -3042,7 +2904,7 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf4(
             context,
             anchor,
             destination_address,
-            layout: raw_tcgen05_cta1_dense_tmem_layout(instruction.m / 2, true)?,
+            layout,
             disable_output_lane: [0_u32; 8],
             cell_dtype: RawMmaCellDtype::F32,
         },
@@ -3055,7 +2917,9 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf4(
         destination,
         scale: || Ok(1.0_f32),
     }
-    .run(&a_values, &b_values)
+    .run_with(&a_values, &b_values, |m, n, k, a, b, d| {
+        raw_tcgen05_block_scaled_abt(m, n, k, a, b, &b_scales, instruction.negate_b, d, cta_group)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3095,39 +2959,33 @@ pub fn raw_tcgen05_mma_sp_block_scale_mxf4_e8m0_ss_cta1(
         instruction.n,
     )?;
     validate_raw_tcgen05_address_columns(lifecycle, access_mode, context, metadata_address, 2)?;
-    validate_raw_tcgen05_address_columns(lifecycle, access_mode, context, sfa_address, 4)?;
-    validate_raw_tcgen05_address_columns(
-        lifecycle,
-        access_mode,
-        context,
-        sfb_address,
-        instruction.n.div_ceil(32),
-    )?;
+    // Two scales per row, for 64 packed values of A and for 128 values of B.
+    let (sfa, sfb) = instruction.scales(1, sfa_address, sfb_address);
+    let read_scales = |scales: RawTcgenScales| {
+        scales.read(
+            physical,
+            context,
+            lifecycle,
+            access_mode,
+            anchor,
+            1,
+            raw_tcgen05_decode_ue8m0_scale,
+        )
+    };
+    let a_scales = read_scales(sfa)?;
+    let b_scales = read_scales(sfb)?;
     let view = raw_tcgen05_tmem_view(physical, context, anchor, context.cta_id_in_cluster())?;
-    let packed_a = raw_tcgen05_gather_sparse_mxf4_e8m0_matrix(
-        physical,
-        context,
-        &a_source,
-        a_descriptor,
-        128,
-        64,
-        &view,
-        sfa_address,
-        instruction.sfa_id,
-        instruction.negate_a,
-    )?;
+    let packed_a =
+        raw_tcgen05_gather_sparse_mxf4_matrix(physical, context, &a_source, a_descriptor, 128, 64)?;
+    let packed_a = raw_tcgen05_scaled_a(packed_a, &a_scales, instruction.negate_a, 128, 64, 1);
     let a_values = raw_tcgen05_expand_sparse_mxf4_a(physical, &view, metadata_address, &packed_a)?;
-    let b_values = raw_tcgen05_gather_sparse_mxf4_e8m0_matrix(
+    let b_values = raw_tcgen05_gather_sparse_mxf4_matrix(
         physical,
         context,
         &b_source,
         b_descriptor,
         instruction.n,
         128,
-        &view,
-        sfb_address,
-        instruction.sfb_id,
-        instruction.negate_b,
     )?;
     RawMmaTail {
         m: 128,
@@ -3144,8 +3002,9 @@ pub fn raw_tcgen05_mma_sp_block_scale_mxf4_e8m0_ss_cta1(
         }),
         scale: || Ok(1.0_f32),
     }
-    .run(&a_values, &b_values)?;
-    Ok(())
+    .run_with(&a_values, &b_values, |m, n, k, a, b, d| {
+        raw_tcgen05_block_scaled_abt(m, n, k, a, b, &b_scales, instruction.negate_b, d, 1)
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4656,7 +4515,7 @@ fn raw_tcgen05_gather_packed_tmem_a_columns<Scalar, const ELEMENTS_PER_WORD: usi
 }
 
 #[allow(clippy::too_many_arguments)]
-fn raw_tcgen05_gather_scaled_tmem_a(
+fn raw_tcgen05_gather_block_tmem_a(
     physical: &PhysicalMemory,
     context: &WarpContext,
     lifecycle: &TcgenLifecycleHub,
@@ -4667,39 +4526,21 @@ fn raw_tcgen05_gather_scaled_tmem_a(
     k: usize,
     columns: usize,
     cta_group: usize,
-    scale_address: u32,
-    scale_id: usize,
-    block_elements: usize,
-    scale_decode: RawTcgenScaleDecoder,
-    negate: bool,
     decode: impl Fn(&[u32]) -> Result<Vec<f32>, EngineError>,
-    lanes_per_column: usize,
 ) -> Result<Vec<f32>, EngineError> {
     let rows = m / cta_group;
     let first_cta = context.cta_id_in_cluster() & !(cta_group - 1);
     if !(rows == 128 || (cta_group == 2 && rows == 64))
         || columns == 0
-        || !k.is_multiple_of(block_elements)
         || first_cta + cta_group > context.topology().ctas_per_cluster()
     {
         return Err(EngineError::message("invalid block-scale TMEM A geometry"));
     }
     let (_, a_column) = raw_tcgen05_address(address, 0, 0)?;
-    let (_, scale_column) = raw_tcgen05_block_scale_address(scale_address)?;
-    let scale_columns =
-        raw_tcgen05_scale_columns(rows, scale_id, k / block_elements, lanes_per_column)?;
     let layout = raw_tcgen05_cta1_dense_tmem_layout(rows, true)?;
     let mut result = vec![0.0; layout.packed_a_banks() * m * k];
     for cta in first_cta..first_cta + cta_group {
         validate_raw_tcgen05_tmem_columns(lifecycle, access, context, cta, a_column, columns)?;
-        validate_raw_tcgen05_tmem_columns(
-            lifecycle,
-            access,
-            context,
-            cta,
-            scale_column,
-            scale_columns,
-        )?;
         let view = raw_tcgen05_tmem_view(physical, context, anchor, cta)?;
         let words = raw_tcgen05_gather_packed_tmem_a_columns(
             physical,
@@ -4713,30 +4554,11 @@ fn raw_tcgen05_gather_scaled_tmem_a(
         for (row, words) in words.chunks_exact(columns).enumerate() {
             let bank = row / rows;
             let row = row % rows;
-            let mut values = decode(words)?;
+            let values = decode(words)?;
             if values.len() != k {
                 return Err(EngineError::message(
                     "scaled TMEM decoder returned the wrong K extent",
                 ));
-            }
-            for (block, values) in values.chunks_exact_mut(block_elements).enumerate() {
-                let scale = raw_tcgen05_read_block_scale(
-                    physical,
-                    &view,
-                    scale_address,
-                    scale_id,
-                    row,
-                    block,
-                    scale_decode,
-                    rows,
-                    lanes_per_column,
-                )?;
-                for value in values {
-                    *value *= scale;
-                    if negate {
-                        *value = -*value;
-                    }
-                }
             }
             let start = (bank * m + (cta - first_cta) * rows + row) * k;
             result[start..start + k].copy_from_slice(&values);
@@ -6516,6 +6338,8 @@ fn raw_tcgen05_sparse_float_tail<Scale: FnOnce() -> Result<f32, EngineError>>(
         let banks = layout.packed_a_banks();
         let bank_columns = n / banks;
         let a_banks = a.len() / (m * packed_k);
+        // Block-scaled B comes once for each accumulator partition.
+        let b_copies = b.len() / (n * k);
         if a.len() % (m * packed_k) != 0 || !(a_banks == 1 || a_banks == banks) {
             return Err(EngineError::message(
                 "sparse floating MMA packed A has the wrong shape",
@@ -6529,6 +6353,8 @@ fn raw_tcgen05_sparse_float_tail<Scale: FnOnce() -> Result<f32, EngineError>>(
                 let row = cta * rows + local_row;
                 for bank in 0..banks {
                     let physical_row = layout.packed_a_location(bank, local_row, 0, rows, 8)?.0;
+                    let b_copy = (cta * SCALE_PARTITIONS + physical_row / SCALE_LANES) % b_copies;
+                    let b = &b[b_copy * n * k..][..n * k];
                     for inner in 0..packed_k {
                         let code = raw_tcgen05_sparse_metadata_code(
                             physical,
@@ -6815,6 +6641,19 @@ impl RawTcgenMxf8f6f4InstructionDescriptor {
     fn padded_atoms(self) -> bool {
         self.packed_k() == 32
     }
+    fn scales(
+        self,
+        cta_group: usize,
+        sfa_address: u32,
+        sfb_address: u32,
+    ) -> (RawTcgenScales, RawTcgenScales) {
+        RawTcgenScales::of_mma(
+            (self.m, self.n, cta_group),
+            1,
+            (sfa_address, self.sfa_id, self.sfa_lanes),
+            (sfb_address, self.sfb_id, 32),
+        )
+    }
 }
 
 pub(crate) fn raw_tcgen05_mma_block_mxf8f6f4_shape(
@@ -6975,156 +6814,6 @@ fn raw_tcgen05_cta1_accumulator_accesses(
             n.checked_mul(4)
                 .ok_or_else(|| EngineError::message("raw TCGEN destination width overflow"))?,
         ));
-    }
-    Ok(accesses)
-}
-
-fn raw_tcgen05_mxf8_scale_accesses(
-    address: u32,
-    scale_id: usize,
-    rows: usize,
-    layout: RawTcgenScaleLayout,
-    target_cta: usize,
-    issuing_lane: usize,
-) -> Result<Vec<RawTcgenTmemAccess>, EngineError> {
-    let mut accesses = Vec::with_capacity(rows * layout.replicas());
-    for row in 0..rows {
-        for replica in 0..layout.replicas() {
-            let (lane, column) = layout.location(address, row, replica)?;
-            accesses.push((
-                issuing_lane,
-                issuing_lane,
-                Some(target_cta),
-                lane as i64,
-                scale_id as i64,
-                column as i64,
-                1,
-            ));
-        }
-    }
-    Ok(accesses)
-}
-
-fn raw_tcgen05_cta1_scale_accesses(
-    context: &WarpContext,
-    address: u32,
-    scale_id: usize,
-    scale_bytes: usize,
-    rows: usize,
-    issuing_lane: usize,
-    lanes_per_column: usize,
-) -> Result<Vec<RawTcgenTmemAccess>, EngineError> {
-    let (base_lane, _) = raw_tcgen05_block_scale_address(address)?;
-    let mut accesses = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let lane = base_lane
-            .checked_add(row % lanes_per_column)
-            .ok_or_else(|| EngineError::message("raw TCGEN scale lane overflow"))?;
-        if lane >= 128 {
-            return Err(EngineError::refused(
-                crate::ErrorType::OutsideTmem,
-                format!("raw TCGEN scale location lane={lane}, byte={scale_id} is outside TMEM"),
-            ));
-        }
-        let mut vector = 0;
-        while vector < scale_bytes {
-            let (chunk_address, byte) =
-                raw_tcgen05_scale_chunk(address, scale_id, vector, rows, lanes_per_column)?;
-            let (_, base_column) = raw_tcgen05_block_scale_address(chunk_address)?;
-            let chunk_bytes = (scale_bytes - vector).min(4 - byte);
-            let column = base_column
-                .checked_add(row / lanes_per_column)
-                .ok_or_else(|| EngineError::message("raw TCGEN scale column overflow"))?;
-            accesses.push((
-                issuing_lane,
-                issuing_lane,
-                Some(context.cta_id_in_cluster()),
-                i64::try_from(lane)
-                    .map_err(|_| EngineError::message("raw TCGEN scale lane exceeds i64"))?,
-                i64::try_from(byte)
-                    .map_err(|_| EngineError::message("raw TCGEN scale byte exceeds i64"))?,
-                i64::try_from(column)
-                    .map_err(|_| EngineError::message("raw TCGEN scale column exceeds i64"))?,
-                chunk_bytes,
-            ));
-            vector += chunk_bytes;
-        }
-    }
-    Ok(accesses)
-}
-
-fn raw_tcgen05_cta2_scale_accesses(
-    context: &WarpContext,
-    address: u32,
-    scale_id: usize,
-    scale_bytes: usize,
-    rows_per_cta: usize,
-    rows_are_joint: bool,
-    issuing_lane: usize,
-    lanes_per_column: usize,
-) -> Result<Vec<RawTcgenTmemAccess>, EngineError> {
-    let pair_base = context.cta_id_in_cluster() & !1_usize;
-    if pair_base + 1 >= context.topology().ctas_per_cluster() {
-        return Err(EngineError::message(
-            "raw TCGEN cta_group=2 scale footprint has no paired CTA",
-        ));
-    }
-    let (base_lane, _) = raw_tcgen05_block_scale_address(address)?;
-    let mut accesses = Vec::with_capacity(rows_per_cta * 2);
-    for target_offset in 0..2 {
-        let target_cta = pair_base + target_offset;
-        for row in 0..rows_per_cta {
-            let matrix_row = if rows_are_joint {
-                target_offset
-                    .checked_mul(rows_per_cta)
-                    .and_then(|value| value.checked_add(row))
-                    .ok_or_else(|| EngineError::message("raw TCGEN cta2 scale row overflow"))?
-            } else {
-                row
-            };
-            let lane = base_lane
-                .checked_add(matrix_row % lanes_per_column)
-                .ok_or_else(|| EngineError::message("raw TCGEN cta2 scale lane overflow"))?;
-            if lane >= 128 {
-                return Err(EngineError::refused(
-                    crate::ErrorType::OutsideTmem,
-                    format!(
-                    "raw TCGEN cta2 scale location lane={lane}, byte={scale_id} is outside TMEM"
-                ),
-                ));
-            }
-            let mut vector = 0;
-            while vector < scale_bytes {
-                let (chunk_address, byte) = raw_tcgen05_scale_chunk(
-                    address,
-                    scale_id,
-                    vector,
-                    rows_per_cta * if rows_are_joint { 2 } else { 1 },
-                    lanes_per_column,
-                )?;
-                let (_, base_column) = raw_tcgen05_block_scale_address(chunk_address)?;
-                let chunk_bytes = (scale_bytes - vector).min(4 - byte);
-                let column = base_column
-                    .checked_add(matrix_row / lanes_per_column)
-                    .ok_or_else(|| EngineError::message("raw TCGEN cta2 scale column overflow"))?;
-                accesses.push((
-                    issuing_lane,
-                    issuing_lane,
-                    Some(target_cta),
-                    i64::try_from(lane).map_err(|_| {
-                        EngineError::message("raw TCGEN cta2 scale lane exceeds i64")
-                    })?,
-                    i64::try_from(byte).map_err(|_| {
-                        EngineError::message("raw TCGEN cta2 scale byte exceeds i64")
-                    })?,
-                    i64::try_from(column).map_err(|_| {
-                        EngineError::message("raw TCGEN cta2 scale column exceeds i64")
-                    })?,
-                    chunk_bytes,
-                ));
-                vector += chunk_bytes;
-            }
-        }
     }
     Ok(accesses)
 }
@@ -7335,6 +7024,7 @@ pub(crate) fn raw_tcgen05_mma_block_mxf4_footprints(
         issuing_lane,
     )?;
     let rows_a = instruction.m / cta_group;
+    let layout = raw_tcgen05_cta1_dense_tmem_layout(rows_a, true)?;
     let rows_b = instruction.n / cta_group;
     let a = match a_operand {
         RawTcgenMmaA::Shared(bits) => {
@@ -7369,7 +7059,7 @@ pub(crate) fn raw_tcgen05_mma_block_mxf4_footprints(
                 let mut local = raw_tcgen05_packed_tmem_a_column_footprints(
                     address,
                     rows_a,
-                    RawTcgenDenseTmemLayout::D,
+                    layout,
                     instruction.k / 8,
                     issuing_lane,
                     issuing_lane,
@@ -7393,75 +7083,34 @@ pub(crate) fn raw_tcgen05_mma_block_mxf4_footprints(
             instruction.k,
         )?);
     }
-    let (sfa_accesses, sfb_accesses, accumulator_accesses) = if cta_group == 1 {
-        (
-            raw_tcgen05_cta1_scale_accesses(
-                context,
-                sfa_address,
-                instruction.sfa_id,
-                instruction.k / instruction.block_elements,
-                rows_a,
-                issuing_lane,
-                instruction.sfa_lanes,
-            )?,
-            raw_tcgen05_cta1_scale_accesses(
-                context,
-                sfb_address,
-                instruction.sfb_id,
-                instruction.k / instruction.block_elements,
-                rows_b,
-                issuing_lane,
-                32,
-            )?,
-            raw_tcgen05_cta1_accumulator_accesses(
-                context,
-                destination_address,
-                instruction.m,
-                instruction.n,
-                false,
-                [0; 4],
-                issuing_lane,
-            )?,
-        )
+    let (sfa, sfb) = instruction.scales(cta_group, sfa_address, sfb_address);
+    let accumulator_accesses = if cta_group == 1 {
+        raw_tcgen05_cta1_accumulator_accesses(
+            context,
+            destination_address,
+            instruction.m,
+            instruction.n,
+            false,
+            [0; 4],
+            issuing_lane,
+        )?
     } else {
-        (
-            raw_tcgen05_cta2_scale_accesses(
-                context,
-                sfa_address,
-                instruction.sfa_id,
-                instruction.k / instruction.block_elements,
-                rows_a,
-                false,
-                issuing_lane,
-                instruction.sfa_lanes,
-            )?,
-            raw_tcgen05_cta2_scale_accesses(
-                context,
-                sfb_address,
-                instruction.sfb_id,
-                instruction.k / instruction.block_elements,
-                rows_b,
-                true,
-                issuing_lane,
-                32,
-            )?,
-            raw_tcgen05_cta2_f32_tmem_footprints(
-                context,
-                destination_address,
-                instruction.m,
-                instruction.n,
-                [0; 8],
-                issuing_lane,
-                issuing_lane,
-            )?,
-        )
+        raw_tcgen05_cta2_f32_tmem_footprints(
+            context,
+            destination_address,
+            instruction.m,
+            instruction.n,
+            [0; 8],
+            issuing_lane,
+            issuing_lane,
+        )?
     };
     Ok(RawTcgenMmaFootprints {
         a,
         b_source,
         b_accesses,
-        sfa_accesses,
-        sfb_accesses,
+        sfa_accesses: sfa.accesses(context, cta_group, issuing_lane)?,
+        sfb_accesses: sfb.accesses(context, cta_group, issuing_lane)?,
         accumulator_accesses,
         n: instruction.n,
     })
@@ -7608,35 +7257,7 @@ pub(crate) fn raw_tcgen05_mma_block_mxf8f6f4_footprints(
             instruction.padded_atoms(),
         )?);
     }
-    let mut sfa_accesses = Vec::new();
-    let mut sfb_accesses = Vec::new();
-    for target_cta in first_cta..first_cta + cta_group {
-        if instruction.sfa_lanes == 32 {
-            sfa_accesses.extend(raw_tcgen05_mxf8_scale_accesses(
-                sfa_address, instruction.sfa_id, rows_a,
-                raw_tcgen05_mxf8_scale_layout(instruction.m, instruction.n, cta_group, false),
-                target_cta, issuing_lane,
-            )?);
-        }
-        sfb_accesses.extend(raw_tcgen05_mxf8_scale_accesses(
-            sfb_address, instruction.sfb_id, rows_b * cta_group,
-            raw_tcgen05_mxf8_scale_layout(instruction.m, instruction.n, cta_group, true),
-            target_cta, issuing_lane,
-        )?);
-    }
-    if instruction.sfa_lanes != 32 {
-        sfa_accesses = if cta_group == 1 {
-            raw_tcgen05_cta1_scale_accesses(
-                context, sfa_address, instruction.sfa_id, 1, rows_a, issuing_lane,
-                instruction.sfa_lanes,
-            )?
-        } else {
-            raw_tcgen05_cta2_scale_accesses(
-                context, sfa_address, instruction.sfa_id, 1, rows_a, false, issuing_lane,
-                instruction.sfa_lanes,
-            )?
-        };
-    }
+    let (sfa, sfb) = instruction.scales(cta_group, sfa_address, sfb_address);
     let accumulator_accesses = if cta_group == 1 {
         raw_tcgen05_cta1_accumulator_accesses(
             context, destination_address, instruction.m, instruction.n,
@@ -7652,8 +7273,8 @@ pub(crate) fn raw_tcgen05_mma_block_mxf8f6f4_footprints(
         a,
         b_source,
         b_accesses,
-        sfa_accesses,
-        sfb_accesses,
+        sfa_accesses: sfa.accesses(context, cta_group, issuing_lane)?,
+        sfb_accesses: sfb.accesses(context, cta_group, issuing_lane)?,
         accumulator_accesses,
         n: instruction.n,
     })
@@ -7673,18 +7294,11 @@ fn raw_tcgen05_gather_mxf8f6f4_matrix(
     cta_group: usize,
     format: RawTcgenNarrowFormat,
     transpose: bool,
-    scale_rows_are_joint: bool,
-    scale_address: u32,
-    scale_id: usize,
-    scale_layout: RawTcgenScaleLayout,
-    negate: bool,
-    lanes_per_column: usize,
     lut_b: Option<(u32, usize)>,
     padded_atoms: bool,
 ) -> Result<Vec<f32>, EngineError> {
-    // Dense and block-scaled operands share one packing/address walk. Scaling
-    // owns only the extra TMEM reads and one multiply per decoded element.
-    let mut values = if let Some((address, segment)) = lut_b {
+    // Dense and block-scaled operands share one packing/address walk.
+    if let Some((address, segment)) = lut_b {
         raw_tcgen05_gather_lut_b(
             physical,
             context,
@@ -7698,7 +7312,7 @@ fn raw_tcgen05_gather_mxf8f6f4_matrix(
             rows_per_cta,
             cta_group,
             false,
-        )?
+        )
     } else {
         raw_tcgen05_gather_f8_shared_matrix(
             physical,
@@ -7713,77 +7327,8 @@ fn raw_tcgen05_gather_mxf8f6f4_matrix(
             cta_group,
             None,
             padded_atoms,
-        )?
-    };
-    let first_cta = context.cta_id_in_cluster() & !(cta_group - 1);
-    let mut joint_scales: Option<Vec<f32>> = None;
-    for (cta, values) in values.chunks_exact_mut(rows_per_cta * k).enumerate() {
-        let target_cta = first_cta + cta;
-        let rows = rows_per_cta * if scale_rows_are_joint { cta_group } else { 1 };
-        let (_, column) = raw_tcgen05_block_scale_address(scale_address)?;
-        let columns = if lanes_per_column == 32 {
-            let (_, last) = scale_layout.location(scale_address, rows - 1, 0)?;
-            last - column + 1
-        } else {
-            raw_tcgen05_scale_columns(rows, scale_id, 1, lanes_per_column)?
-        };
-        validate_raw_tcgen05_tmem_columns(
-            lifecycle, access_mode, context, target_cta, column, columns,
-        )?;
-        let view = raw_tcgen05_tmem_view(physical, context, anchor, target_cta)?;
-        let scales = if lanes_per_column == 32 {
-            raw_tcgen05_mxf8_scale_values(
-                physical, &view, scale_address, scale_id, rows, scale_layout,
-                if scale_rows_are_joint { "B" } else { "A" }, target_cta,
-            )?
-        } else {
-            (0..rows).map(|row| raw_tcgen05_read_block_scale(
-                physical, &view, scale_address, scale_id, row, 0,
-                raw_tcgen05_decode_ue8m0_scale, rows, lanes_per_column,
-            )).collect::<Result<Vec<_>, _>>()?
-        };
-        if scale_rows_are_joint {
-            let differs = joint_scales.as_ref().and_then(|previous| {
-                previous.iter().zip(&scales).position(|(a, b)| a.to_bits() != b.to_bits())
-            });
-            if let Some(index) = differs {
-                let (lane, column) = scale_layout.location(scale_address, index, 0)?;
-                let copy = |cta_in_cluster| TmemByte {
-                    cta_in_cluster,
-                    lane,
-                    column,
-                    byte: scale_id,
-                    value: None,
-                };
-                return Err(EngineError::refused(
-                    crate::ErrorType::ScaleCopiesDiffer,
-                    "the two CTAs hold different copies of one block scale",
-                )
-                .with_subject(ErrorSubject {
-                    operand: Some("B".into()),
-                    index: Some(index),
-                    cells: vec![copy(first_cta), copy(target_cta)],
-                }));
-            }
-            joint_scales = Some(scales.clone());
-        }
-        for (row, values) in values.chunks_exact_mut(k).enumerate() {
-            let scale_row = row
-                + if scale_rows_are_joint {
-                    cta * rows_per_cta
-                } else {
-                    0
-                };
-            let scale = scales[scale_row];
-            for value in values {
-                *value *= scale;
-                if negate {
-                    *value = -*value;
-                }
-            }
-        }
+        )
     }
-    Ok(values)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8012,6 +7557,20 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf8f6f4(
             layout.physical_columns(instruction.n)?,
         )?;
     }
+    let (sfa, sfb) = instruction.scales(cta_group, sfa_address, sfb_address);
+    let read_scales = |scales: RawTcgenScales| {
+        scales.read(
+            physical,
+            context,
+            lifecycle,
+            access_mode,
+            anchor,
+            cta_group,
+            raw_tcgen05_decode_ue8m0_scale,
+        )
+    };
+    let a_scales = read_scales(sfa)?;
+    let b_scales = read_scales(sfb)?;
     let a_values = match a_operand {
         RawTcgenMmaA::Shared(bits) => {
             let descriptor = decode_raw_tcgen_packed_matrix_descriptor(
@@ -8039,19 +7598,13 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf8f6f4(
                 cta_group,
                 instruction.a_format,
                 instruction.transpose_a,
-                false,
-                sfa_address,
-                instruction.sfa_id,
-                raw_tcgen05_mxf8_scale_layout(instruction.m, instruction.n, cta_group, false),
-                instruction.negate_a,
-                instruction.sfa_lanes,
                 None,
                 instruction.padded_atoms(),
             )?
         }
         RawTcgenMmaA::Tmem(address) => {
             raw_tcgen05_validate_tmem_a_transpose(instruction.transpose_a)?;
-            raw_tcgen05_gather_scaled_tmem_a(
+            raw_tcgen05_gather_block_tmem_a(
                 physical,
                 context,
                 lifecycle,
@@ -8062,16 +7615,18 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf8f6f4(
                 packed_k,
                 instruction.a_format.block_tmem_columns(packed_k)?,
                 cta_group,
-                sfa_address,
-                instruction.sfa_id,
-                packed_k,
-                raw_tcgen05_decode_ue8m0_scale,
-                instruction.negate_a,
                 |words| instruction.a_format.decode_block_tmem_row(words, packed_k),
-                instruction.sfa_lanes,
             )?
         }
     };
+    let a_values = raw_tcgen05_scaled_a(
+        a_values,
+        &a_scales,
+        instruction.negate_a,
+        instruction.m,
+        packed_k,
+        cta_group,
+    );
     let b_values = raw_tcgen05_gather_mxf8f6f4_matrix(
         physical,
         context,
@@ -8085,12 +7640,6 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf8f6f4(
         cta_group,
         instruction.b_format,
         instruction.transpose_b,
-        true,
-        sfb_address,
-        instruction.sfb_id,
-        raw_tcgen05_mxf8_scale_layout(instruction.m, instruction.n, cta_group, true),
-        instruction.negate_b,
-        32,
         lut_b.map(|address| (address, ((b_descriptor_bits >> 53) & 1) as usize)),
         instruction.padded_atoms(),
     )?;
@@ -8132,6 +7681,12 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf8f6f4(
         scale: || Ok(1.0_f32),
     };
     if let Some(metadata) = metadata {
+        let b_values = b_scales
+            .chunks_exact(b_scales.len() / (cta_group * SCALE_PARTITIONS))
+            .flat_map(|scales| {
+                raw_tcgen05_scaled_b(&b_values, scales, instruction.negate_b, instruction.k)
+            })
+            .collect::<Vec<_>>();
         return raw_tcgen05_sparse_float_tail(
             tail,
             &a_values,
@@ -8150,13 +7705,9 @@ pub(crate) fn raw_tcgen05_mma_block_scale_mxf8f6f4(
             cta_group,
         );
     }
-    if matches!(a_operand, RawTcgenMmaA::Tmem(_)) && layout.packed_a_banks() > 1 {
-        tail.run_with(&a_values, &b_values, |m, n, k, a, b, d| {
-            mma_f32_abt_banked_a_increasing_k(m, n, k, a, b, d, layout.packed_a_banks())
-        })
-    } else {
-        tail.run(&a_values, &b_values)
-    }
+    tail.run_with(&a_values, &b_values, |m, n, k, a, b, d| {
+        raw_tcgen05_block_scaled_abt(m, n, k, a, b, &b_scales, instruction.negate_b, d, cta_group)
+    })
 }
 
 #[cfg(test)]
@@ -8555,18 +8106,26 @@ mod tests {
         let topology = crate::LaunchTopology::new(1, 2, 1).unwrap();
         let context = crate::WarpContext::from_topology(topology, 0);
         // SF ID 2 at K96 consumes byte 2/3, then the four bytes in the next
-        // column block. B's two CTAs use the joint N=256 and stride eight.
-        let accesses =
-            super::raw_tcgen05_cta2_scale_accesses(&context, 16, 2, 6, 128, true, 0, 32).unwrap();
-        assert_eq!(accesses.len(), 512);
-        for cta in 0..2 {
-            for row in 0..128 {
-                let pair = &accesses[(cta * 128 + row) * 2..][..2];
-                let lane = (row % 32) as i64;
-                let column = 16 + (cta * 128 + row) as i64 / 32;
-                assert_eq!(pair[0], (0, 0, Some(cta), lane, 2, column, 2));
-                assert_eq!(pair[1], (0, 0, Some(cta), lane, 0, column + 8, 4));
-            }
+        // column block. Every 32 lanes of both CTAs read the joint N=256 with
+        // stride eight; a lane reads only the scales of its own row of A.
+        let (sfa, sfb) =
+            super::RawTcgenScales::of_mma((256, 256, 2), 6, (32, 2, 32), (16, 2, 32));
+        let accesses = sfb.accesses(&context, 2, 0).unwrap();
+        assert_eq!(accesses.len(), 2 * 4 * 256 * 2);
+        for (index, pair) in accesses.chunks_exact(2).enumerate() {
+            let (cta, partition, row) = (index / 1024, index / 256 % 4, index % 256);
+            let lane = (partition * 32 + row % 32) as i64;
+            let column = 16 + (row / 32) as i64;
+            assert_eq!(pair[0], (0, 0, Some(cta), lane, 2, column, 2));
+            assert_eq!(pair[1], (0, 0, Some(cta), lane, 0, column + 8, 4));
+        }
+        let accesses = sfa.accesses(&context, 2, 0).unwrap();
+        assert_eq!(accesses.len(), 2 * 128 * 2);
+        for (index, pair) in accesses.chunks_exact(2).enumerate() {
+            let (cta, lane) = (index / 128, index % 128);
+            let column = 32 + (lane / 32) as i64;
+            assert_eq!(pair[0], (0, 0, Some(cta), lane as i64, 2, column, 2));
+            assert_eq!(pair[1], (0, 0, Some(cta), lane as i64, 0, column + 4, 4));
         }
         for (id, count, stride) in [(0, 4, 4), (0, 6, 4), (2, 6, 4), (0, 8, 8)] {
             for vector in 0..count {

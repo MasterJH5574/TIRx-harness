@@ -176,8 +176,6 @@ error_types! {
     MisalignedView => "misaligned_view",
     // Tensor memory outside every live allocation.
     TmemNotAllocated => "tmem_not_allocated",
-    // The copies of one block scale hold different values.
-    ScaleCopiesDiffer => "scale_copies_differ",
     // An instruction descriptor that the PTX ISA does not define.
     InvalidDescriptor => "invalid_descriptor",
 }
@@ -810,24 +808,10 @@ impl ClusterBarrierParticipantExitEvidence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineError(EngineErrorKind);
 
-/// What an error is about, as far as the place that raised it knows: the
-/// operand, the element of it and the tensor-memory bytes that were read for
-/// that element.
+/// What an error is about, as far as the place that raised it knows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ErrorSubject {
     pub(crate) operand: Option<Cow<'static, str>>,
-    pub(crate) index: Option<usize>,
-    pub(crate) cells: Vec<TmemByte>,
-}
-
-/// One byte of tensor memory, with its value where the reader still has it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TmemByte {
-    pub(crate) cta_in_cluster: usize,
-    pub(crate) lane: usize,
-    pub(crate) column: usize,
-    pub(crate) byte: usize,
-    pub(crate) value: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1285,12 +1269,11 @@ impl EngineError {
         }
         self.with_subject(ErrorSubject {
             operand: Some(operand.into()),
-            ..ErrorSubject::default()
         })
     }
 
-    /// Attach the operand and the memory cells an error is about without
-    /// changing its kind or message.
+    /// Attach the operand an error is about without changing its kind or
+    /// message.
     pub(crate) fn with_subject(self, subject: ErrorSubject) -> Self {
         Self::from_kind(EngineErrorKind::Context {
             context: String::new(),
@@ -1349,26 +1332,9 @@ impl EngineError {
             ));
         }
         if let Some(subject) = self.subject() {
-            let cells = subject
-                .cells
-                .iter()
-                .map(|cell| {
-                    let value = cell.value.map_or("null".to_owned(), |value| value.to_string());
-                    format!(
-                        "{{\"cta_in_cluster\":{},\"lane\":{},\"column\":{},\"byte\":{},\"value\":{value}}}",
-                        cell.cta_in_cluster, cell.lane, cell.column, cell.byte
-                    )
-                })
-                .collect::<Vec<_>>();
             let mut fields = Vec::new();
             if let Some(operand) = &subject.operand {
                 fields.push(format!("\"operand\":{}", json_string(operand)));
-            }
-            if let Some(index) = subject.index {
-                fields.push(format!("\"index\":{index}"));
-            }
-            if !cells.is_empty() {
-                fields.push(format!("\"cells\":[{}]", cells.join(",")));
             }
             facts.push(format!("\"subject\":{{{}}}", fields.join(",")));
         }
@@ -2725,39 +2691,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_error_keeps_its_operation_and_cells_in_its_text() {
+    fn an_error_keeps_its_operation_and_operand_in_its_text() {
         let operation = OperationContext::new(
             crate::DynamicOpId::new(0, 41, 12, crate::StaticOpId::new(146), []),
             crate::OperationKind::TcgenWork,
             crate::WarpMask::EMPTY,
         );
-        let cell = |lane, value| TmemByte {
-            cta_in_cluster: 1,
-            lane,
-            column: 64,
-            byte: 0,
-            value,
-        };
-        let error = EngineError::message("copies disagree")
+        let error = EngineError::message("shape refused")
             .with_subject(ErrorSubject {
                 operand: Some("B".into()),
-                index: Some(5),
-                cells: vec![cell(5, Some(127)), cell(37, None)],
             })
             .with_located_operation(&operation);
         let error = EngineError::warp_failed(41, error);
-        assert_eq!(error.to_string(), "warp 41 failed: copies disagree");
+        assert_eq!(error.to_string(), "warp 41 failed: shape refused");
         assert_eq!(engine_error_kind(&error), "engine_error");
         assert_eq!(
             error.text_with_facts(),
             concat!(
-                "warp 41 failed: copies disagree\nnumsim-facts: {\"kind\":\"engine_error\",",
-                "\"reason\":\"copies disagree\",",
+                "warp 41 failed: shape refused\nnumsim-facts: {\"kind\":\"engine_error\",",
+                "\"reason\":\"shape refused\",",
                 "\"operation\":{\"kernel_index\":0,\"global_warp_id\":41,",
                 "\"per_warp_sequence\":12,\"source_op_id\":146},",
-                "\"subject\":{\"operand\":\"B\",\"index\":5,\"cells\":[",
-                "{\"cta_in_cluster\":1,\"lane\":5,\"column\":64,\"byte\":0,\"value\":127},",
-                "{\"cta_in_cluster\":1,\"lane\":37,\"column\":64,\"byte\":0,\"value\":null}]}}",
+                "\"subject\":{\"operand\":\"B\"}}",
             )
         );
     }

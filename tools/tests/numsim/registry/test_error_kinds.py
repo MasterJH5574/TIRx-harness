@@ -80,7 +80,6 @@ UNPROVEN_TYPES = {
     "outside_tensor_map",
     "outside_tmem",
     "outside_tmem_region",
-    "scale_copies_differ",
     "tmem_not_allocated",
 }
 

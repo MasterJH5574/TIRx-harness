@@ -266,7 +266,8 @@ The eleven raw MMA entry points in `runtime/tcgen_ops.rs`
 `raw_tcgen05_mma_f16_f32_ts_cta2`, `raw_tcgen05_mma_f8f6f4_cta1`,
 `raw_tcgen05_mma_tf32_ts_cta1`,
 `raw_tcgen05_mma_block_scale_mxf8f6f4_e2m1_e4m3_e8m0_ss_cta2`) all end by
-constructing a `RawMmaTail` and calling `.run(&a_values, &b_values)`. The
+constructing a `RawMmaTail` and calling `.run(&a_values, &b_values)` (block-scaled
+entries: `.run_with`, whose product scales B for each 32 accumulator lanes). The
 per-entry work is decode plus operand gather; the tail is shared. The two
 `.kind::mxf4`-family cta_group=1 entries are thin wrappers over one body,
 parameterized by `RawTcgenMxf4ScaleSpelling`: `.kind::mxf4`/`.scale_vec::2X`
