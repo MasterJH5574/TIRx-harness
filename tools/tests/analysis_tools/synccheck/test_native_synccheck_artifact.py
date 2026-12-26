@@ -114,8 +114,7 @@ def native_synccheck_generation_reuse(consume: T.int32):
         if consume != 0:
             T.cuda.mbarrier_wait(T.address_of(barriers[0]), 0)
         T.ptx.mbarrier.arrive.shared.b64(T.address_of(barriers[0]))
-        if consume != 0:
-            T.cuda.mbarrier_wait(T.address_of(barriers[0]), 1)
+        T.cuda.mbarrier_wait(T.address_of(barriers[0]), 1)
 
 
 @T.function

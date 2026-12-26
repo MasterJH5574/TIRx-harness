@@ -1411,17 +1411,9 @@ impl SyncCheckLaunchState {
         let preview = match effect.apply(&candidate, operation.id()) {
             Ok(preview) => preview,
             Err(error) => {
-                let message = format!(
-                    "synccheck rejected {} at {}: {error}",
-                    effect.kind().name(),
-                    operation.id()
-                );
-                state.findings.push(SyncCheckFinding {
-                    operation: operation.id().clone(),
-                    effect: effect.kind(),
-                    error: error.into(),
-                });
-                return Err(EngineError::message(message));
+                let (rejected, kind) =
+                    rejected_mbarrier_operation(&state.protocol, operation.id(), &effect);
+                return Err(reject_mbarrier_operation(&mut state, rejected, kind, error));
             }
         };
 
@@ -1452,6 +1444,41 @@ impl SyncCheckLaunchState {
                 revision,
             },
         );
+        Ok(())
+    }
+
+    /// Note the barriers a nonblocking test looks at. Only a test that answers
+    /// true publishes a wait effect, but one that answers false watches the
+    /// phase parity just the same.
+    pub(crate) fn before_mbarrier_query(
+        &self,
+        operation: &OperationContext,
+        barrier_ids: &[PhysicalBarrierId],
+    ) -> Result<(), EngineError> {
+        let mut state = self
+            .inner_for_operation(operation.id())
+            .lock()
+            .expect("sync-check state poisoned");
+        let mut first_wait = false;
+        for &barrier_id in barrier_ids {
+            match state.protocol.observe_wait(barrier_id) {
+                Ok(first) => first_wait |= first,
+                Err(error) => {
+                    let (rejected, kind) = skipped_mbarrier_operation(&state.protocol, barrier_id)
+                        .unwrap_or_else(|| {
+                            (operation.id().clone(), SyncCheckEffectKind::MbarrierWait)
+                        });
+                    return Err(reject_mbarrier_operation(&mut state, rejected, kind, error));
+                }
+            }
+        }
+        if first_wait {
+            // Effects staged before this wait must be validated again.
+            state.revision = state
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| EngineError::message("synccheck protocol revision overflow"))?;
+        }
         Ok(())
     }
 
@@ -1593,6 +1620,14 @@ impl SyncCheckLaunchState {
             let preview = match staged.effect.apply(&candidate, operation.id()) {
                 Ok(preview) => preview,
                 Err(error) => {
+                    let (rejected, kind) = rejected_mbarrier_operation(
+                        &state.protocol,
+                        operation.id(),
+                        &staged.effect,
+                    );
+                    if rejected != *operation.id() {
+                        return Err(reject_mbarrier_operation(&mut state, rejected, kind, error));
+                    }
                     let message = format!(
                         "synccheck rejected rebased {} at {}: {error}",
                         staged.effect.kind().name(),
@@ -2988,7 +3023,7 @@ impl SyncCheckLaunchState {
                 warp_id,
                 arrival_count,
             } => candidate.complete_tx(token, 0, None).and_then(|_| {
-                candidate.arrive(
+                candidate.arrive_on_completion(
                     action.barrier_id(),
                     warp_id,
                     arrival_count,
@@ -3149,6 +3184,75 @@ impl SyncCheckLaunchState {
     }
 }
 
+/// The arrive or expect_tx that skipped a phase of this barrier, if any.
+fn skipped_mbarrier_operation(
+    protocol: &StrictMbarrierProtocol,
+    barrier_id: PhysicalBarrierId,
+) -> Option<(DynamicOpId, SyncCheckEffectKind)> {
+    let skipped = protocol.skipped_phase(barrier_id)?;
+    let (witness, kind) = match skipped.error() {
+        StrictMbarrierError::ArriveBeforeConsumption { witness, .. } => (
+            witness,
+            if skipped.by_completion() {
+                SyncCheckEffectKind::MbarrierCompletion
+            } else {
+                SyncCheckEffectKind::MbarrierArrive
+            },
+        ),
+        StrictMbarrierError::ExpectTxBeforeConsumption { witness, .. } => {
+            (witness, SyncCheckEffectKind::MbarrierExpectTx)
+        }
+        _ => return None,
+    };
+    Some((witness.as_deref()?.clone(), kind))
+}
+
+/// Which operation a rejected effect is reported at. A wait on a barrier with
+/// a skipped phase is only the proof; the operation that skipped it is wrong.
+fn rejected_mbarrier_operation(
+    protocol: &StrictMbarrierProtocol,
+    operation: &DynamicOpId,
+    effect: &OwnedSyncEffect,
+) -> (DynamicOpId, SyncCheckEffectKind) {
+    match effect {
+        OwnedSyncEffect::Wait { plan, .. } => {
+            skipped_mbarrier_operation(protocol, plan.barrier_id())
+        }
+        _ => None,
+    }
+    .unwrap_or_else(|| (operation.clone(), effect.kind()))
+}
+
+fn reject_mbarrier_operation(
+    state: &mut SyncCheckState,
+    operation: DynamicOpId,
+    effect: SyncCheckEffectKind,
+    error: StrictMbarrierError,
+) -> EngineError {
+    let message = format!(
+        "synccheck rejected {} at {operation}: {error}",
+        effect.name()
+    );
+    let finding = SyncCheckFinding {
+        operation,
+        effect,
+        error: error.into(),
+    };
+    // Several waits can prove the same skipped phase.
+    if !state.findings.contains(&finding) {
+        state.findings.push(finding);
+    }
+    EngineError::message(message)
+}
+
+/// Tell the causal clocks when a new phase ends one that nobody waited for:
+/// there is no consumption to order the new phase after.
+fn admit_unwaited_mbarrier(state: &mut SyncCheckState, barrier_id: PhysicalBarrierId) {
+    if state.protocol.skipped_phase(barrier_id).is_some() {
+        state.causality.mbarrier_admit_unwaited(barrier_id);
+    }
+}
+
 fn fixed_sync_verifier_discards_effect(effect: OperationEffect<'_>) -> bool {
     matches!(
         effect,
@@ -3217,6 +3321,7 @@ fn apply_mbarrier_commit_causality(
             debug_assert_eq!(plan.entries().len(), expected.len());
             for (entry, &(barrier_id, generation)) in plan.entries().iter().zip(expected.iter()) {
                 debug_assert_eq!(entry.barrier_id(), barrier_id);
+                admit_unwaited_mbarrier(state, barrier_id);
                 state.causality.mbarrier_expect_tx(
                     barrier_id,
                     generation,
@@ -3232,6 +3337,7 @@ fn apply_mbarrier_commit_causality(
             },
             SyncEffectPreview::Arrive { expected, .. },
         ) => {
+            admit_unwaited_mbarrier(state, plan.barrier_id());
             state.causality.retain_conditional_completion(
                 plan.barrier_id(),
                 outcome.conditional_completed_generation(),
@@ -3249,6 +3355,7 @@ fn apply_mbarrier_commit_causality(
             SyncEffectPreview::ArriveBatch { effects, .. },
         ) => {
             for (&(barrier_id, generation, _), outcome) in effects.iter().zip(outcome.outcomes()) {
+                admit_unwaited_mbarrier(state, barrier_id);
                 state.causality.retain_conditional_completion(
                     barrier_id,
                     outcome.conditional_completed_generation(),
@@ -3545,6 +3652,14 @@ impl crate::engine_mode::EngineModeImpl for SyncCheckMode {
     ) -> Result<(), EngineError> {
         let _profile_timer = ProfileTimer::new(ProfileKind::SyncBeforeEffect);
         state.before_effect(operation, effect)
+    }
+
+    fn before_mbarrier_query(
+        state: &Self::LaunchState,
+        operation: &OperationContext,
+        barrier_ids: &[PhysicalBarrierId],
+    ) -> Result<(), EngineError> {
+        state.before_mbarrier_query(operation, barrier_ids)
     }
 
     fn after_effect(
@@ -6024,6 +6139,9 @@ mod tests {
         after_init_fence(&state, &fixture, 1, init.barrier_ids()).unwrap();
         before(&state, &arrive_op, staged_arrive(arrive)).unwrap();
         after(&state, &arrive_op, committed_arrive(arrive, 0, true)).unwrap();
+        state
+            .before_mbarrier_query(&fixture.operation(5, mask), &[arrive.barrier_id()])
+            .unwrap();
 
         before(&state, &fixture.operation(3, mask), staged_arrive(arrive)).unwrap_err();
         before(
@@ -6049,6 +6167,53 @@ mod tests {
             state.snapshot(arrive.barrier_id()).lifecycle(),
             StrictMbarrierLifecycle::CompletedUnconsumed
         );
+    }
+
+    #[test]
+    fn first_test_reports_the_arrive_that_skipped_an_unwaited_phase() {
+        let fixture = BarrierFixture::new();
+        let state = SyncCheckLaunchState::new();
+        let mask = WarpMask::from_lanes([0]).unwrap();
+        let init =
+            plan_physical_mbarrier_init(&fixture.context, &fixture.pointer, mask, 1).unwrap();
+        let arrive =
+            plan_physical_mbarrier_arrive(&fixture.context, &fixture.pointer, mask, None, None)
+                .unwrap()
+                .unwrap();
+        let init_op = fixture.operation(0, mask);
+        before(&state, &init_op, OperationEffect::MbarrierInit(&init)).unwrap();
+        after(&state, &init_op, OperationEffect::MbarrierInit(&init)).unwrap();
+        after_init_fence(&state, &fixture, 1, init.barrier_ids()).unwrap();
+        for generation in 0..3 {
+            let arrive_op = fixture.operation(2 + generation, mask);
+            before(&state, &arrive_op, staged_arrive(arrive)).unwrap();
+            after(
+                &state,
+                &arrive_op,
+                committed_arrive(arrive, generation, true),
+            )
+            .unwrap();
+        }
+        assert_eq!(state.result().status(), SyncCheckStatus::Clean);
+
+        for sequence in [5, 6] {
+            state
+                .before_mbarrier_query(&fixture.operation(sequence, mask), &[arrive.barrier_id()])
+                .unwrap_err();
+        }
+
+        let result = state.result();
+        assert_eq!(result.findings().len(), 1);
+        let finding = &result.findings()[0];
+        assert_eq!(finding.operation(), fixture.operation(3, mask).id());
+        assert_eq!(finding.effect(), SyncCheckEffectKind::MbarrierArrive);
+        assert!(matches!(
+            finding.error(),
+            SyncCheckProtocolError::Mbarrier(StrictMbarrierError::ArriveBeforeConsumption {
+                generation: 0,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -6725,6 +6890,22 @@ mod tests {
                     )?;
                     warp.mbarrier_init_fence(Some(&fence_op))?;
                     warp.finish_operation(&fence_op)?;
+
+                    let test_op = warp.begin_operation(
+                        warp.context().with_active_mask(one_lane),
+                        StaticOpId::new(214),
+                        OperationKind::Barrier,
+                        [],
+                    )?;
+                    let (ready, _) = warp.mbarrier_test_wait_instruction::<false>(
+                        Some(&test_op),
+                        &pointer,
+                        one_lane,
+                        &WarpValue::splat(0),
+                        true,
+                    )?;
+                    assert_eq!(ready[0], 0);
+                    warp.finish_operation(&test_op)?;
 
                     let complete_op = warp.begin_operation(
                         warp.context().with_active_mask(two_lanes),

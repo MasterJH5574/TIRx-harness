@@ -4160,6 +4160,13 @@ impl<M: EngineMode> WarpEngine<M> {
             .iter()
             .map(|(plan, _, phase)| (plan.barrier_id(), *phase))
             .collect::<Vec<_>>();
+        if let Some(operation) = operation {
+            let barrier_ids = physical_requests
+                .iter()
+                .map(|&(barrier_id, _)| barrier_id)
+                .collect::<Vec<_>>();
+            M::before_mbarrier_query(self.kernel.mode_state(), operation, &barrier_ids)?;
+        }
         self.kernel
             .services()
             .mbarriers()

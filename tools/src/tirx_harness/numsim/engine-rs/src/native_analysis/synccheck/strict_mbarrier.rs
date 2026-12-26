@@ -663,6 +663,47 @@ struct ProtocolState {
     slots: Arc<BTreeMap<PhysicalBarrierId, Arc<StrictSlot>>>,
     outstanding_tokens: Arc<BTreeMap<StrictMbarrierCompletionTokenId, CompletionTokenRecord>>,
     next_token_id: u64,
+    /// Kept beside the slots and by address, so neither `mbarrier.inval` nor a
+    /// new `mbarrier.init` forgets a wait or a skipped phase.
+    observations: Arc<BTreeMap<PhysicalBarrierId, BarrierObservation>>,
+}
+
+/// What the run has shown so far about waits on one barrier address.
+///
+/// Consumption protects a waiter that sees only the phase parity: it can miss
+/// a phase that is skipped. A barrier nobody waits on has no such waiter, but
+/// only the end of the run proves that. Until then the first skip is kept, and
+/// the first wait or test raises it.
+#[derive(Clone)]
+enum BarrierObservation {
+    Waited,
+    Skipped(Arc<StrictMbarrierSkippedPhase>),
+}
+
+/// First phase of a barrier that ended without a wait, and the error it is if
+/// any thread waits on that barrier in this run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StrictMbarrierSkippedPhase {
+    error: StrictMbarrierError,
+    by_completion: bool,
+}
+
+impl StrictMbarrierSkippedPhase {
+    pub(crate) const fn error(&self) -> &StrictMbarrierError {
+        &self.error
+    }
+
+    /// Whether the skipping arrive came from an asynchronous completion.
+    pub(crate) const fn by_completion(&self) -> bool {
+        self.by_completion
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrivalSource {
+    Arrive,
+    ArriveDrop,
+    Completion,
 }
 
 #[derive(Clone)]
@@ -677,6 +718,9 @@ struct StrictSlot {
     phase: StrictPhase,
     waiters: BTreeMap<(u64, usize), StrictMbarrierWaiter>,
     buffered_transactions: BTreeMap<u64, BufferedTransactions>,
+    /// Pending-arrival raises issued after the current phase completed; they
+    /// belong to the next one.
+    buffered_arrival_increments: u64,
     init_witness: SharedWitness,
     init_fence_witness: SharedWitness,
     completion_witness: SharedWitness,
@@ -717,6 +761,7 @@ pub(crate) struct StrictMbarrierSemanticState {
 struct StrictMbarrierSlotSemanticState {
     expected_arrivals: u64,
     pending_arrival_increments: u64,
+    buffered_arrival_increments: u64,
     generation: u64,
     current_phase: u64,
     init_fenced: bool,
@@ -736,6 +781,33 @@ impl StrictMbarrierProtocol {
         Self::default()
     }
 
+    /// Record that a thread waits on or tests this barrier, whatever phase it
+    /// asks for and whatever the answer is. Raises the phase skipped earlier.
+    /// Returns whether this is the first wait on the barrier.
+    pub(crate) fn observe_wait(
+        &self,
+        barrier_id: PhysicalBarrierId,
+    ) -> Result<bool, StrictMbarrierError> {
+        self.state
+            .lock()
+            .expect("strict mbarrier mutex poisoned")
+            .observe_wait(barrier_id)
+    }
+
+    /// The first phase skipped on a barrier that nobody has waited on yet.
+    pub(crate) fn skipped_phase(
+        &self,
+        barrier_id: PhysicalBarrierId,
+    ) -> Option<Arc<StrictMbarrierSkippedPhase>> {
+        let state = self.state.lock().expect("strict mbarrier mutex poisoned");
+        match state.observations.get(&barrier_id) {
+            Some(BarrierObservation::Skipped(skipped)) => Some(Arc::clone(skipped)),
+            Some(BarrierObservation::Waited) | None => None,
+        }
+    }
+
+    /// State that decides every later transition. The observations are left
+    /// out: the fixed-program verifier declares all waited barriers up front.
     pub(crate) fn semantic_state(&self) -> StrictMbarrierSemanticState {
         let state = self.state.lock().expect("strict mbarrier mutex poisoned");
         let slots = state
@@ -747,6 +819,7 @@ impl StrictMbarrierProtocol {
                     StrictMbarrierSlotSemanticState {
                         expected_arrivals: slot.expected_arrivals,
                         pending_arrival_increments: slot.phase.pending_arrival_increments,
+                        buffered_arrival_increments: slot.buffered_arrival_increments,
                         generation: slot.generation,
                         current_phase: slot.current_phase,
                         init_fenced: slot.init_fenced,
@@ -913,7 +986,26 @@ impl StrictMbarrierProtocol {
             0,
             StrictMbarrierOperation::Arrive,
             shared_witness(witness),
-            false,
+            ArrivalSource::Arrive,
+        )
+    }
+
+    /// Apply the arrive-on of an asynchronous operation that has completed.
+    pub(crate) fn arrive_on_completion(
+        &self,
+        barrier_id: PhysicalBarrierId,
+        warp_id: usize,
+        arrival_count: u64,
+        witness: Option<DynamicOpId>,
+    ) -> Result<StrictMbarrierEffect, StrictMbarrierError> {
+        self.arrive_impl(
+            barrier_id,
+            warp_id,
+            arrival_count,
+            0,
+            StrictMbarrierOperation::Arrive,
+            shared_witness(witness),
+            ArrivalSource::Completion,
         )
     }
 
@@ -932,16 +1024,16 @@ impl StrictMbarrierProtocol {
             expected_transactions,
             StrictMbarrierOperation::ArriveExpectTx,
             shared_witness(witness),
-            false,
+            ArrivalSource::Arrive,
         )
     }
 
     /// Add a transaction-byte expectation without consuming an arrival.
     ///
-    /// A completed generation may advance only after a matching wait has
-    /// consumed it. This is stricter than the numeric hub by design: the
-    /// checker owns phase-reuse safety while independently reproducing the
-    /// numeric counter transition for every legal operation.
+    /// On a barrier with a waiter, a completed generation may advance only
+    /// after a matching wait has consumed it. This is stricter than the numeric
+    /// hub by design: the checker owns phase-reuse safety while independently
+    /// reproducing the numeric counter transition for every legal operation.
     pub fn expect_tx(
         &self,
         barrier_id: PhysicalBarrierId,
@@ -960,17 +1052,20 @@ impl StrictMbarrierProtocol {
                     operation,
                     witness: witness.clone(),
                 })?;
-        if slot.lifecycle == StrictMbarrierLifecycle::CompletedUnconsumed {
-            return Err(StrictMbarrierError::ExpectTxBeforeConsumption {
-                barrier_id,
-                generation: slot.generation,
-                completion_witness: slot.completion_witness.clone(),
-                witness,
-            });
-        }
-
         let mut candidate = slot.as_ref().clone();
-        if candidate.lifecycle == StrictMbarrierLifecycle::Consumed {
+        if candidate.lifecycle == StrictMbarrierLifecycle::CompletedUnconsumed {
+            state.skip_unconsumed(
+                barrier_id,
+                StrictMbarrierError::ExpectTxBeforeConsumption {
+                    barrier_id,
+                    generation: candidate.generation,
+                    completion_witness: candidate.completion_witness.clone(),
+                    witness: witness.clone(),
+                },
+                false,
+            )?;
+        }
+        if candidate.lifecycle != StrictMbarrierLifecycle::Pending {
             candidate.start_next_generation(barrier_id, operation, witness.as_ref())?;
         }
         debug_assert_eq!(candidate.lifecycle, StrictMbarrierLifecycle::Pending);
@@ -1008,7 +1103,11 @@ impl StrictMbarrierProtocol {
                 StrictMbarrierOperation::Arrive
             },
             shared_witness(witness),
-            drop,
+            if drop {
+                ArrivalSource::ArriveDrop
+            } else {
+                ArrivalSource::Arrive
+            },
         )
     }
 
@@ -1020,7 +1119,7 @@ impl StrictMbarrierProtocol {
         expected_transactions: u64,
         operation: StrictMbarrierOperation,
         witness: SharedWitness,
-        drop: bool,
+        source: ArrivalSource,
     ) -> Result<StrictMbarrierEffect, StrictMbarrierError> {
         if arrival_count == 0 {
             return Ok(StrictMbarrierEffect::default());
@@ -1035,22 +1134,25 @@ impl StrictMbarrierProtocol {
                     operation,
                     witness: witness.clone(),
                 })?;
-        if slot.lifecycle == StrictMbarrierLifecycle::CompletedUnconsumed {
-            return Err(StrictMbarrierError::ArriveBeforeConsumption {
-                barrier_id,
-                generation: slot.generation,
-                completion_witness: slot.completion_witness.clone(),
-                witness,
-            });
-        }
-
         let mut candidate = slot.as_ref().clone();
-        if candidate.lifecycle == StrictMbarrierLifecycle::Consumed {
+        if candidate.lifecycle == StrictMbarrierLifecycle::CompletedUnconsumed {
+            state.skip_unconsumed(
+                barrier_id,
+                StrictMbarrierError::ArriveBeforeConsumption {
+                    barrier_id,
+                    generation: candidate.generation,
+                    completion_witness: candidate.completion_witness.clone(),
+                    witness: witness.clone(),
+                },
+                source == ArrivalSource::Completion,
+            )?;
+        }
+        if candidate.lifecycle != StrictMbarrierLifecycle::Pending {
             candidate.start_next_generation(barrier_id, operation, witness.as_ref())?;
         }
         debug_assert_eq!(candidate.lifecycle, StrictMbarrierLifecycle::Pending);
         let generation = candidate.generation;
-        if drop {
+        if source == ArrivalSource::ArriveDrop {
             candidate.expected_arrivals = candidate
                 .expected_arrivals
                 .checked_sub(arrival_count)
@@ -1144,17 +1246,22 @@ impl StrictMbarrierProtocol {
         if candidate.lifecycle == StrictMbarrierLifecycle::Consumed {
             candidate.start_next_generation(barrier_id, operation, witness.as_ref())?;
         }
-        let raised = candidate
-            .phase
-            .pending_arrival_increments
-            .checked_add(increase)
-            .ok_or_else(|| StrictMbarrierError::CounterOverflow {
-                barrier_id,
-                generation: candidate.generation,
-                counter: "pending arrival",
-                witness: witness.clone(),
-            })?;
-        candidate.phase.pending_arrival_increments = raised;
+        // The phase a raise skips is judged at the deferred arrive-on.
+        let generation = candidate.generation;
+        let raised = if candidate.lifecycle == StrictMbarrierLifecycle::CompletedUnconsumed {
+            &mut candidate.buffered_arrival_increments
+        } else {
+            &mut candidate.phase.pending_arrival_increments
+        };
+        *raised =
+            raised
+                .checked_add(increase)
+                .ok_or_else(|| StrictMbarrierError::CounterOverflow {
+                    barrier_id,
+                    generation,
+                    counter: "pending arrival",
+                    witness: witness.clone(),
+                })?;
         Arc::make_mut(&mut state.slots).insert(barrier_id, Arc::new(candidate));
         Ok(())
     }
@@ -1352,6 +1459,7 @@ impl StrictMbarrierProtocol {
             });
         }
         let mut state = self.state.lock().expect("strict mbarrier mutex poisoned");
+        state.observe_wait(barrier_id)?;
         let slot =
             state
                 .slots
@@ -1425,6 +1533,7 @@ impl StrictMbarrierProtocol {
     ) -> Result<StrictMbarrierWaitOutcome, StrictMbarrierError> {
         let witness = shared_witness(witness);
         let mut state = self.state.lock().expect("strict mbarrier mutex poisoned");
+        state.observe_wait(barrier_id)?;
         let slot =
             state
                 .slots
@@ -1514,6 +1623,42 @@ impl StrictMbarrierProtocol {
 }
 
 impl ProtocolState {
+    fn observe_wait(&mut self, barrier_id: PhysicalBarrierId) -> Result<bool, StrictMbarrierError> {
+        match self.observations.get(&barrier_id) {
+            Some(BarrierObservation::Waited) => Ok(false),
+            Some(BarrierObservation::Skipped(skipped)) => Err(skipped.error.clone()),
+            None => {
+                Arc::make_mut(&mut self.observations)
+                    .insert(barrier_id, BarrierObservation::Waited);
+                Ok(true)
+            }
+        }
+    }
+
+    /// End a completed phase that no wait consumed. This is `error` now if the
+    /// barrier has a waiter, and at its first wait otherwise.
+    fn skip_unconsumed(
+        &mut self,
+        barrier_id: PhysicalBarrierId,
+        error: StrictMbarrierError,
+        by_completion: bool,
+    ) -> Result<(), StrictMbarrierError> {
+        match self.observations.get(&barrier_id) {
+            Some(BarrierObservation::Waited) => Err(error),
+            Some(BarrierObservation::Skipped(_)) => Ok(()),
+            None => {
+                Arc::make_mut(&mut self.observations).insert(
+                    barrier_id,
+                    BarrierObservation::Skipped(Arc::new(StrictMbarrierSkippedPhase {
+                        error,
+                        by_completion,
+                    })),
+                );
+                Ok(())
+            }
+        }
+    }
+
     fn init_one(
         &mut self,
         barrier_id: PhysicalBarrierId,
@@ -1605,6 +1750,7 @@ impl StrictSlot {
             phase: StrictPhase::default(),
             waiters: BTreeMap::new(),
             buffered_transactions: BTreeMap::new(),
+            buffered_arrival_increments: 0,
             init_witness: witness,
             init_fence_witness: None,
             completion_witness: None,
@@ -1636,6 +1782,7 @@ impl StrictSlot {
         self.lifecycle = StrictMbarrierLifecycle::Pending;
         self.phase = StrictPhase {
             completed_transactions: buffered_transactions,
+            pending_arrival_increments: std::mem::take(&mut self.buffered_arrival_increments),
             ..StrictPhase::default()
         };
         self.completion_witness = None;
@@ -1849,6 +1996,7 @@ mod tests {
             StrictMbarrierLifecycle::CompletedUnconsumed
         );
 
+        protocol.observe_wait(barrier_id()).unwrap();
         let attempted = witness(1, 2);
         let error = protocol
             .arrive(barrier_id(), 1, 1, Some(attempted.clone()))
@@ -1917,6 +2065,7 @@ mod tests {
         protocol
             .arrive(barrier_id(), 0, 1, Some(witness(0, 1)))
             .unwrap();
+        protocol.observe_wait(barrier_id()).unwrap();
         let before = protocol.snapshot(barrier_id());
 
         assert!(matches!(
@@ -1935,6 +2084,87 @@ mod tests {
         assert_eq!(next.generation(), Some(1));
         assert_eq!(next.arrival_count(), 0);
         assert_eq!(next.expected_transactions(), 64);
+    }
+
+    #[test]
+    fn first_wait_raises_the_first_phase_skipped_without_a_waiter() {
+        let protocol = StrictMbarrierProtocol::new();
+        init(&protocol, 1);
+        for sequence in 1..4 {
+            let effect = protocol
+                .arrive(barrier_id(), 1, 1, Some(witness(1, sequence)))
+                .unwrap();
+            assert_eq!(effect.completed_generation(), Some(sequence - 1));
+        }
+        protocol.expect_tx(barrier_id(), 64, None).unwrap();
+        let skipped = StrictMbarrierError::ArriveBeforeConsumption {
+            barrier_id: barrier_id(),
+            generation: 0,
+            completion_witness: Some(Arc::new(witness(1, 1))),
+            witness: Some(Arc::new(witness(1, 2))),
+        };
+
+        // Another barrier is another matter, and a copy keeps the record.
+        assert!(protocol.observe_wait(second_barrier_id()).unwrap());
+        let copy = protocol.clone();
+        for phase in [0, 1] {
+            assert_eq!(
+                copy.wait(barrier_id(), phase, 0, None),
+                Err(skipped.clone())
+            );
+        }
+        assert_eq!(
+            copy.acquire_completed(barrier_id(), Some(2), None),
+            Err(skipped.clone())
+        );
+        assert_eq!(copy.observe_wait(barrier_id()), Err(skipped.clone()));
+
+        // Neither the end of this lifetime nor a new one forgets it.
+        protocol.invalidate_many(&[barrier_id()], None).unwrap();
+        assert_eq!(
+            protocol.wait(barrier_id(), 0, 0, None),
+            Err(skipped.clone())
+        );
+        protocol.init(barrier_id(), 1, None).unwrap();
+        assert_eq!(protocol.wait(barrier_id(), 1, 0, None), Err(skipped));
+    }
+
+    #[test]
+    fn any_earlier_wait_makes_a_skipped_phase_an_error_at_once() {
+        let protocol = StrictMbarrierProtocol::new();
+        init(&protocol, 1);
+        // Phase one is vacuously complete after init: nothing is consumed.
+        protocol.wait(barrier_id(), 1, 0, None).unwrap();
+        protocol.arrive(barrier_id(), 1, 1, None).unwrap();
+        assert!(matches!(
+            protocol.arrive(barrier_id(), 1, 1, None),
+            Err(StrictMbarrierError::ArriveBeforeConsumption { generation: 0, .. })
+        ));
+        assert!(protocol.skipped_phase(barrier_id()).is_none());
+    }
+
+    #[test]
+    fn a_raise_after_completion_belongs_to_the_next_unwaited_phase() {
+        let protocol = StrictMbarrierProtocol::new();
+        init(&protocol, 1);
+        protocol.arrive(barrier_id(), 0, 1, None).unwrap();
+
+        protocol
+            .increase_pending_arrivals(barrier_id(), 1, None)
+            .unwrap();
+        let token = protocol.capture_completion(barrier_id(), None).unwrap();
+        assert_eq!(token.generation(), 1);
+        protocol.complete_tx(&token, 0, None).unwrap();
+        let deferred = protocol
+            .arrive_on_completion(barrier_id(), 0, 1, None)
+            .unwrap();
+        assert_eq!(deferred.completed_generation(), None);
+        assert!(protocol
+            .skipped_phase(barrier_id())
+            .unwrap()
+            .by_completion());
+        let own = protocol.arrive(barrier_id(), 0, 1, None).unwrap();
+        assert_eq!(own.completed_generation(), Some(1));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::runtime::RuntimeBuffer;
 use crate::{
     AnalysisGapKind, CompletionActionEffect, CompletionEffect, EngineError, OperationContext,
     OperationEffect, OperationKind, PhysicalAccessDescriptor, PhysicalAccessKind,
-    PhysicalAccessSpace, PhysicalAllocationId, PhysicalByteSpan, WarpMask,
+    PhysicalAccessSpace, PhysicalAllocationId, PhysicalBarrierId, PhysicalByteSpan, WarpMask,
 };
 
 /// Minimal identity needed to reuse one single-lane global-read analysis event.
@@ -425,6 +425,16 @@ pub(crate) trait EngineModeImpl: Send + Sync + 'static {
         _state: &Self::LaunchState,
         _operation: &OperationContext,
         _effect: OperationEffect<'_>,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Observe the barriers of one nonblocking mbarrier test before it reads
+    /// them, whatever it will answer.
+    fn before_mbarrier_query(
+        _state: &Self::LaunchState,
+        _operation: &OperationContext,
+        _barrier_ids: &[PhysicalBarrierId],
     ) -> Result<(), EngineError> {
         Ok(())
     }

@@ -164,6 +164,9 @@ pub struct MbarrierCausalState {
     /// Derived from the physical barrier's completion outcome. This one
     /// generation can remain observable through arbitrarily many primary phases.
     conditional_completed_generation: Option<u64>,
+    /// The strict protocol let a phase end that nobody waited for. It rejects
+    /// the first later wait, so no consumption order is left to validate.
+    unwaited: bool,
     /// Generations below this were retired by the window
     /// (`RETAINED_MBARRIER_GENERATIONS`); a lookup below it reports
     /// `ReleasePayloadRetired` instead of a protocol violation.
@@ -643,6 +646,7 @@ impl SyncCausalityTracker {
                 init_fence_clock: None,
                 generations: BTreeMap::new(),
                 conditional_completed_generation: None,
+                unwaited: false,
                 retired_below: 0,
             },
         );
@@ -675,6 +679,13 @@ impl SyncCausalityTracker {
             barrier_ids.push(barrier_id);
         }
         Ok((fence_clock, barrier_ids))
+    }
+
+    /// Allow phases of this barrier to follow each other without a wait.
+    pub(crate) fn mbarrier_admit_unwaited(&mut self, barrier_id: PhysicalBarrierId) {
+        if let Some(barrier) = self.barriers.get_mut(&barrier_id) {
+            barrier.unwaited = true;
+        }
     }
 
     /// Add one synchronous arrival's event clock to a generation release.
@@ -985,6 +996,7 @@ impl SyncCausalityTracker {
                 init_fence_clock: None,
                 generations: BTreeMap::new(),
                 conditional_completed_generation: None,
+                unwaited: false,
                 retired_below: 0,
             },
         );
@@ -1167,7 +1179,7 @@ impl SyncCausalityTracker {
         operation: MbarrierCausalUse,
         use_clock: &SyncVectorClock,
     ) -> Result<(), SyncCausalityError> {
-        let Some(prior_generation) = generation.checked_sub(1) else {
+        let Some(prior_generation) = generation.checked_sub(1).filter(|_| !barrier.unwaited) else {
             return Ok(());
         };
         Self::validate_consumption_clock(
