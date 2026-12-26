@@ -333,7 +333,8 @@ pub(crate) fn raw_tcgen05_mma_integer<const MASKS: usize>(
     let a = if let Some(metadata) = metadata {
         let (metadata_lane, metadata_column) = raw_tcgen05_address(metadata, 0, 0)?;
         if metadata_column % 2 != 0 || metadata_lane != raw_tcgen05_address(destination, 0, 0)?.0 {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTmem,
                 "sparse TI16 metadata requires two-column alignment and matching datapath lanes",
             ));
         }

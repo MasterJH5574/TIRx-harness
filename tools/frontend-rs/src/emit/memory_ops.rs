@@ -290,8 +290,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_cp_async_body(&mut self, parts: &CpAsyncParts, source_op_id: i64) -> AResult<()> {
-        let destination =
-            self.emit_raw_shared_pointer(&parts.destination, None, "ctx.active_mask()")?;
+        let destination = self.naming_operand("destination", |emitter| {
+            emitter.emit_raw_shared_pointer(&parts.destination, None, "ctx.active_mask()")
+        })?;
         if let Some(cache_policy) = &parts.cache_policy {
             self.emit_expr(cache_policy)?;
         }
@@ -326,8 +327,9 @@ impl<'a> Emitter<'a> {
         } else {
             variant = cp_async_variant(parts.byte_count, "");
         }
-        let source =
-            self.emit_address_pointer(&parts.source, "global", None, &source_access_mask)?;
+        let source = self.naming_operand("source", |emitter| {
+            emitter.emit_address_pointer(&parts.source, "global", None, &source_access_mask)
+        })?;
         let arguments = format!(
             "({}, {}{})",
             abi::address("v2::Shared", &abi::cloned(&destination.code), None),

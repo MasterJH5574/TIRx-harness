@@ -1886,12 +1886,16 @@ impl<'a> Emitter<'a> {
         report_pattern: i64,
         scope: Option<&str>,
     ) -> AResult<()> {
-        let destination =
-            self.decoded_shared_pointer(destination_expression, &format!("{op_name}.dst_mem"))?;
-        let barrier_pointer =
-            self.decoded_shared_pointer(barrier_expression, &format!("{op_name}.mbar"))?;
+        let destination = self.naming_operand("destination", |emitter| {
+            emitter.decoded_shared_pointer(destination_expression, &format!("{op_name}.dst_mem"))
+        })?;
+        let barrier_pointer = self.naming_operand("barrier", |emitter| {
+            emitter.decoded_shared_pointer(barrier_expression, &format!("{op_name}.mbar"))
+        })?;
         let source = if matches!(path, BulkPath::SharedToCluster) {
-            self.decoded_shared_pointer(source_expression, &format!("{op_name}.src_mem"))?
+            self.naming_operand("source", |emitter| {
+                emitter.decoded_shared_pointer(source_expression, &format!("{op_name}.src_mem"))
+            })?
         } else {
             let source = self.emit_expr(source_expression)?;
             let source_space = if matches!(path, BulkPath::G2sCluster) {
@@ -1899,12 +1903,14 @@ impl<'a> Emitter<'a> {
             } else {
                 "global"
             };
-            self.emit_address_pointer(
-                source_expression,
-                source_space,
-                Some(source),
-                "ctx.active_mask()",
-            )?
+            self.naming_operand("source", |emitter| {
+                emitter.emit_address_pointer(
+                    source_expression,
+                    source_space,
+                    Some(source),
+                    "ctx.active_mask()",
+                )
+            })?
         };
         if [&destination, &source, &barrier_pointer]
             .iter()
@@ -2005,15 +2011,18 @@ impl<'a> Emitter<'a> {
     ) -> AResult<()> {
         let mut destination = self.emit_expr(destination_expression)?;
         if destination.rust_type != "PhysicalPtr" {
-            destination = self.emit_address_pointer(
-                destination_expression,
-                "global",
-                Some(destination),
-                "ctx.active_mask()",
-            )?;
+            destination = self.naming_operand("destination", |emitter| {
+                emitter.emit_address_pointer(
+                    destination_expression,
+                    "global",
+                    Some(destination),
+                    "ctx.active_mask()",
+                )
+            })?;
         }
-        let source =
-            self.decoded_shared_pointer(source_expression, &format!("{op_name}.src_mem"))?;
+        let source = self.naming_operand("source", |emitter| {
+            emitter.decoded_shared_pointer(source_expression, &format!("{op_name}.src_mem"))
+        })?;
         if destination.rust_type != "PhysicalPtr" || source.rust_type != "PhysicalPtr" {
             return unsupported(format!(
                 "{op_name} pointers must resolve to physical addresses"
@@ -2067,15 +2076,18 @@ impl<'a> Emitter<'a> {
     ) -> AResult<()> {
         let mut destination = self.emit_expr(destination_expression)?;
         if destination.rust_type != "PhysicalPtr" {
-            destination = self.emit_address_pointer(
-                destination_expression,
-                "global",
-                Some(destination),
-                "ctx.active_mask()",
-            )?;
+            destination = self.naming_operand("destination", |emitter| {
+                emitter.emit_address_pointer(
+                    destination_expression,
+                    "global",
+                    Some(destination),
+                    "ctx.active_mask()",
+                )
+            })?;
         }
-        let source =
-            self.decoded_shared_pointer(source_expression, &format!("{op_name}.src_mem"))?;
+        let source = self.naming_operand("source", |emitter| {
+            emitter.decoded_shared_pointer(source_expression, &format!("{op_name}.src_mem"))
+        })?;
         if destination.rust_type != "PhysicalPtr" {
             return unsupported(format!(
                 "{op_name} destination must resolve to a physical address"

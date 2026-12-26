@@ -2524,13 +2524,17 @@ impl<'a> Emitter<'a> {
         let context = region.context.clone();
         let issue_mask = region.mask.clone();
         let result = (|| -> AResult<()> {
-            let shared = self.raw_tma_shared_data_pointer(decoded, &facts.shared_source)?;
+            let shared = self.naming_operand("destination", |emitter| {
+                emitter.raw_tma_shared_data_pointer(decoded, &facts.shared_source)
+            })?;
             let barrier_source = &facts.barrier_source;
-            let barrier = if dtype_of(barrier_source)? == "uint32" {
-                self.emit_raw_shared_pointer(barrier_source, None, "ctx.active_mask()")?
-            } else {
-                self.shared_pointer(barrier_source, &format!("{op_name} mbarrier pointer"))?
-            };
+            let barrier = self.naming_operand("barrier", |emitter| {
+                if dtype_of(barrier_source)? == "uint32" {
+                    emitter.emit_raw_shared_pointer(barrier_source, None, "ctx.active_mask()")
+                } else {
+                    emitter.shared_pointer(barrier_source, &format!("{op_name} mbarrier pointer"))
+                }
+            })?;
             let barrier_name = self.control_name("raw_tma_mbarrier_pointer");
             self.emit_line(&format!("let {barrier_name} = ({}).clone();", barrier.code));
             let barrier = RustValue::new(barrier_name, "PhysicalPtr", barrier.uniformity);
@@ -2665,7 +2669,9 @@ impl<'a> Emitter<'a> {
         let context = region.context.clone();
         let issue_mask = region.mask.clone();
         let result = (|| -> AResult<()> {
-            let shared = self.raw_tma_shared_data_pointer(decoded, shared_source)?;
+            let shared = self.naming_operand("source", |emitter| {
+                emitter.raw_tma_shared_data_pointer(decoded, shared_source)
+            })?;
             let (instruction, specialization) =
                 if tma_base(&op_name) == "tirx.ptx.cp_reduce_async_bulk_tensor" {
                     let reduction = decoded.modifier("redop")?;

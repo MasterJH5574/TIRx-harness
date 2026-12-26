@@ -2656,7 +2656,8 @@ pub fn discard(
     address.require_ptx_space_for_mask(PtxStateSpace::Global, mask)?;
     for lane in mask {
         if address.lane_physical_byte_offset(lane, 128)? % 128 != 0 {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedCacheRange,
                 "discard requires a 128-byte aligned address",
             ));
         }

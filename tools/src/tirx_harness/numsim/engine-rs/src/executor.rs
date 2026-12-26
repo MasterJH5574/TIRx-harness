@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
@@ -81,38 +82,139 @@ fn pending_cluster_claim_poll_interval(worker_count: usize) -> usize {
 pub(crate) type WarpFuture =
     Pin<Box<dyn Future<Output = Result<(), EngineError>> + Send + 'static>>;
 
+/// `text` as a JSON string.
+fn json_string(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '"' | '\\' => quoted.extend(['\\', character]),
+            control if control < ' ' => {
+                quoted.push_str(&format!("\\u{:04x}", u32::from(control)));
+            }
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Names the operand of a failed step; see [`EngineError::with_operand`].
+pub(crate) trait NameOperand {
+    fn operand(self, name: &'static str) -> Self;
+}
+
+impl<T> NameOperand for Result<T, EngineError> {
+    #[inline]
+    fn operand(self, name: &'static str) -> Self {
+        self.map_err(|error| error.with_operand(name))
+    }
+}
+
 /// Stable display prefix retained when a compatibility caller has only the
 /// rendered error.
 pub const OUT_OF_BOUNDS_ERROR_PREFIX: &str = "out-of-bounds access: ";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OutOfBoundsError {
-    details: String,
+macro_rules! error_types {
+    ($($variant:ident => $name:literal,)+) => {
+        /// Why an operation has no valid result. A reader that decides what an error
+        /// proves about the kernel uses this type (`error_type` in a report), never the
+        /// text. A new variant needs a decision there: pith-rl's `ERROR_TYPES`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum ErrorType {
+            $($variant,)+
+        }
+
+        impl ErrorType {
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+    };
 }
 
-impl OutOfBoundsError {
-    pub fn new(details: impl Into<String>) -> Self {
+error_types! {
+    // Out of bounds: the access leaves its buffer or allocation.
+    OutsideMemory => "outside_memory",
+    // Outside the array that the access names, which can be one of several in one
+    // allocation: the address can lie in a neighbour.
+    OutsideArray => "outside_array",
+    NullAddress => "null_address",
+    // The arithmetic of an address left the engine's integers.
+    AddressOverflow => "address_overflow",
+    // Outside the extent of a `tvm_access_ptr`, which need not be the buffer's.
+    OutsideDeclaredRange => "outside_declared_range",
+    // Past the end of the CTA's whole shared memory.
+    OutsideSharedMemory => "outside_shared_memory",
+    // Inside the CTA's shared memory, but in no declared view.
+    OutsideDeclaredViews => "outside_declared_views",
+    // A CTA that is not in the cluster.
+    OutsideCluster => "outside_cluster",
+    // A coordinate outside what the TensorMap declares.
+    OutsideTensorMap => "outside_tensor_map",
+    // Outside the lanes or columns of tensor memory.
+    OutsideTmem => "outside_tmem",
+    // Outside the region of tensor memory that a view of the engine covers.
+    OutsideTmemRegion => "outside_tmem_region",
+    // Alignment, by what accesses the address.
+    MisalignedLoad => "misaligned_load",
+    MisalignedStore => "misaligned_store",
+    MisalignedAtomic => "misaligned_atomic",
+    MisalignedCopy => "misaligned_copy",
+    MisalignedMatrixRow => "misaligned_matrix_row",
+    MisalignedBarrier => "misaligned_barrier",
+    MisalignedCacheRange => "misaligned_cache_range",
+    MisalignedDescriptor => "misaligned_descriptor",
+    MisalignedTensorMap => "misaligned_tensor_map",
+    MisalignedTma => "misaligned_tma",
+    MisalignedTmaBox => "misaligned_tma_box",
+    MisalignedTmem => "misaligned_tmem",
+    MisalignedView => "misaligned_view",
+    // Tensor memory outside every live allocation.
+    TmemNotAllocated => "tmem_not_allocated",
+    // The copies of one block scale hold different values.
+    ScaleCopiesDiffer => "scale_copies_differ",
+    // An instruction descriptor that the PTX ISA does not define.
+    InvalidDescriptor => "invalid_descriptor",
+}
+
+/// The reason of an [`ErrorType`], and the lane where it is known. The text
+/// ends with the lane, which `reason` leaves out for a reader that has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedError {
+    error_type: ErrorType,
+    details: String,
+    lane: Option<u8>,
+}
+
+impl TypedError {
+    pub fn new(error_type: ErrorType, details: impl Into<String>) -> Self {
         Self {
+            error_type,
             details: details.into(),
+            lane: None,
         }
     }
 
-    pub fn details(&self) -> &str {
-        &self.details
-    }
-
-    fn with_context(self, context: impl fmt::Display) -> Self {
-        Self::new(format!("{context}{}", self.details))
+    fn with_context(mut self, context: impl fmt::Display) -> Self {
+        self.details.insert_str(0, &context.to_string());
+        self
     }
 }
 
-impl fmt::Display for OutOfBoundsError {
+impl fmt::Display for TypedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{OUT_OF_BOUNDS_ERROR_PREFIX}{}", self.details)
+        f.write_str(&self.details)?;
+        match self.lane {
+            Some(lane) => write!(f, " on lane {lane}"),
+            None => Ok(()),
+        }
     }
 }
 
-impl Error for OutOfBoundsError {}
+impl Error for TypedError {}
 
 pub(crate) fn native_worker_builder(name: String) -> thread::Builder {
     thread::Builder::new()
@@ -696,12 +798,13 @@ impl ClusterBarrierParticipantExitEvidence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineError(EngineErrorKind);
 
-/// The operand an error is about, the element of it, and the tensor-memory
-/// bytes that were read for that element.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What an error is about, as far as the place that raised it knows: the
+/// operand, the element of it and the tensor-memory bytes that were read for
+/// that element.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ErrorSubject {
-    pub(crate) operand: &'static str,
-    pub(crate) index: usize,
+    pub(crate) operand: Option<Cow<'static, str>>,
+    pub(crate) index: Option<usize>,
     pub(crate) cells: Vec<TmemByte>,
 }
 
@@ -791,7 +894,9 @@ pub(crate) enum EngineErrorKind {
     AnalysisIncomplete {
         kind: &'static str,
     },
-    OutOfBounds(OutOfBoundsError),
+    OutOfBounds(TypedError),
+    /// Another operation without a valid result.
+    Refused(TypedError),
     Message(String),
 }
 
@@ -960,8 +1065,110 @@ impl EngineError {
         Self::from_kind(EngineErrorKind::AnalysisIncomplete { kind })
     }
 
-    pub(crate) fn out_of_bounds(details: impl Into<String>) -> Self {
-        Self::from_kind(EngineErrorKind::OutOfBounds(OutOfBoundsError::new(details)))
+    pub fn out_of_bounds(error_type: ErrorType, details: impl Into<String>) -> Self {
+        Self::from_kind(EngineErrorKind::OutOfBounds(TypedError::new(
+            error_type, details,
+        )))
+    }
+
+    /// An operation without a valid result, for another reason than its bounds.
+    pub fn refused(error_type: ErrorType, details: impl Into<String>) -> Self {
+        Self::from_kind(EngineErrorKind::Refused(TypedError::new(
+            error_type, details,
+        )))
+    }
+
+    /// Name the lane of a typed error, at the end of its text.
+    pub fn on_lane(mut self, lane: usize) -> Self {
+        if let EngineErrorKind::OutOfBounds(error) | EngineErrorKind::Refused(error) = &mut self.0 {
+            error.lane = u8::try_from(lane).ok();
+        }
+        self
+    }
+
+    /// The type of the innermost error, or None: such an error proves nothing.
+    pub(crate) fn error_type(&self) -> Option<ErrorType> {
+        match self.kind() {
+            EngineErrorKind::OutOfBounds(error) | EngineErrorKind::Refused(error) => {
+                Some(error.error_type)
+            }
+            EngineErrorKind::Context { source, .. }
+            | EngineErrorKind::WarpFailed { source, .. } => source.error_type(),
+            EngineErrorKind::Memory(error)
+            | EngineErrorKind::AddressSpace(AddressSpaceError::Memory(error)) => match error {
+                MemoryError::ViewOutOfBounds { .. } | MemoryError::AccessOutOfBounds { .. } => {
+                    Some(ErrorType::OutsideMemory)
+                }
+                MemoryError::OffsetOverflow => Some(ErrorType::AddressOverflow),
+                _ => None,
+            },
+            EngineErrorKind::AddressSpace(
+                AddressSpaceError::TmemRegionOutOfBounds { .. }
+                | AddressSpaceError::TmemCellByteOutOfBounds { .. },
+            ) => Some(ErrorType::OutsideTmemRegion),
+            EngineErrorKind::TmaSharedAddressMisaligned { .. } => Some(ErrorType::MisalignedTma),
+            EngineErrorKind::TmemAccess(error)
+                if error.kind() == crate::TmemAccessErrorKind::OutOfBounds =>
+            {
+                Some(ErrorType::OutsideMemory)
+            }
+            _ => self.tmem_access().map(|_| ErrorType::TmemNotAllocated),
+        }
+    }
+
+    /// The access of tensor memory that no live allocation covers.
+    pub(crate) fn tmem_access(&self) -> Option<&crate::TmemAccessError> {
+        match self.kind() {
+            EngineErrorKind::TmemAccess(error) => Some(error),
+            EngineErrorKind::Synchronization(error)
+            | EngineErrorKind::CompletionFailed { source: error, .. } => error.tmem_access(),
+            EngineErrorKind::Context { source, .. }
+            | EngineErrorKind::WarpFailed { source, .. } => source.tmem_access(),
+            _ => None,
+        }
+        .filter(|error| error.kind() == crate::TmemAccessErrorKind::OutsideLiveAllocation)
+    }
+
+    /// The lane of the innermost typed error.
+    pub(crate) fn lane(&self) -> Option<u8> {
+        match self.kind() {
+            EngineErrorKind::OutOfBounds(error) | EngineErrorKind::Refused(error) => error.lane,
+            EngineErrorKind::Context { source, .. }
+            | EngineErrorKind::WarpFailed { source, .. } => source.lane(),
+            _ => None,
+        }
+    }
+
+    /// The engine's own reason: the text without the warp, the operation, the
+    /// lane and the label of the error's class, which a report has as fields.
+    pub(crate) fn reason(&self) -> String {
+        match self.kind() {
+            EngineErrorKind::WarpFailed { source, .. } => source.reason(),
+            EngineErrorKind::Context {
+                context,
+                operation,
+                source,
+                ..
+            } => match operation {
+                Some(_) => source.reason(),
+                None => format!("{context}{}", source.reason()),
+            },
+            EngineErrorKind::OutOfBounds(error) => {
+                format!("{OUT_OF_BOUNDS_ERROR_PREFIX}{}", error.details)
+            }
+            EngineErrorKind::Refused(error) => error.details.clone(),
+            // A site number says nothing beside the loop's line.
+            EngineErrorKind::NativeLoopIterationLimitExceeded { limit, .. } => format!(
+                "the loop did not end within {limit} iterations, the simulator's own limit for one loop"
+            ),
+            EngineErrorKind::Synchronization(source)
+            | EngineErrorKind::CompletionFailed { source, .. } => match source.tmem_access() {
+                Some(access) => access.to_string(),
+                None => source.to_string(),
+            },
+            EngineErrorKind::TmemAccess(source) => source.to_string(),
+            _ => self.to_string(),
+        }
     }
 
     pub(crate) fn is_out_of_bounds(&self) -> bool {
@@ -982,6 +1189,9 @@ impl EngineError {
         match self.0 {
             EngineErrorKind::OutOfBounds(error) => {
                 Self::from_kind(EngineErrorKind::OutOfBounds(error.with_context(context)))
+            }
+            EngineErrorKind::Refused(error) => {
+                Self::from_kind(EngineErrorKind::Refused(error.with_context(context)))
             }
             EngineErrorKind::Message(message) => Self::message(format!("{context}{message}")),
             kind => Self::from_kind(EngineErrorKind::Context {
@@ -1019,6 +1229,21 @@ impl EngineError {
         })
     }
 
+    /// Name the operand an error is about, unless a nearer place named it.
+    #[cold]
+    pub(crate) fn with_operand(self, operand: impl Into<Cow<'static, str>>) -> Self {
+        if self
+            .subject()
+            .is_some_and(|subject| subject.operand.is_some())
+        {
+            return self;
+        }
+        self.with_subject(ErrorSubject {
+            operand: Some(operand.into()),
+            ..ErrorSubject::default()
+        })
+    }
+
     /// Attach the operand and the memory cells an error is about without
     /// changing its kind or message.
     pub(crate) fn with_subject(self, subject: ErrorSubject) -> Self {
@@ -1050,7 +1275,25 @@ impl EngineError {
             .operation_context()
             .map(OperationContext::id)
             .or_else(|| self.synchronization_operations().first());
-        let mut facts = vec![format!("\"kind\":\"{}\"", engine_error_kind(self))];
+        let mut facts = vec![
+            format!("\"kind\":\"{}\"", engine_error_kind(self)),
+            format!("\"reason\":{}", json_string(&self.reason())),
+        ];
+        if let Some(error_type) = self.error_type() {
+            facts.push(format!("\"error_type\":\"{}\"", error_type.name()));
+        }
+        if let Some(lane) = self.lane() {
+            facts.push(format!("\"lane\":{lane}"));
+        }
+        if let Some(source_op_id) = self
+            .tmem_access()
+            .and_then(crate::TmemAccessError::released_by)
+        {
+            let kernel = operation.map_or(0, crate::DynamicOpId::kernel_index);
+            facts.push(format!(
+                "\"released_by\":{{\"kernel_index\":{kernel},\"source_op_id\":{source_op_id}}}"
+            ));
+        }
         if let Some(id) = operation {
             facts.push(format!(
                 "\"operation\":{{\"kernel_index\":{},\"global_warp_id\":{},\"per_warp_sequence\":{},\"source_op_id\":{}}}",
@@ -1072,12 +1315,17 @@ impl EngineError {
                     )
                 })
                 .collect::<Vec<_>>();
-            facts.push(format!(
-                "\"subject\":{{\"operand\":\"{}\",\"index\":{},\"cells\":[{}]}}",
-                subject.operand,
-                subject.index,
-                cells.join(",")
-            ));
+            let mut fields = Vec::new();
+            if let Some(operand) = &subject.operand {
+                fields.push(format!("\"operand\":{}", json_string(operand)));
+            }
+            if let Some(index) = subject.index {
+                fields.push(format!("\"index\":{index}"));
+            }
+            if !cells.is_empty() {
+                fields.push(format!("\"cells\":[{}]", cells.join(",")));
+            }
+            facts.push(format!("\"subject\":{{{}}}", fields.join(",")));
         }
         format!("{self}\nnumsim-facts: {{{}}}", facts.join(","))
     }
@@ -1209,7 +1457,7 @@ impl fmt::Display for EngineError {
             ),
             EngineErrorKind::NativeLoopIterationLimitExceeded { label, limit } => write!(
                 f,
-                "generated {label} exceeded configured native loop iteration budget {limit}"
+                "{label} did not end within {limit} iterations, the simulator's own limit for one loop"
             ),
             EngineErrorKind::Context {
                 context, source, ..
@@ -1286,7 +1534,10 @@ impl fmt::Display for EngineError {
             EngineErrorKind::AnalysisIncomplete { kind } => {
                 write!(f, "{kind} requires an unmodeled analysis contract")
             }
-            EngineErrorKind::OutOfBounds(source) => source.fmt(f),
+            EngineErrorKind::OutOfBounds(source) => {
+                write!(f, "{OUT_OF_BOUNDS_ERROR_PREFIX}{source}")
+            }
+            EngineErrorKind::Refused(source) => source.fmt(f),
             EngineErrorKind::Message(message) => f.write_str(message),
         }
     }
@@ -1302,7 +1553,7 @@ impl Error for EngineError {
             EngineErrorKind::Synchronization(source) => Some(source.as_ref()),
             EngineErrorKind::CompletionFailed { source, .. } => Some(source.as_ref()),
             EngineErrorKind::TmemAccess(source) => Some(source),
-            EngineErrorKind::OutOfBounds(source) => Some(source),
+            EngineErrorKind::OutOfBounds(source) | EngineErrorKind::Refused(source) => Some(source),
             _ => None,
         }
     }
@@ -1354,7 +1605,7 @@ pub(crate) fn engine_error_kind(error: &EngineError) -> &'static str {
         EngineErrorKind::PtxContractViolation(_) => "ptx_contract_violation",
         EngineErrorKind::AnalysisIncomplete { .. } => "analysis_incomplete",
         EngineErrorKind::OutOfBounds(_) => "oob",
-        EngineErrorKind::Message(_) => "engine_error",
+        EngineErrorKind::Refused(_) | EngineErrorKind::Message(_) => "engine_error",
     }
 }
 
@@ -2435,8 +2686,8 @@ mod tests {
         };
         let error = EngineError::message("copies disagree")
             .with_subject(ErrorSubject {
-                operand: "B",
-                index: 5,
+                operand: Some("B".into()),
+                index: Some(5),
                 cells: vec![cell(5, Some(127)), cell(37, None)],
             })
             .with_located_operation(&operation);
@@ -2447,6 +2698,7 @@ mod tests {
             error.text_with_facts(),
             concat!(
                 "warp 41 failed: copies disagree\nnumsim-facts: {\"kind\":\"engine_error\",",
+                "\"reason\":\"copies disagree\",",
                 "\"operation\":{\"kernel_index\":0,\"global_warp_id\":41,",
                 "\"per_warp_sequence\":12,\"source_op_id\":146},",
                 "\"subject\":{\"operand\":\"B\",\"index\":5,\"cells\":[",
@@ -2455,6 +2707,40 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn a_typed_error_reports_its_parts_apart_from_its_text() {
+        let operation = OperationContext::new(
+            crate::DynamicOpId::new(0, 3, 1, crate::StaticOpId::new(9), []),
+            crate::OperationKind::AsyncIssue,
+            crate::WarpMask::EMPTY,
+        );
+        let error = EngineError::refused(ErrorType::MisalignedCopy, "copy \"x\" is not aligned")
+            .on_lane(4)
+            .with_operand("destination")
+            // The nearest place has named the operand.
+            .with_operand("address")
+            .with_operation_context(&operation);
+        let error = EngineError::warp_failed(3, error);
+        assert!(error
+            .to_string()
+            .ends_with("copy \"x\" is not aligned on lane 4"));
+        assert_eq!(engine_error_kind(&error), "engine_error");
+        assert_eq!(error.error_type(), Some(ErrorType::MisalignedCopy));
+        assert_eq!(error.reason(), "copy \"x\" is not aligned");
+        let (_, facts) = error
+            .text_with_facts()
+            .split_once("\nnumsim-facts: ")
+            .map(|(text, facts)| (text.to_owned(), facts.to_owned()))
+            .unwrap();
+        assert!(facts.contains(
+            r#""reason":"copy \"x\" is not aligned","error_type":"misaligned_copy","lane":4"#
+        ));
+        assert!(facts.contains(r#""subject":{"operand":"destination"}"#));
+        // An error without a type proves nothing, and says so by having none.
+        assert_eq!(EngineError::message("not modeled").error_type(), None);
+    }
+
     use crate::scheduling::{poll_recheck_waker, reschedule};
     use crate::{CompletionProgress, GlobalMemory, LaunchTopology, WarpMask};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2534,7 +2820,8 @@ mod tests {
     fn out_of_bounds_kind_survives_warp_context_and_rendering() {
         let error = EngineError::warp_failed(
             3,
-            EngineError::out_of_bounds("negative buffer index -1 on lane 7"),
+            EngineError::out_of_bounds(ErrorType::OutsideMemory, "negative buffer index -1")
+                .on_lane(7),
         );
 
         assert!(error.is_out_of_bounds());

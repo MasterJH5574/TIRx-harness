@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 import pytest
 
@@ -10,37 +12,43 @@ from tirx_harness.numsim.errors import InvalidLaunchError, UnsupportedTIRxError
 from tvm_tirx.script import tirx as T
 
 
-@T.function
-def typed_host_encoded_tensor_map_store(output: T.Tensor((32,), "int32")):
-    tensor_map: T.let[T.Ptr(T.TensorMap())] = T.stack_alloca("tensormap", 1)
-    T.cuda.tensormap_encode_tiled(
-        tensor_map,
-        output.data,
-        32,
-        32,
-        1,
-        descriptor_dtype="int32",
-        rank=1,
-        interleave=0,
-        swizzle=0,
-        l2_promotion=2,
-        oob_fill=0,
-        force_cu_dtype=-1,
-    )
-    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
-    lane = T.cuda.lane_id()
-    shared = T.alloc_shared((32,), "int32")
-    shared[lane] = lane
-    T.cuda.warp_sync()
-    T.ptx.fence.proxy.async_.shared__cta()
-    if lane == 0:
-        T.evaluate(
-            T.ptx["cp.async.bulk.tensor.1d.global.shared::cta.tile.bulk_group"](
-                T.address_of(tensor_map), 0, T.address_of(shared[0])
-            )
+def _typed_host_tensor_map_store(elements):
+    @T.function
+    def typed_store(output: T.Tensor((32,), "int32")):
+        tensor_map: T.let[T.Ptr(T.TensorMap())] = T.stack_alloca("tensormap", 1)
+        T.cuda.tensormap_encode_tiled(
+            tensor_map,
+            output.data,
+            elements,
+            32,
+            1,
+            descriptor_dtype="int32",
+            rank=1,
+            interleave=0,
+            swizzle=0,
+            l2_promotion=2,
+            oob_fill=0,
+            force_cu_dtype=-1,
         )
-        T.ptx.cp.async_.bulk.commit_group()
-        T.ptx.cp.async_.bulk.wait_group.read(0)
+        T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+        lane = T.cuda.lane_id()
+        shared = T.alloc_shared((32,), "int32")
+        shared[lane] = lane
+        T.cuda.warp_sync()
+        T.ptx.fence.proxy.async_.shared__cta()
+        if lane == 0:
+            T.evaluate(
+                T.ptx["cp.async.bulk.tensor.1d.global.shared::cta.tile.bulk_group"](
+                    T.address_of(tensor_map), 0, T.address_of(shared[0])
+                )
+            )
+            T.ptx.cp.async_.bulk.commit_group()
+            T.ptx.cp.async_.bulk.wait_group.read(0)
+
+    return typed_store
+
+
+typed_host_encoded_tensor_map_store = _typed_host_tensor_map_store(32)
 
 
 def _typed_host_tensor_map_2d(swizzle=3):
@@ -95,6 +103,17 @@ def test_typed_tensor_maps_are_accepted_by_native_checkers(checker):
 def test_typed_tensor_map_modes_are_validated(tmp_path):
     with pytest.raises(UnsupportedTIRxError, match="swizzle enum value 99"):
         numsim.transpile(_typed_host_tensor_map_2d(swizzle=99), cache_dir=tmp_path)
+
+
+def test_an_error_in_a_tensor_map_names_the_map_and_the_line_that_declares_it(tmp_path):
+    module = numsim.transpile(_typed_host_tensor_map_store(64), cache_dir=tmp_path)
+    with pytest.raises(numsim.NumSimExecutionError, match="requires 256 global bytes") as error:
+        numsim.Engine().run(module, {"output": np.zeros(32, dtype=np.int32)})
+    details = error.value.finding["details"]
+    assert details["subject"]["operand"] == "tensor_map"
+    lines, first = inspect.getsourcelines(_typed_host_tensor_map_store)
+    declared = first + next(i for i, line in enumerate(lines) if "tensormap_encode_tiled" in line)
+    assert details["operation"]["source"]["source_span"]["line"] == declared
 
 
 def _typed_host_tensor_map_box(box_inner, swizzle):
@@ -155,6 +174,9 @@ def test_tensor_map_the_driver_rejects_is_an_error_in_every_checker(box_inner, s
         (finding,) = report.findings
         assert finding.kind == "invalid_launch"
         assert "cuTensorMapEncodeTiled rejects" in finding.message
+        lines, first = inspect.getsourcelines(_typed_host_tensor_map_box)
+        declared = first + next(i for i, line in enumerate(lines) if "encode_tiled" in line)
+        assert finding.details["source_anchor"]["source_span"]["line"] == declared
     with pytest.raises(InvalidLaunchError, match=reason):
         numsim.transpile(kernel)
 

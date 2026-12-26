@@ -1630,9 +1630,12 @@ impl<'a> Emitter<'a> {
         self.emit_line(&format!("{call};"));
     }
 
-    /// The pointer of a shared source the analysis retained.
+    /// The pointer of a shared source the analysis retained, a barrier unless
+    /// the caller names another operand.
     fn emit_sync_shared_pointer(&mut self, source: &ObjectRef) -> AResult<RustValue> {
-        self.emit_address_pointer(source, "shared", None, "ctx.active_mask()")
+        self.naming_operand(self.operand_name.unwrap_or("barrier"), |emitter| {
+            emitter.emit_address_pointer(source, "shared", None, "ctx.active_mask()")
+        })
     }
 
     pub(super) fn emit_scope_barrier(&mut self, scope: &str, source_op_id: i64) -> AResult<()> {
@@ -1706,7 +1709,9 @@ impl<'a> Emitter<'a> {
         self.indent += 1;
         let barrier = &args[0];
         let pointer = if dtype_of(barrier)? == "uint32" {
-            self.emit_raw_shared_pointer(barrier, None, "ctx.active_mask()")?
+            self.naming_operand("barrier", |emitter| {
+                emitter.emit_raw_shared_pointer(barrier, None, "ctx.active_mask()")
+            })?
         } else {
             self.shared_pointer(barrier, "mbarrier.try_wait pointer")?
         };
@@ -2393,8 +2398,12 @@ impl<'a> Emitter<'a> {
         context: Option<&str>,
         source_op_id: i64,
     ) -> AResult<()> {
-        let response = self.emit_sync_shared_pointer(response)?;
-        let barrier = self.emit_sync_shared_pointer(barrier)?;
+        let response = self.naming_operand("response", |emitter| {
+            emitter.emit_sync_shared_pointer(response)
+        })?;
+        let barrier = self.naming_operand("barrier", |emitter| {
+            emitter.emit_sync_shared_pointer(barrier)
+        })?;
         let multicast = if decoded.modifier("multicast")?.is_empty() {
             "false"
         } else {

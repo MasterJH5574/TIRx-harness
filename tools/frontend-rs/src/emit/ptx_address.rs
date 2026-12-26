@@ -401,8 +401,9 @@ impl<'a> Emitter<'a> {
         let rank = self.emit_expr(&parts.rank)?;
         let rank = self.as_i64(rank)?;
         let rank = self.as_warp_value(rank);
+        let locate = self.naming_operand("CTA rank", |this| this.locate_operand_error());
         self.emit_line(&format!(
-            "if ctx.active_mask().into_iter().any(|lane| {}[lane] < 0_i64 || usize::try_from({}[lane]).ok().map_or(true, |rank| rank >= ctx.topology().ctas_per_cluster())) {{ return Err(EngineError::message(\"mapa CTA rank is outside the active cluster\")); }}",
+            "if ctx.active_mask().into_iter().any(|lane| {}[lane] < 0_i64 || usize::try_from({}[lane]).ok().map_or(true, |rank| rank >= ctx.topology().ctas_per_cluster())) {{ return Err(EngineError::refused(ErrorType::OutsideCluster, \"mapa CTA rank is outside the active cluster\")){locate}; }}",
             rank.code, rank.code
         ));
         if parts.address_bits == 32 {

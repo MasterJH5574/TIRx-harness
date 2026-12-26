@@ -1,3 +1,4 @@
+use crate::executor::NameOperand;
 use std::mem::size_of;
 
 use crate::memory::{OwnerPrivateWriteSession, ReadSource, SharedReadSession};
@@ -26,9 +27,11 @@ pub fn store_physical_ptr_u32(
     let first_lane = mask.first_active().ok_or_else(|| {
         EngineError::message("cannot store through a physical pointer with an empty mask")
     })?;
-    let byte_offset = pointer.lane_write_byte_offset(first_lane, 4)?;
+    let byte_offset = pointer
+        .lane_write_byte_offset(first_lane, 4)
+        .operand("address")?;
     for lane in mask {
-        let lane_offset = pointer.lane_write_byte_offset(lane, 4)?;
+        let lane_offset = pointer.lane_write_byte_offset(lane, 4).operand("address")?;
         if lane_offset != byte_offset {
             return Err(EngineError::message(format!(
                 "physical pointer store is lane-varying: lane {first_lane} has byte offset {byte_offset}, lane {lane} has {lane_offset}"
@@ -67,15 +70,18 @@ pub(crate) fn runtime_scalar_lane_offsets(
     let byte_len = runtime_buffer_byte_len(buffer);
     let offset = |lane: usize| {
         let element_index = usize::try_from(indices[lane]).map_err(|_| {
-            EngineError::out_of_bounds(format!(
-                "negative buffer index {} on lane {lane}",
-                indices[lane]
-            ))
+            EngineError::out_of_bounds(
+                crate::ErrorType::OutsideArray,
+                format!("negative buffer index {}", indices[lane]),
+            )
+            .on_lane(lane)
         })?;
         element_byte_offset_with_len(element_index, itemsize, lane, byte_len)
     };
     if uniform_lane_value(indices, mask).is_some() {
-        let first_lane = mask.first_active().expect("a uniform value has an active lane");
+        let first_lane = mask
+            .first_active()
+            .expect("a uniform value has an active lane");
         return offset(first_lane).map(LaneOffsets::Uniform);
     }
     let mut offsets = WarpValue::splat(0_usize);
@@ -118,19 +124,27 @@ pub(crate) fn element_byte_offset_with_len(
     byte_len: usize,
 ) -> Result<usize, EngineError> {
     let byte_offset = element_index.checked_mul(itemsize).ok_or_else(|| {
-        EngineError::out_of_bounds(format!(
-            "buffer element offset overflow at index {element_index} on lane {lane}"
-        ))
+        EngineError::out_of_bounds(
+            crate::ErrorType::AddressOverflow,
+            format!("buffer element offset overflow at index {element_index}"),
+        )
+        .on_lane(lane)
     })?;
     let byte_end = byte_offset.checked_add(itemsize).ok_or_else(|| {
-        EngineError::out_of_bounds(format!(
-            "buffer element end overflow at index {element_index} on lane {lane}"
-        ))
+        EngineError::out_of_bounds(
+            crate::ErrorType::AddressOverflow,
+            format!("buffer element end overflow at index {element_index}"),
+        )
+        .on_lane(lane)
     })?;
     if byte_end > byte_len {
-        return Err(EngineError::out_of_bounds(format!(
-            "buffer element {element_index} ({itemsize} bytes) is outside {byte_len} bytes on lane {lane}"
-        )));
+        return Err(EngineError::out_of_bounds(
+            crate::ErrorType::OutsideArray,
+            format!(
+                "buffer element {element_index} ({itemsize} bytes) is outside {byte_len} bytes"
+            ),
+        )
+        .on_lane(lane));
     }
     Ok(byte_offset)
 }
@@ -211,7 +225,10 @@ pub fn resolve_runtime_physical_access(
         RuntimeBuffer::Global(view) => {
             checked_runtime_view_end(view.byte_len(), byte_offset, byte_len, lane)?;
             let absolute = view.byte_offset().checked_add(byte_offset).ok_or_else(|| {
-                EngineError::out_of_bounds("global physical byte offset overflow")
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "global physical byte offset overflow",
+                )
             })?;
             resolved_runtime_span(
                 PhysicalAccessSpace::Global,
@@ -232,16 +249,22 @@ pub fn resolve_runtime_physical_access(
                 .get(context.global_cta_id())
                 .ok_or_else(|| EngineError::message("shared-memory CTA allocation is missing"))?;
             let absolute = view_offset.checked_add(byte_offset).ok_or_else(|| {
-                EngineError::out_of_bounds("shared physical byte offset overflow")
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "shared physical byte offset overflow",
+                )
             })?;
-            let absolute_end = view_offset
-                .checked_add(view_end)
-                .ok_or_else(|| EngineError::out_of_bounds("shared physical byte end overflow"))?;
+            let absolute_end = view_offset.checked_add(view_end).ok_or_else(|| {
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "shared physical byte end overflow",
+                )
+            })?;
             if absolute_end > allocation.byte_len() {
-                return Err(EngineError::out_of_bounds(format!(
-                    "shared physical byte range [{absolute}, {absolute_end}) exceeds allocation {} bytes on lane {lane}",
+                return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, format!(
+                    "shared physical byte range [{absolute}, {absolute_end}) exceeds allocation {} bytes",
                     allocation.byte_len()
-                )));
+                )).on_lane(lane));
             }
             resolved_runtime_span(
                 PhysicalAccessSpace::Shared,
@@ -269,21 +292,29 @@ pub fn resolve_runtime_physical_access(
                 EngineError::message("remote shared-memory CTA allocation is missing")
             })?;
             let view_offset = usize::try_from(byte_offsets[lane]).map_err(|_| {
-                EngineError::out_of_bounds(format!(
-                    "negative remote shared byte offset on lane {lane}"
-                ))
+                EngineError::out_of_bounds(
+                    crate::ErrorType::OutsideMemory,
+                    "negative remote shared byte offset",
+                )
+                .on_lane(lane)
             })?;
             let absolute = view_offset.checked_add(byte_offset).ok_or_else(|| {
-                EngineError::out_of_bounds("remote shared physical byte offset overflow")
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "remote shared physical byte offset overflow",
+                )
             })?;
             let absolute_end = view_offset.checked_add(view_end).ok_or_else(|| {
-                EngineError::out_of_bounds("remote shared physical byte end overflow")
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "remote shared physical byte end overflow",
+                )
             })?;
             if absolute_end > allocation.byte_len() {
-                return Err(EngineError::out_of_bounds(format!(
-                    "remote shared physical byte range [{absolute}, {absolute_end}) exceeds allocation {} bytes on lane {lane}",
+                return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, format!(
+                    "remote shared physical byte range [{absolute}, {absolute_end}) exceeds allocation {} bytes",
                     allocation.byte_len()
-                )));
+                )).on_lane(lane));
             }
             resolved_runtime_span(
                 PhysicalAccessSpace::Shared,
@@ -310,22 +341,34 @@ pub fn resolve_runtime_physical_access(
             let lane_base = lane
                 .checked_mul(allocation.bytes_per_lane())
                 .ok_or_else(|| {
-                    EngineError::out_of_bounds("warp-private lane byte offset overflow")
+                    EngineError::out_of_bounds(
+                        crate::ErrorType::AddressOverflow,
+                        "warp-private lane byte offset overflow",
+                    )
                 })?;
             let relative = view_offset.checked_add(byte_offset).ok_or_else(|| {
-                EngineError::out_of_bounds("warp-private view byte offset overflow")
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "warp-private view byte offset overflow",
+                )
             })?;
-            let relative_end = view_offset
-                .checked_add(view_end)
-                .ok_or_else(|| EngineError::out_of_bounds("warp-private view byte end overflow"))?;
+            let relative_end = view_offset.checked_add(view_end).ok_or_else(|| {
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "warp-private view byte end overflow",
+                )
+            })?;
             if relative_end > allocation.bytes_per_lane() {
-                return Err(EngineError::out_of_bounds(format!(
-                    "warp-private physical byte range [{relative}, {relative_end}) exceeds {} bytes per lane on lane {lane}",
+                return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, format!(
+                    "warp-private physical byte range [{relative}, {relative_end}) exceeds {} bytes per lane",
                     allocation.bytes_per_lane()
-                )));
+                )).on_lane(lane));
             }
             let absolute = lane_base.checked_add(relative).ok_or_else(|| {
-                EngineError::out_of_bounds("warp-private physical byte offset overflow")
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "warp-private physical byte offset overflow",
+                )
             })?;
             let space = if matches!(buffer, RuntimeBuffer::Local { .. }) {
                 PhysicalAccessSpace::Local
@@ -401,13 +444,19 @@ pub fn resolve_runtime_physical_access_at_cta(
                 EngineError::message("shared-memory target CTA allocation is missing")
             })?;
             let absolute = view_offset.checked_add(byte_offset).ok_or_else(|| {
-                EngineError::out_of_bounds("shared physical byte offset overflow")
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "shared physical byte offset overflow",
+                )
             })?;
-            let absolute_end = view_offset
-                .checked_add(view_end)
-                .ok_or_else(|| EngineError::out_of_bounds("shared physical byte end overflow"))?;
+            let absolute_end = view_offset.checked_add(view_end).ok_or_else(|| {
+                EngineError::out_of_bounds(
+                    crate::ErrorType::AddressOverflow,
+                    "shared physical byte end overflow",
+                )
+            })?;
             if absolute_end > allocation.byte_len() {
-                return Err(EngineError::out_of_bounds(format!(
+                return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, format!(
                     "shared physical byte range [{absolute}, {absolute_end}) exceeds allocation {} bytes on target CTA {target_cta_id_in_cluster} lane {lane}",
                     allocation.byte_len()
                 )));
@@ -588,17 +637,23 @@ pub fn resolve_shared_runtime_physical_access_to_cta(
     let allocation = allocations
         .get(target_global)
         .ok_or_else(|| EngineError::message("remote shared-memory CTA allocation is missing"))?;
-    let absolute = view_offset
-        .checked_add(byte_offset)
-        .ok_or_else(|| EngineError::out_of_bounds("remote shared physical byte offset overflow"))?;
-    let absolute_end = view_offset
-        .checked_add(view_end)
-        .ok_or_else(|| EngineError::out_of_bounds("remote shared physical byte end overflow"))?;
+    let absolute = view_offset.checked_add(byte_offset).ok_or_else(|| {
+        EngineError::out_of_bounds(
+            crate::ErrorType::AddressOverflow,
+            "remote shared physical byte offset overflow",
+        )
+    })?;
+    let absolute_end = view_offset.checked_add(view_end).ok_or_else(|| {
+        EngineError::out_of_bounds(
+            crate::ErrorType::AddressOverflow,
+            "remote shared physical byte end overflow",
+        )
+    })?;
     if absolute_end > allocation.byte_len() {
-        return Err(EngineError::out_of_bounds(format!(
-            "remote shared physical byte range [{absolute}, {absolute_end}) exceeds allocation {} bytes on lane {lane}",
+        return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, format!(
+            "remote shared physical byte range [{absolute}, {absolute_end}) exceeds allocation {} bytes",
             allocation.byte_len()
-        )));
+        )).on_lane(lane));
     }
     resolved_runtime_span(
         PhysicalAccessSpace::Shared,
@@ -644,9 +699,11 @@ fn visit_async_copy_element_at_lane_accesses(
     validate_single_lane_async_operation(operation, lane)?;
     if source_in_bounds {
         let source_index = usize::try_from(source_index).map_err(|_| {
-            EngineError::out_of_bounds(format!(
-                "copy_async source index {source_index} is negative on lane {lane}"
-            ))
+            EngineError::out_of_bounds(
+                crate::ErrorType::OutsideArray,
+                format!("copy_async source index {source_index} is negative"),
+            )
+            .on_lane(lane)
         })?;
         let source_offset = element_byte_offset(source, source_index, itemsize, lane)?;
         let source_access = resolve_runtime_physical_access(
@@ -659,9 +716,11 @@ fn visit_async_copy_element_at_lane_accesses(
         )?;
         visit(PhysicalAccessKind::Read, source_access)?;
     } else if !allow_source_zero_fill {
-        return Err(EngineError::out_of_bounds(format!(
-            "copy_async source coordinate is outside its buffer on lane {lane}"
-        )));
+        return Err(EngineError::out_of_bounds(
+            crate::ErrorType::OutsideMemory,
+            "copy_async source coordinate is outside its buffer",
+        )
+        .on_lane(lane));
     }
 
     if !destination_in_bounds {
@@ -671,14 +730,18 @@ fn visit_async_copy_element_at_lane_accesses(
         ) {
             return Ok(0);
         }
-        return Err(EngineError::out_of_bounds(format!(
-            "copy_async destination coordinate is outside its buffer on lane {lane}"
-        )));
+        return Err(EngineError::out_of_bounds(
+            crate::ErrorType::OutsideMemory,
+            "copy_async destination coordinate is outside its buffer",
+        )
+        .on_lane(lane));
     }
     let destination_index = usize::try_from(destination_index).map_err(|_| {
-        EngineError::out_of_bounds(format!(
-            "copy_async destination index {destination_index} is negative on lane {lane}"
-        ))
+        EngineError::out_of_bounds(
+            crate::ErrorType::OutsideArray,
+            format!("copy_async destination index {destination_index} is negative"),
+        )
+        .on_lane(lane)
     })?;
     let destination_offset = element_byte_offset(destination, destination_index, itemsize, lane)?;
 
@@ -828,10 +891,13 @@ impl CompactAsyncCopyAccessPlan {
         let source_capacity = source_buffer_byte_len / itemsize;
         if source_buffer_byte_len % itemsize != 0 || source_semantic_access_count > source_capacity
         {
-            return Err(EngineError::message(format!(
-                "copy_async full-buffer source count {source_semantic_access_count} exceeds \
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideDeclaredRange,
+                format!(
+                    "copy_async full-buffer source count {source_semantic_access_count} exceeds \
                  {source_buffer_byte_len} bytes at item size {itemsize}",
-            )));
+                ),
+            ));
         }
 
         let destination_byte_len = runtime_buffer_byte_len(destination);
@@ -850,9 +916,11 @@ impl CompactAsyncCopyAccessPlan {
             let (source_byte_offset, source_byte_len) = match source_element_base {
                 Some(element_base) => {
                     let element_base = usize::try_from(element_base).map_err(|_| {
-                        EngineError::out_of_bounds(format!(
-                            "copy_async source index {element_base} is negative on lane {lane}"
-                        ))
+                        EngineError::out_of_bounds(
+                            crate::ErrorType::OutsideArray,
+                            format!("copy_async source index {element_base} is negative"),
+                        )
+                        .on_lane(lane)
                     })?;
                     (
                         element_byte_offset(source, element_base, itemsize, lane)?,
@@ -1036,13 +1104,20 @@ fn checked_runtime_view_end(
     byte_len: usize,
     lane: usize,
 ) -> Result<usize, EngineError> {
-    let byte_end = byte_offset
-        .checked_add(byte_len)
-        .ok_or_else(|| EngineError::out_of_bounds("runtime physical byte range overflow"))?;
+    let byte_end = byte_offset.checked_add(byte_len).ok_or_else(|| {
+        EngineError::out_of_bounds(
+            crate::ErrorType::AddressOverflow,
+            "runtime physical byte range overflow",
+        )
+    })?;
     if byte_end > view_len {
-        return Err(EngineError::out_of_bounds(format!(
-            "runtime physical byte range [{byte_offset}, {byte_end}) is outside {view_len} bytes on lane {lane}"
-        )));
+        return Err(EngineError::out_of_bounds(
+            crate::ErrorType::OutsideArray,
+            format!(
+            "runtime physical byte range [{byte_offset}, {byte_end}) is outside {view_len} bytes"
+        ),
+        )
+        .on_lane(lane));
     }
     Ok(byte_end)
 }
@@ -1059,7 +1134,9 @@ fn resolved_runtime_span(
         byte_offset,
         byte_len,
     )
-    .map_err(|error| EngineError::out_of_bounds(error.to_string()))?;
+    .map_err(|error| {
+        EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, error.to_string())
+    })?;
     Ok(ResolvedRuntimePhysicalAccess {
         space,
         proxy_domain,
@@ -1196,9 +1273,11 @@ fn read_runtime_bytes_into_impl(
                 EngineError::message("remote shared-memory CTA allocation is missing")
             })?;
             let view_offset = usize::try_from(byte_offsets[lane]).map_err(|_| {
-                EngineError::out_of_bounds(format!(
-                    "negative remote shared byte offset on lane {lane}"
-                ))
+                EngineError::out_of_bounds(
+                    crate::ErrorType::OutsideMemory,
+                    "negative remote shared byte offset",
+                )
+                .on_lane(lane)
             })?;
             physical.shared().read_remote_cta_bytes_into(
                 requester,
@@ -1376,9 +1455,11 @@ fn write_runtime_bytes_impl(
                 EngineError::message("remote shared-memory CTA allocation is missing")
             })?;
             let view_offset = usize::try_from(byte_offsets[lane]).map_err(|_| {
-                EngineError::out_of_bounds(format!(
-                    "negative remote shared byte offset on lane {lane}"
-                ))
+                EngineError::out_of_bounds(
+                    crate::ErrorType::OutsideMemory,
+                    "negative remote shared byte offset",
+                )
+                .on_lane(lane)
             })?;
             physical.shared().write_remote_cta_bytes(
                 requester,
@@ -1606,9 +1687,11 @@ pub fn invalidate_runtime_bytes(
                 EngineError::message("remote shared-memory CTA allocation is missing")
             })?;
             let view_offset = usize::try_from(byte_offsets[lane]).map_err(|_| {
-                EngineError::out_of_bounds(format!(
-                    "negative remote shared byte offset on lane {lane}"
-                ))
+                EngineError::out_of_bounds(
+                    crate::ErrorType::OutsideMemory,
+                    "negative remote shared byte offset",
+                )
+                .on_lane(lane)
             })?;
             let view = physical.shared().remote_cta_view(
                 requester,
@@ -1673,9 +1756,12 @@ pub fn write_runtime_bytes_with_validity(
         while run_end < bytes.len() && validity[run_end] == valid {
             run_end += 1;
         }
-        let run_offset = byte_offset
-            .checked_add(run_start)
-            .ok_or_else(|| EngineError::out_of_bounds("runtime write byte offset overflow"))?;
+        let run_offset = byte_offset.checked_add(run_start).ok_or_else(|| {
+            EngineError::out_of_bounds(
+                crate::ErrorType::AddressOverflow,
+                "runtime write byte offset overflow",
+            )
+        })?;
         if valid {
             write_runtime_bytes(
                 physical,
@@ -1818,9 +1904,11 @@ pub(crate) fn with_shared_runtime_write_session<R>(
                 EngineError::message(format!("negative remote shared CTA id on lane {lane}"))
             })?;
             let view_offset = usize::try_from(byte_offsets[lane]).map_err(|_| {
-                EngineError::out_of_bounds(format!(
-                    "negative remote shared byte offset on lane {lane}"
-                ))
+                EngineError::out_of_bounds(
+                    crate::ErrorType::OutsideMemory,
+                    "negative remote shared byte offset",
+                )
+                .on_lane(lane)
             })?;
             let topology = context.topology();
             let target = CtaId::new(topology, context.cluster_id(), target_cta_id_in_cluster)?;
@@ -1875,7 +1963,7 @@ pub(crate) fn validate_tma_multicast_mask(
         )));
     }
     if ctas_per_cluster < u64::BITS as usize && (mask >> ctas_per_cluster) != 0 {
-        return Err(EngineError::message(format!(
+        return Err(EngineError::refused(crate::ErrorType::OutsideCluster, format!(
             "copy_async multicast mask 0x{mask:x} names a CTA outside cluster size {ctas_per_cluster}"
         )));
     }
@@ -1922,9 +2010,12 @@ pub fn read_shared_scalar_at_cta<T: RuntimeScalar>(
         ));
     };
     let element_index = usize::try_from(element_index).map_err(|_| {
-        EngineError::out_of_bounds(format!(
-            "negative remote shared element index {element_index} on lane {execution_lane}"
-        ))
+        EngineError::out_of_bounds(
+            crate::ErrorType::OutsideMemory,
+            format!(
+                "negative remote shared element index {element_index} on lane {execution_lane}"
+            ),
+        )
     })?;
     let byte_offset = element_byte_offset(buffer, element_index, T::BYTE_LEN, execution_lane)?;
     let topology = context.topology();
@@ -1961,9 +2052,11 @@ fn fill_async_source_bytes(
     lane: usize,
 ) -> Result<(), EngineError> {
     match fill {
-        AsyncSourceFill::None => Err(EngineError::out_of_bounds(format!(
-            "copy_async source coordinate is outside its buffer on lane {lane}"
-        ))),
+        AsyncSourceFill::None => Err(EngineError::out_of_bounds(
+            crate::ErrorType::OutsideMemory,
+            "copy_async source coordinate is outside its buffer",
+        )
+        .on_lane(lane)),
         AsyncSourceFill::Zero => {
             bytes.fill(0);
             Ok(())
@@ -2049,9 +2142,11 @@ pub fn async_copy_element_at_lane<const ITEMSIZE: usize>(
     let mut bytes = [0_u8; ITEMSIZE];
     if source_in_bounds {
         let source_index = usize::try_from(source_index).map_err(|_| {
-            EngineError::out_of_bounds(format!(
-                "copy_async source index {source_index} is negative on lane {lane}"
-            ))
+            EngineError::out_of_bounds(
+                crate::ErrorType::OutsideArray,
+                format!("copy_async source index {source_index} is negative"),
+            )
+            .on_lane(lane)
         })?;
         let source_offset = element_byte_offset(source, source_index, ITEMSIZE, lane)?;
         read_runtime_bytes_into(physical, context, source, lane, source_offset, &mut bytes)?;
@@ -2068,14 +2163,18 @@ pub fn async_copy_element_at_lane<const ITEMSIZE: usize>(
             // TMA stores suppress out-of-range destination elements.
             return Ok(0);
         }
-        return Err(EngineError::out_of_bounds(format!(
-            "copy_async destination coordinate is outside its buffer on lane {lane}"
-        )));
+        return Err(EngineError::out_of_bounds(
+            crate::ErrorType::OutsideMemory,
+            "copy_async destination coordinate is outside its buffer",
+        )
+        .on_lane(lane));
     }
     let destination_index = usize::try_from(destination_index).map_err(|_| {
-        EngineError::out_of_bounds(format!(
-            "copy_async destination index {destination_index} is negative on lane {lane}"
-        ))
+        EngineError::out_of_bounds(
+            crate::ErrorType::OutsideArray,
+            format!("copy_async destination index {destination_index} is negative"),
+        )
+        .on_lane(lane)
     })?;
     let destination_offset = element_byte_offset(destination, destination_index, ITEMSIZE, lane)?;
 
@@ -2252,37 +2351,44 @@ pub(crate) fn execute_async_copy_element_batch_in_write_session(
             elements[element];
         if source_in_bounds {
             let source_index = usize::try_from(source_index).map_err(|_| {
-                EngineError::out_of_bounds(format!(
-                    "copy_async source index {} is negative on lane {lane}",
-                    source_index
-                ))
+                EngineError::out_of_bounds(
+                    crate::ErrorType::OutsideArray,
+                    format!("copy_async source index {} is negative", source_index),
+                )
+                .on_lane(lane)
             })?;
             if source_index >= source_element_capacity {
                 let source_byte_len = source.byte_len();
-                return Err(EngineError::out_of_bounds(format!(
-                    "buffer element {source_index} ({itemsize} bytes) is outside {source_byte_len} bytes on lane {lane}"
-                )));
+                return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideArray, format!(
+                    "buffer element {source_index} ({itemsize} bytes) is outside {source_byte_len} bytes"
+                )).on_lane(lane));
             }
             source_offsets[element] = source_index * itemsize;
             read_mask_bits |= 1_u32 << element;
         }
 
         if !destination_in_bounds {
-            return Err(EngineError::out_of_bounds(format!(
-                "copy_async destination coordinate is outside its buffer on lane {lane}"
-            )));
+            return Err(EngineError::out_of_bounds(
+                crate::ErrorType::OutsideMemory,
+                "copy_async destination coordinate is outside its buffer",
+            )
+            .on_lane(lane));
         }
         let destination_index = usize::try_from(destination_index).map_err(|_| {
-            EngineError::out_of_bounds(format!(
-                "copy_async destination index {} is negative on lane {lane}",
-                destination_index
-            ))
+            EngineError::out_of_bounds(
+                crate::ErrorType::OutsideArray,
+                format!(
+                    "copy_async destination index {} is negative",
+                    destination_index
+                ),
+            )
+            .on_lane(lane)
         })?;
         if destination_index >= destination_element_capacity {
             let destination_byte_len = writer.byte_len();
-            return Err(EngineError::out_of_bounds(format!(
-                "buffer element {destination_index} ({itemsize} bytes) is outside {destination_byte_len} bytes on lane {lane}"
-            )));
+            return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideArray, format!(
+                "buffer element {destination_index} ({itemsize} bytes) is outside {destination_byte_len} bytes"
+            )).on_lane(lane));
         }
         destination_offsets[element] = destination_index * itemsize;
     }
@@ -2354,9 +2460,11 @@ fn execute_async_copy_element_with_writer(
     };
     if source_in_bounds {
         let source_index = usize::try_from(source_index).map_err(|_| {
-            EngineError::out_of_bounds(format!(
-                "copy_async source index {source_index} is negative on lane {lane}"
-            ))
+            EngineError::out_of_bounds(
+                crate::ErrorType::OutsideArray,
+                format!("copy_async source index {source_index} is negative"),
+            )
+            .on_lane(lane)
         })?;
         let source_offset = element_byte_offset(source, source_index, itemsize, lane)?;
         read_runtime_bytes_into(physical, context, source, lane, source_offset, &mut *bytes)?;
@@ -2372,14 +2480,18 @@ fn execute_async_copy_element_with_writer(
         ) {
             return Ok(0);
         }
-        return Err(EngineError::out_of_bounds(format!(
-            "copy_async destination coordinate is outside its buffer on lane {lane}"
-        )));
+        return Err(EngineError::out_of_bounds(
+            crate::ErrorType::OutsideMemory,
+            "copy_async destination coordinate is outside its buffer",
+        )
+        .on_lane(lane));
     }
     let destination_index = usize::try_from(destination_index).map_err(|_| {
-        EngineError::out_of_bounds(format!(
-            "copy_async destination index {destination_index} is negative on lane {lane}"
-        ))
+        EngineError::out_of_bounds(
+            crate::ErrorType::OutsideArray,
+            format!("copy_async destination index {destination_index} is negative"),
+        )
+        .on_lane(lane)
     })?;
     let destination_offset = element_byte_offset(destination, destination_index, itemsize, lane)?;
     write(destination_offset, bytes)?;
@@ -2583,7 +2695,11 @@ fn load_scalar_lane_impl<T: RuntimeScalar>(
     zero_filled: bool,
 ) -> Result<T, EngineError> {
     let index = usize::try_from(index).map_err(|_| {
-        EngineError::out_of_bounds(format!("negative buffer index {index} on lane {lane}"))
+        EngineError::out_of_bounds(
+            crate::ErrorType::OutsideArray,
+            format!("negative buffer index {index}"),
+        )
+        .on_lane(lane)
     })?;
     let byte_offset = element_byte_offset(buffer, index, T::BYTE_LEN, lane)?;
     let mut bytes = [0_u8; MAX_RUNTIME_SCALAR_BYTES];
@@ -2675,9 +2791,11 @@ pub fn load_warp_private_scalar_at_thread<T: RuntimeScalar>(
         EngineError::message("warp-private owner transport allocation is missing")
     })?;
     let index = usize::try_from(index).map_err(|_| {
-        EngineError::out_of_bounds(format!(
-            "negative warp-private owner transport index {index} on lane {lane}"
-        ))
+        EngineError::out_of_bounds(
+            crate::ErrorType::OutsideMemory,
+            format!("negative warp-private owner transport index {index}"),
+        )
+        .on_lane(lane)
     })?;
     let byte_offset = element_byte_offset(buffer, index, T::BYTE_LEN, lane)?;
     let mut bytes = [0_u8; MAX_RUNTIME_SCALAR_BYTES];
@@ -2970,10 +3088,18 @@ pub fn load_physical_ptr_warp<T: RuntimeScalar>(
     pointer: &PhysicalPtr,
     mask: WarpMask,
 ) -> Result<WarpValue<T>, EngineError> {
-    validate_physical_access(pointer, mask, T::BYTE_LEN, "load")?;
+    validate_physical_access(
+        pointer,
+        mask,
+        T::BYTE_LEN,
+        "load",
+        crate::ErrorType::MisalignedLoad,
+    )?;
     let mut byte_offsets = WarpValue::splat(0_usize);
     for lane in mask {
-        byte_offsets[lane] = pointer.lane_read_byte_offset(lane, T::BYTE_LEN)?;
+        byte_offsets[lane] = pointer
+            .lane_read_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?;
     }
     load_scalar_warp_at_byte_offsets(
         physical,
@@ -2995,10 +3121,18 @@ pub fn store_physical_ptr_warp<T: RuntimeScalar>(
     let byte_offsets = match pointer.plain_access_offsets(None, mask, T::BYTE_LEN, true) {
         Some(byte_offsets) => byte_offsets,
         None => {
-            validate_physical_access(pointer, mask, T::BYTE_LEN, "store")?;
+            validate_physical_access(
+                pointer,
+                mask,
+                T::BYTE_LEN,
+                "store",
+                crate::ErrorType::MisalignedStore,
+            )?;
             let mut byte_offsets = WarpValue::splat(0_usize);
             for lane in mask {
-                byte_offsets[lane] = pointer.lane_write_byte_offset(lane, T::BYTE_LEN)?;
+                byte_offsets[lane] = pointer
+                    .lane_write_byte_offset(lane, T::BYTE_LEN)
+                    .operand("address")?;
             }
             LaneOffsets::from_lanes(&byte_offsets, mask)
         }
@@ -3023,6 +3157,7 @@ fn validate_physical_access(
     mask: WarpMask,
     access_bytes: usize,
     operation: &str,
+    misaligned: crate::ErrorType,
 ) -> Result<(), EngineError> {
     if access_bytes == 0 {
         return Err(EngineError::message(format!(
@@ -3033,10 +3168,17 @@ fn validate_physical_access(
         if matches!(pointer.pointer_space_at_lane(lane)?, PointerSpace::Register) {
             continue;
         }
-        if pointer.lane_physical_byte_offset(lane, access_bytes)? % access_bytes != 0 {
-            return Err(EngineError::message(format!(
-                "{operation} requires {access_bytes}-byte alignment on lane {lane}"
-            )));
+        if pointer
+            .lane_physical_byte_offset(lane, access_bytes)
+            .operand("address")?
+            % access_bytes
+            != 0
+        {
+            return Err(EngineError::refused(
+                misaligned,
+                format!("{operation} requires {access_bytes}-byte alignment"),
+            )
+            .on_lane(lane));
         }
     }
     Ok(())
@@ -3053,7 +3195,9 @@ pub fn raw_load_physical_ptr_warp<T: RuntimeScalar>(
     {
         Some(byte_offsets) => byte_offsets,
         None => LaneOffsets::from_lanes(
-            &pointer.resolve_load_byte_offsets(ptx_space, mask, T::BYTE_LEN)?,
+            &pointer
+                .resolve_load_byte_offsets(ptx_space, mask, T::BYTE_LEN)
+                .operand("address")?,
             mask,
         ),
     };
@@ -3074,19 +3218,32 @@ pub fn raw_load_physical_ptr_warp_atomic<T: RuntimeScalar>(
     mask: WarpMask,
     ptx_space: PtxStateSpace,
 ) -> Result<WarpValue<T>, EngineError> {
-    pointer.require_ptx_space_for_mask(ptx_space, mask)?;
+    pointer
+        .require_ptx_space_for_mask(ptx_space, mask)
+        .operand("address")?;
     let ordering = physical.ordering();
     let access_ranges = atomic_access_ranges(context, pointer, mask, T::BYTE_LEN)?;
     let atomic_access = ordering.begin_atomic_access(*context, access_ranges)?;
     let mut values = WarpValue::splat(T::zero());
     for lane in mask {
-        if pointer.lane_physical_byte_offset(lane, T::BYTE_LEN)? % T::BYTE_LEN != 0 {
-            return Err(EngineError::message(format!(
-                "atomic-coherent load requires {}-byte alignment on lane {lane}",
-                T::BYTE_LEN
-            )));
+        if pointer
+            .lane_physical_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?
+            % T::BYTE_LEN
+            != 0
+        {
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedAtomic,
+                format!(
+                    "atomic-coherent load requires {}-byte alignment",
+                    T::BYTE_LEN
+                ),
+            )
+            .on_lane(lane));
         }
-        let byte_offset = pointer.lane_read_byte_offset(lane, T::BYTE_LEN)?;
+        let byte_offset = pointer
+            .lane_read_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?;
         let bytes = read_runtime_bytes_unordered(
             physical,
             context,
@@ -3111,7 +3268,9 @@ pub fn raw_store_physical_ptr_warp<T: RuntimeScalar>(
     mask: WarpMask,
     ptx_space: PtxStateSpace,
 ) -> Result<(), EngineError> {
-    pointer.require_ptx_space_for_mask(ptx_space, mask)?;
+    pointer
+        .require_ptx_space_for_mask(ptx_space, mask)
+        .operand("address")?;
     store_physical_ptr_warp::<T>(physical, context, pointer, values, mask)
 }
 
@@ -3131,17 +3290,42 @@ fn cp_async_lane_offsets(
     }
     let lane_mask =
         WarpMask::from_lanes([lane]).map_err(|error| EngineError::message(error.to_string()))?;
-    destination.require_ptx_space_for_mask(PtxStateSpace::Shared, lane_mask)?;
-    validate_physical_access(destination, lane_mask, byte_count, "cp.async destination")?;
-    let destination_offset = destination.lane_write_byte_offset(lane, byte_count)?;
+    destination
+        .require_ptx_space_for_mask(PtxStateSpace::Shared, lane_mask)
+        .operand("destination")?;
+    validate_physical_access(
+        destination,
+        lane_mask,
+        byte_count,
+        "cp.async destination",
+        crate::ErrorType::MisalignedCopy,
+    )
+    .operand("destination")?;
+    let destination_offset = destination
+        .lane_write_byte_offset(lane, byte_count)
+        .operand("destination")?;
     let source_offset = if source_bytes != 0 {
-        source.require_ptx_space_for_mask(PtxStateSpace::Global, lane_mask)?;
-        if source.lane_physical_byte_offset(lane, source_bytes)? % byte_count != 0 {
-            return Err(EngineError::message(format!(
-                "cp.async source requires {byte_count}-byte alignment on lane {lane}"
-            )));
+        source
+            .require_ptx_space_for_mask(PtxStateSpace::Global, lane_mask)
+            .operand("source")?;
+        if source
+            .lane_physical_byte_offset(lane, source_bytes)
+            .operand("source")?
+            % byte_count
+            != 0
+        {
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedCopy,
+                format!("cp.async source requires {byte_count}-byte alignment"),
+            )
+            .on_lane(lane)
+            .with_operand("source"));
         }
-        Some(source.lane_read_byte_offset(lane, source_bytes)?)
+        Some(
+            source
+                .lane_read_byte_offset(lane, source_bytes)
+                .operand("source")?,
+        )
     } else {
         None
     };
@@ -3256,14 +3440,24 @@ pub fn raw_store_vector_physical_ptr_warp<T: RuntimeScalar>(
             "vector store requires at least one value",
         ));
     }
-    pointer.require_ptx_space_for_mask(ptx_space, mask)?;
+    pointer
+        .require_ptx_space_for_mask(ptx_space, mask)
+        .operand("address")?;
     let byte_len = T::BYTE_LEN
         .checked_mul(values.len())
         .ok_or_else(|| EngineError::message("vector store byte width overflow"))?;
-    validate_physical_access(pointer, mask, byte_len, "vector store")?;
+    validate_physical_access(
+        pointer,
+        mask,
+        byte_len,
+        "vector store",
+        crate::ErrorType::MisalignedStore,
+    )?;
     let mut byte_offsets = WarpValue::splat(0_usize);
     for lane in mask {
-        byte_offsets[lane] = pointer.lane_write_byte_offset(lane, byte_len)?;
+        byte_offsets[lane] = pointer
+            .lane_write_byte_offset(lane, byte_len)
+            .operand("address")?;
     }
     for lane in mask {
         let mut bytes = vec![0_u8; byte_len];
@@ -3481,13 +3675,21 @@ pub fn raw_atomic_update_physical_ptr_warp<T: RuntimeScalar>(
     ptx_space: PtxStateSpace,
     update: impl Fn(usize, T, T) -> Result<T, EngineError>,
 ) -> Result<WarpValue<T>, EngineError> {
-    pointer.require_ptx_space_for_mask(ptx_space, mask)?;
+    pointer
+        .require_ptx_space_for_mask(ptx_space, mask)
+        .operand("address")?;
     for lane in mask {
-        if pointer.lane_physical_byte_offset(lane, T::BYTE_LEN)? % T::BYTE_LEN != 0 {
-            return Err(EngineError::message(format!(
-                "atomic operation requires {}-byte alignment on lane {lane}",
-                T::BYTE_LEN
-            )));
+        if pointer
+            .lane_physical_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?
+            % T::BYTE_LEN
+            != 0
+        {
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedAtomic,
+                format!("atomic operation requires {}-byte alignment", T::BYTE_LEN),
+            )
+            .on_lane(lane));
         }
     }
     let ordering = physical.ordering();
@@ -3495,7 +3697,9 @@ pub fn raw_atomic_update_physical_ptr_warp<T: RuntimeScalar>(
     let atomic_access = ordering.begin_atomic_access(*context, access_ranges.clone())?;
     let mut previous = WarpValue::splat(T::zero());
     for lane in mask {
-        let byte_offset = pointer.lane_read_write_byte_offset(lane, T::BYTE_LEN)?;
+        let byte_offset = pointer
+            .lane_read_write_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?;
         if let RuntimeBuffer::Global(view) = pointer.buffer() {
             previous[lane] = physical.global().atomic_update_bytes(
                 view,
@@ -3614,7 +3818,9 @@ fn raw_atomic_update_float_vector_physical_ptr_warp<T: RuntimeScalar>(
     component_byte_len: usize,
     update_component: impl Fn(T, usize, &[u8]) -> Result<Vec<u8>, EngineError>,
 ) -> Result<WarpValue<T>, EngineError> {
-    pointer.require_ptx_space_for_mask(ptx_space, mask)?;
+    pointer
+        .require_ptx_space_for_mask(ptx_space, mask)
+        .operand("address")?;
     if component_byte_len == 0 || T::BYTE_LEN % component_byte_len != 0 {
         return Err(EngineError::message(format!(
             "packed atomic operand width {} is not divisible by component width {component_byte_len}",
@@ -3622,11 +3828,20 @@ fn raw_atomic_update_float_vector_physical_ptr_warp<T: RuntimeScalar>(
         )));
     }
     for lane in mask {
-        if pointer.lane_physical_byte_offset(lane, T::BYTE_LEN)? % T::BYTE_LEN != 0 {
-            return Err(EngineError::message(format!(
-                "packed float atomic requires {}-byte alignment on lane {lane}",
-                T::BYTE_LEN,
-            )));
+        if pointer
+            .lane_physical_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?
+            % T::BYTE_LEN
+            != 0
+        {
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedAtomic,
+                format!(
+                    "packed float atomic requires {}-byte alignment",
+                    T::BYTE_LEN,
+                ),
+            )
+            .on_lane(lane));
         }
     }
 
@@ -3635,7 +3850,9 @@ fn raw_atomic_update_float_vector_physical_ptr_warp<T: RuntimeScalar>(
     let atomic_access = ordering.begin_atomic_access(*context, access_ranges.clone())?;
     let mut previous = WarpValue::splat(T::zero());
     for lane in mask {
-        let byte_offset = pointer.lane_read_write_byte_offset(lane, T::BYTE_LEN)?;
+        let byte_offset = pointer
+            .lane_read_write_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?;
         let mut previous_bytes = vec![0_u8; T::BYTE_LEN];
         for component in 0..T::BYTE_LEN / component_byte_len {
             let component_offset = byte_offset + component * component_byte_len;
@@ -3885,13 +4102,21 @@ pub fn raw_atomic_cas_physical_ptr_warp<T: RuntimeScalar>(
     mask: WarpMask,
     ptx_space: PtxStateSpace,
 ) -> Result<WarpValue<T>, EngineError> {
-    pointer.require_ptx_space_for_mask(ptx_space, mask)?;
+    pointer
+        .require_ptx_space_for_mask(ptx_space, mask)
+        .operand("address")?;
     for lane in mask {
-        if pointer.lane_physical_byte_offset(lane, T::BYTE_LEN)? % T::BYTE_LEN != 0 {
-            return Err(EngineError::message(format!(
-                "atomic CAS requires {}-byte alignment on lane {lane}",
-                T::BYTE_LEN
-            )));
+        if pointer
+            .lane_physical_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?
+            % T::BYTE_LEN
+            != 0
+        {
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedAtomic,
+                format!("atomic CAS requires {}-byte alignment", T::BYTE_LEN),
+            )
+            .on_lane(lane));
         }
     }
     let ordering = physical.ordering();
@@ -3899,7 +4124,9 @@ pub fn raw_atomic_cas_physical_ptr_warp<T: RuntimeScalar>(
     let atomic_access = ordering.begin_atomic_access(*context, access_ranges.clone())?;
     let mut previous = WarpValue::splat(T::zero());
     for lane in mask {
-        let byte_offset = pointer.lane_read_write_byte_offset(lane, T::BYTE_LEN)?;
+        let byte_offset = pointer
+            .lane_read_write_byte_offset(lane, T::BYTE_LEN)
+            .operand("address")?;
         if let RuntimeBuffer::Global(view) = pointer.buffer() {
             let mut compare_mismatch = None;
             let attempt =

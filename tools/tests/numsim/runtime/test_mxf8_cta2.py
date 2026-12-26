@@ -33,12 +33,12 @@ def test_raw_mxf8_cta2_rejects_invalid_scale_copies(fault, tmp_path):
     arguments = make_arguments()
     if fault == "missing_replicas":
         kernel = _raw_mxf8_cta2_m128.specialize(REPLICAS=1)
-        diagnostic = "uninitialized|replicas disagree"
+        diagnostic = "uninitialized|hold different values"
     else:
         kernel = raw_mxf8_cta2_m128
         # Every local replica is initialized, but the second CTA's copy is stale.
         arguments["scale_b"][1] = np.uint32(0x7F7F7F7F)
-        diagnostic = "SFB copies disagree across CTAs"
+        diagnostic = "hold different copies of one block scale"
     bindings = {
         name: value.array if isinstance(value, PairedBuffer) else value
         for name, value in arguments.items()

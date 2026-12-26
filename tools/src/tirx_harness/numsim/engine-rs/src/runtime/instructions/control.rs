@@ -413,7 +413,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("exceeded configured native loop iteration budget 2"),
+                .contains("did not end within 2 iterations"),
             "{error}"
         );
         assert_eq!(

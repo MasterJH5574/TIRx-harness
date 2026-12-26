@@ -343,6 +343,7 @@ impl<'a> Emitter<'a> {
             None => self.emit_expr(source.as_ref().unwrap_or(&base))?,
         };
         let pointer = self.control_name("local_operand");
+        let locate = self.locate_operand_error();
         if value.rust_type == "PhysicalPtr" || converted {
             let value = self.emit_raw_generic_pointer(value, active_mask)?;
             let resolved = if converted {
@@ -351,13 +352,13 @@ impl<'a> Emitter<'a> {
                 format!("local_operand(&physical, {active_mask})")
             };
             self.emit_line(&format!(
-                "let {pointer} = physical_ptr_byte_offset(&({}), &WarpValue::splat({offset}_i64), 1_usize, {active_mask})?.{resolved}?;",
+                "let {pointer} = physical_ptr_byte_offset(&({}), &WarpValue::splat({offset}_i64), 1_usize, {active_mask}).and_then(|pointer| pointer.{resolved}){locate}?;",
                 value.code
             ));
         } else {
             let bits = self.as_warp_value(value);
             self.emit_line(&format!(
-                "let {pointer} = physical_ptr_from_local_addresses_u64(&physical, &({}).clone().map(|_, value| (value as u64).wrapping_add({offset}_i64 as u64)), {active_mask})?;",
+                "let {pointer} = physical_ptr_from_local_addresses_u64(&physical, &({}).clone().map(|_, value| (value as u64).wrapping_add({offset}_i64 as u64)), {active_mask}){locate}?;",
                 bits.code
             ));
         }

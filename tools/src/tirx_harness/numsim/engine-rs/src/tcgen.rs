@@ -161,6 +161,7 @@ impl TmemAccessErrorKind {
 pub(crate) struct TmemAccessError {
     kind: TmemAccessErrorKind,
     message: String,
+    released_by: Option<u64>,
 }
 
 impl TmemAccessError {
@@ -168,7 +169,35 @@ impl TmemAccessError {
         Self {
             kind,
             message: message.into(),
+            released_by: None,
         }
+    }
+
+    /// An access that no live allocation of `snapshot` covers.
+    #[cold]
+    fn outside_live_allocation(
+        snapshot: &TcgenCtaSnapshot,
+        global_cta_id: usize,
+        column: usize,
+        end: usize,
+    ) -> Self {
+        Self {
+            released_by: snapshot.released_by(column, end),
+            ..Self::new(
+                TmemAccessErrorKind::OutsideLiveAllocation,
+                format!(
+                    "dynamic TMEM access columns [{column}, {end}) are not covered by any live allocation in CTA {global_cta_id}; live allocations are {:?}, relinquished={}, last allocation columns={:?}",
+                    snapshot.allocations,
+                    snapshot.relinquished,
+                    snapshot.last_allocation_columns,
+                ),
+            )
+        }
+    }
+
+    /// The static operation whose deallocation last released these columns.
+    pub(crate) const fn released_by(&self) -> Option<u64> {
+        self.released_by
     }
 
     pub const fn kind(&self) -> TmemAccessErrorKind {
@@ -190,10 +219,32 @@ pub struct TcgenCtaSnapshot {
     pub relinquished: bool,
     pub cta_group: Option<usize>,
     pub last_allocation_columns: Option<usize>,
+    /// Each released column interval and the static operation that released it
+    /// last. A deallocation repeated in a loop replaces its own entry.
+    released: Vec<(TcgenAllocation, u64)>,
+}
+
+impl TcgenCtaSnapshot {
+    fn released_by(&self, column: usize, end: usize) -> Option<u64> {
+        let covers = |allocation: &TcgenAllocation| {
+            let start = allocation.base_column as usize;
+            column < start + allocation.columns && end > start
+        };
+        // Columns that are live again were not lost to a release.
+        if self.allocations.iter().any(covers) {
+            return None;
+        }
+        self.released
+            .iter()
+            .rev()
+            .find(|(allocation, _)| covers(allocation))
+            .map(|(_, operation)| *operation)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TcgenContribution {
+    static_op_id: u64,
     action: TcgenLifecycleAction,
     global_cta_id: usize,
     address: u32,
@@ -279,6 +330,7 @@ impl TcgenLifecycleHub {
             loop_iteration_path,
             context,
             TcgenContribution {
+                static_op_id,
                 action: TcgenLifecycleAction::Allocate,
                 global_cta_id: context.global_cta_id(),
                 address: 0,
@@ -306,6 +358,7 @@ impl TcgenLifecycleHub {
             loop_iteration_path,
             context,
             TcgenContribution {
+                static_op_id,
                 action: TcgenLifecycleAction::Deallocate,
                 global_cta_id: context.global_cta_id(),
                 address,
@@ -328,6 +381,7 @@ impl TcgenLifecycleHub {
             loop_iteration_path,
             context,
             TcgenContribution {
+                static_op_id,
                 action: TcgenLifecycleAction::Relinquish,
                 global_cta_id: context.global_cta_id(),
                 address: 0,
@@ -371,6 +425,7 @@ impl TcgenLifecycleHub {
         .map_err(|error| SynchronizationError::CollectivePublication {
             key,
             message: error.to_string(),
+            access: Some(Box::new(error)),
         })
     }
 
@@ -445,14 +500,11 @@ impl TcgenLifecycleHub {
             column >= start && end <= allocation_end
         });
         if !covered {
-            return Err(TmemAccessError::new(
-                TmemAccessErrorKind::OutsideLiveAllocation,
-                format!(
-                    "dynamic TMEM access columns [{column}, {end}) are not covered by any live allocation in CTA {target_global}; live allocations are {:?}, relinquished={}, last allocation columns={:?}",
-                    snapshot.allocations,
-                    snapshot.relinquished,
-                    snapshot.last_allocation_columns,
-                ),
+            return Err(TmemAccessError::outside_live_allocation(
+                snapshot,
+                *target_global,
+                column,
+                end,
             ));
         }
         Ok(())
@@ -512,14 +564,11 @@ impl TcgenLifecycleHub {
             column >= start && end <= allocation_end
         });
         if !covered {
-            return Err(TmemAccessError::new(
-                TmemAccessErrorKind::OutsideLiveAllocation,
-                format!(
-                    "dynamic TMEM access columns [{column}, {end}) are not covered by any live allocation in CTA {target_global}; live allocations are {:?}, relinquished={}, last allocation columns={:?}",
-                    snapshot.allocations,
-                    snapshot.relinquished,
-                    snapshot.last_allocation_columns,
-                ),
+            return Err(TmemAccessError::outside_live_allocation(
+                &snapshot,
+                target_global,
+                column,
+                end,
             ));
         }
         Ok(())
@@ -936,10 +985,21 @@ fn apply_contributions(
                     .sort_unstable_by_key(|allocation| allocation.base_column);
                 snapshot.last_allocation_columns = Some(contribution.columns);
             }
-            TcgenLifecycleAction::Deallocate => snapshot.allocations.retain(|allocation| {
-                allocation.base_column != contribution.address
-                    || allocation.columns != contribution.columns
-            }),
+            TcgenLifecycleAction::Deallocate => {
+                let released = TcgenAllocation {
+                    base_column: contribution.address,
+                    columns: contribution.columns,
+                };
+                snapshot
+                    .allocations
+                    .retain(|allocation| *allocation != released);
+                snapshot
+                    .released
+                    .retain(|(allocation, _)| *allocation != released);
+                snapshot
+                    .released
+                    .push((released, contribution.static_op_id));
+            }
             TcgenLifecycleAction::Relinquish => snapshot.relinquished = true,
         }
     }
@@ -1001,6 +1061,13 @@ mod tests {
                 relinquished: true,
                 cta_group: Some(1),
                 last_allocation_columns: Some(128),
+                released: vec![(
+                    TcgenAllocation {
+                        base_column: 0,
+                        columns: 128,
+                    },
+                    3,
+                )],
             })
         );
         let task_hub = Arc::clone(&hub);
@@ -1149,9 +1216,14 @@ mod tests {
         let task = WarpTask::new(0, async move {
             task_hub.allocate(1, [], ctx, 64, 1)?.await?;
             task_hub.validate_access_range_at_cta(ctx, 0, 0, 64, TmemAccessMode::Dynamic)?;
-            assert!(task_hub
-                .validate_access_range_at_cta(ctx, 0, 63, 2, TmemAccessMode::Dynamic)
-                .is_err());
+            // Nothing released these columns: the access runs past the allocation.
+            let error = crate::EngineError::from(
+                task_hub
+                    .validate_access_range_at_cta(ctx, 0, 63, 2, TmemAccessMode::Dynamic)
+                    .unwrap_err(),
+            );
+            assert_eq!(error.error_type(), Some(crate::ErrorType::TmemNotAllocated));
+            assert_eq!(error.tmem_access().unwrap().released_by(), None);
             task_hub.relinquish(2, [], ctx, 1)?.await?;
             task_hub.deallocate(3, [], ctx, 0, 64, 1)?.await?;
             let error = task_hub
@@ -1164,6 +1236,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.kind(), TmemAccessErrorKind::OutsideLiveAllocation);
+            assert_eq!(error.released_by(), Some(3));
             let message = error.to_string();
             assert!(message.contains("live allocations are []"), "{message}");
             assert!(message.contains("relinquished=true"), "{message}");

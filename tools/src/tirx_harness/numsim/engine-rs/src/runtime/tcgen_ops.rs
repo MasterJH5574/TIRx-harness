@@ -952,7 +952,7 @@ fn decode_raw_tcgen_matrix_descriptor_for_layout(
         .map_err(|_| EngineError::message("matrix descriptor start conversion failed"))?
         << 4;
     if swizzle_atom_bytes == 32 && start_address % 32 != 0 {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(crate::ErrorType::MisalignedDescriptor,
             "tcgen05 shared-memory matrix descriptor with 128B/32B-atomic swizzle is not 32-byte aligned",
         ));
     }
@@ -1046,9 +1046,10 @@ fn raw_tcgen05_shared_source(
     let Some((allocations, virtual_base, byte_len)) = root else {
         // The descriptor must locate its matrix in the CTA's shared memory
         // (PTX ISA 9.7.18.4.1); no declared view holds this address.
-        return Err(EngineError::out_of_bounds(format!(
-            "raw TCGEN descriptor address {start_address} does not name physical shared memory{}",
-            super::operand::shared_address_miss(candidates.iter().copied(), start_address)
+        let (error_type, miss) =
+            super::operand::shared_address_miss(candidates.iter().copied(), start_address);
+        return Err(EngineError::out_of_bounds(error_type, format!(
+            "raw TCGEN descriptor address {start_address} does not name physical shared memory{miss}"
         )));
     };
     if !readable {
@@ -1109,21 +1110,23 @@ fn raw_tcgen05_mma_shared_operands(
         Some(k) => decode_raw_tcgen_packed_matrix_descriptor(bits, descriptor_layout, k / 2, false),
         None => decode_raw_tcgen_matrix_descriptor_for_layout(bits, descriptor_layout),
     };
-    let a_descriptor = decode(a_descriptor_bits)?;
-    let b_descriptor = decode(b_descriptor_bits)?;
+    let a_descriptor = decode(a_descriptor_bits).map_err(|error| error.with_operand("A"))?;
+    let b_descriptor = decode(b_descriptor_bits).map_err(|error| error.with_operand("B"))?;
     validate_raw_tcgen05_issuing_lane(context, issuing_lane, &crate::DiagnosticLabel::new(label))?;
     let a_source = raw_tcgen05_shared_source(
         context,
         shared_candidates,
         a_descriptor.start_address,
         issuing_lane,
-    )?;
+    )
+    .map_err(|error| error.with_operand("A"))?;
     let b_source = raw_tcgen05_shared_source(
         context,
         shared_candidates,
         b_descriptor.start_address,
         issuing_lane,
-    )?;
+    )
+    .map_err(|error| error.with_operand("B"))?;
     Ok((a_descriptor, b_descriptor, a_source, b_source))
 }
 
@@ -1306,12 +1309,15 @@ fn raw_tcgen05_finish_shared_byte_offset(
     if access_end > *backing_byte_len {
         // The matrix runs past the CTA's shared memory, where the descriptor
         // must locate it (PTX ISA 9.7.18.4.1): an out-of-bounds shared read.
-        return Err(EngineError::out_of_bounds(format!(
+        return Err(EngineError::out_of_bounds(
+            crate::ErrorType::OutsideMemory,
+            format!(
             "raw TCGEN source range [{swizzled_relative}, {access_end}) exceeds shared backing \
              {backing_byte_len}: the matrix the shared-memory descriptor names reaches {} \
              bytes past the end of the CTA's {backing_byte_len} bytes of shared memory",
             access_end - backing_byte_len
-        )));
+        ),
+        ));
     }
     let view_end = view_offset
         .checked_add(*view_len)
@@ -1618,9 +1624,12 @@ pub(crate) fn raw_tcgen05_cp_footprints(
                         .checked_add(*destination_lane)
                         .ok_or_else(|| EngineError::message("raw tcgen05.cp TMEM lane overflow"))?;
                     if destination_lane >= 128 {
-                        return Err(EngineError::message(format!(
-                            "raw tcgen05.cp TMEM lane {destination_lane} is outside 128 lanes"
-                        )));
+                        return Err(EngineError::refused(
+                            crate::ErrorType::OutsideTmem,
+                            format!(
+                                "raw tcgen05.cp TMEM lane {destination_lane} is outside 128 lanes"
+                            ),
+                        ));
                     }
                     destination_accesses.push((
                         issuing_lane,
@@ -1743,9 +1752,10 @@ pub fn raw_tcgen05_cp(
                 .checked_add(destination_lane)
                 .ok_or_else(|| EngineError::message("raw tcgen05.cp TMEM lane overflow"))?;
             if lane >= 128 {
-                return Err(EngineError::message(format!(
-                    "raw tcgen05.cp TMEM lane {lane} is outside 128 lanes"
-                )));
+                return Err(EngineError::refused(
+                    crate::ErrorType::OutsideTmem,
+                    format!("raw tcgen05.cp TMEM lane {lane} is outside 128 lanes"),
+                ));
             }
             lane_end = lane_end.max(lane + 1);
         }
@@ -2226,7 +2236,8 @@ fn raw_tcgen05_scale_chunk(
     lanes_per_column: usize,
 ) -> Result<(u32, usize), EngineError> {
     if !matches!(lanes_per_column, 32 | 128) {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
             "scale layout requires 32 or 128 lanes",
         ));
     }
@@ -2236,7 +2247,8 @@ fn raw_tcgen05_scale_chunk(
         .ok_or_else(|| EngineError::message("raw TCGEN scale byte overflow"))?;
     let word = byte / 4;
     if word != 0 && column_stride == 0 {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
             "raw TCGEN scale byte exceeds its TMEM word",
         ));
     }
@@ -2296,7 +2308,8 @@ impl RawTcgenScaleLayout {
         let lane = base_lane + partition * 32 + row % 32;
         let column = base_column + row / 32;
         if lane >= 128 || column > 0xffff {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideTmem,
                 "raw TCGEN scale replica is outside TMEM",
             ));
         }
@@ -2333,7 +2346,10 @@ fn raw_tcgen05_mxf8_scale_values(
     cta_in_cluster: usize,
 ) -> Result<Vec<f32>, EngineError> {
     if scale_id >= 4 {
-        return Err(EngineError::message("raw TCGEN scale byte is outside TMEM"));
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            "raw TCGEN scale byte is outside TMEM",
+        ));
     }
     let mut locations = Vec::with_capacity(rows * layout.replicas());
     let mut lane_end = 0;
@@ -2378,12 +2394,13 @@ fn raw_tcgen05_mxf8_scale_values(
                     value: Some(bits[0]),
                 };
                 if let Some(first) = common.filter(|first| first.value != copy.value) {
-                    return Err(EngineError::message(
-                        "raw TCGEN block-scale replicas disagree",
+                    return Err(EngineError::refused(
+                        crate::ErrorType::ScaleCopiesDiffer,
+                        "the tensor-memory copies of one block scale hold different values",
                     )
                     .with_subject(ErrorSubject {
-                        operand,
-                        index,
+                        operand: Some(operand.into()),
+                        index: Some(index),
                         cells: vec![first, copy],
                     }));
                 }
@@ -2432,9 +2449,10 @@ fn raw_tcgen05_read_block_scale(
         .checked_add(matrix_row / lanes_per_column)
         .ok_or_else(|| EngineError::message("raw TCGEN scale column overflow"))?;
     if lane >= 128 || byte_in_cell >= 4 {
-        return Err(EngineError::message(format!(
-            "raw TCGEN scale location lane={lane}, byte={byte_in_cell} is outside TMEM"
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!("raw TCGEN scale location lane={lane}, byte={byte_in_cell} is outside TMEM"),
+        ));
     }
     let mut bytes = [0_u8; 1];
     physical
@@ -2761,7 +2779,8 @@ fn raw_tcgen05_sparse_mxf4_metadata_code(
         .checked_add(chunk / 8)
         .ok_or_else(|| EngineError::message("sparse mxf4 metadata column overflow"))?;
     if lane >= 128 {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
             "sparse mxf4 metadata exceeds TMEM lanes",
         ));
     }
@@ -3621,9 +3640,10 @@ pub(crate) fn raw_tcgen05_dense_f32_tmem_footprints(
                 .checked_add(lane_delta)
                 .ok_or_else(|| EngineError::message("raw f16 MMA TMEM lane overflow"))?;
             if mapped_lane >= 128 {
-                return Err(EngineError::message(format!(
-                    "raw f16 MMA TMEM lane {mapped_lane} is outside 128 lanes"
-                )));
+                return Err(EngineError::refused(
+                    crate::ErrorType::OutsideTmem,
+                    format!("raw f16 MMA TMEM lane {mapped_lane} is outside 128 lanes"),
+                ));
             }
             if ((disable_output_lane[mapped_lane / 32] >> (mapped_lane % 32)) & 1) != 0 {
                 continue;
@@ -3675,9 +3695,10 @@ pub(crate) fn raw_tcgen05_packed_tmem_a_column_footprints(
                     .checked_add(lane_delta)
                     .ok_or_else(|| EngineError::message("raw packed TMEM A lane overflow"))?;
                 if lane >= 128 {
-                    return Err(EngineError::message(format!(
-                        "raw packed TMEM A lane {lane} is outside 128 lanes"
-                    )));
+                    return Err(EngineError::refused(
+                        crate::ErrorType::OutsideTmem,
+                        format!("raw packed TMEM A lane {lane} is outside 128 lanes"),
+                    ));
                 }
                 let column = base_column
                     .checked_add(column_delta)
@@ -3861,14 +3882,20 @@ fn raw_tcgen05_lut_b_location(
 ) -> Result<(usize, usize), EngineError> {
     let (base_row, base_column) = raw_tcgen05_address(address, 0, 0)?;
     if address & 1 != 0 {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::MisalignedTmem,
             "tcgen05.mma LUT-B address must be two-column aligned",
         ));
     }
     let row = base_row
         .checked_add(group)
         .filter(|row| *row < 128)
-        .ok_or_else(|| EngineError::message("tcgen05.mma LUT-B row is outside TMEM"))?;
+        .ok_or_else(|| {
+            EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                "tcgen05.mma LUT-B row is outside TMEM",
+            )
+        })?;
     let column = base_column
         .checked_add(word)
         .filter(|column| *column < 65536)
@@ -4288,7 +4315,10 @@ fn raw_tcgen05_sparse_metadata_location(
             .checked_add(chunk / 8)
             .ok_or_else(|| EngineError::message("sparse metadata column overflow"))?;
         if lane >= 128 {
-            return Err(EngineError::message("sparse metadata lane exceeds TMEM"));
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                "sparse metadata lane exceeds TMEM",
+            ));
         }
         return Ok((lane, column, chunk % 8));
     }
@@ -4306,9 +4336,10 @@ fn raw_tcgen05_sparse_metadata_location(
         .checked_add(selector)
         .ok_or_else(|| EngineError::message("sparse f16 metadata column overflow"))?;
     if lane >= 128 {
-        return Err(EngineError::message(format!(
-            "sparse f16 metadata lane {lane} is outside TMEM"
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!("sparse f16 metadata lane {lane} is outside TMEM"),
+        ));
     }
     let nibble = 4 * ((row_in_partition % 16) / 8) + chunk % 4;
     Ok((lane, column, nibble))
@@ -4404,9 +4435,10 @@ fn raw_tcgen05_expand_sparse_2of4<Scalar: Copy + Default>(
 }
 fn raw_tcgen05_layout_f_lane(row: usize) -> Result<usize, EngineError> {
     if row >= 64 {
-        return Err(EngineError::message(format!(
-            "raw TCGEN Layout F row {row} is outside 64 rows"
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!("raw TCGEN Layout F row {row} is outside 64 rows"),
+        ));
     }
     (row / 16)
         .checked_mul(32)
@@ -4603,9 +4635,10 @@ fn raw_tcgen05_gather_packed_tmem_a_columns<Scalar, const ELEMENTS_PER_WORD: usi
                         .checked_add(lane_delta)
                         .ok_or_else(|| EngineError::message("raw packed TMEM A lane overflow"))?;
                     if lane >= 128 {
-                        return Err(EngineError::message(format!(
-                            "raw packed TMEM A lane {lane} is outside 128 lanes"
-                        )));
+                        return Err(EngineError::refused(
+                            crate::ErrorType::OutsideTmem,
+                            format!("raw packed TMEM A lane {lane} is outside 128 lanes"),
+                        ));
                     }
                     let column = base_col
                         .checked_add(column_delta)
@@ -4951,9 +4984,10 @@ fn raw_tcgen05_read_dense_tmem<Scalar: Copy>(
                     .checked_add(lane_delta)
                     .ok_or_else(|| EngineError::message("raw TCGEN destination lane overflow"))?;
                 if lane >= 128 {
-                    return Err(EngineError::message(format!(
-                        "raw TCGEN destination lane {lane} is outside 128 lanes"
-                    )));
+                    return Err(EngineError::refused(
+                        crate::ErrorType::OutsideTmem,
+                        format!("raw TCGEN destination lane {lane} is outside 128 lanes"),
+                    ));
                 }
                 let disabled = ((disable_output_lane[lane / 32] >> (lane % 32)) & 1) != 0;
                 let column = base_col
@@ -5007,9 +5041,12 @@ fn raw_tcgen05_read_cta2_tmem(
             .checked_add(lane_count)
             .ok_or_else(|| EngineError::message("raw cta_group=2 destination lane overflow"))?;
         if lane_end > 128 {
-            return Err(EngineError::message(format!(
-                "raw cta_group=2 destination lanes [{base_lane}, {lane_end}) exceed 128 lanes"
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                format!(
+                    "raw cta_group=2 destination lanes [{base_lane}, {lane_end}) exceed 128 lanes"
+                ),
+            ));
         }
         let column_end = base_col
             .checked_add(columns_per_bank)
@@ -5089,9 +5126,10 @@ fn raw_tcgen05_read_cta2_tmem(
                         EngineError::message("raw cta_group=2 destination lane overflow")
                     })?;
                     if lane >= 128 {
-                        return Err(EngineError::message(format!(
-                            "raw cta_group=2 destination lane {lane} is outside 128 lanes"
-                        )));
+                        return Err(EngineError::refused(
+                            crate::ErrorType::OutsideTmem,
+                            format!("raw cta_group=2 destination lane {lane} is outside 128 lanes"),
+                        ));
                     }
                     // Pair-word split is the documented inference; see
                     // `raw_tcgen05_cta2_f32_tmem_footprints`.
@@ -5134,9 +5172,10 @@ fn raw_tcgen05_scatter_dense<Scalar: Copy>(
                     .checked_add(lane_delta)
                     .ok_or_else(|| EngineError::message("raw TCGEN destination lane overflow"))?;
                 if lane >= 128 {
-                    return Err(EngineError::message(format!(
-                        "raw TCGEN destination lane {lane} is outside 128 lanes"
-                    )));
+                    return Err(EngineError::refused(
+                        crate::ErrorType::OutsideTmem,
+                        format!("raw TCGEN destination lane {lane} is outside 128 lanes"),
+                    ));
                 }
                 if ((disable_output_lane[lane / 32] >> (lane % 32)) & 1) != 0 {
                     continue;
@@ -5298,9 +5337,12 @@ impl RawMmaWindow<'_> {
             .checked_add(m)
             .ok_or_else(|| EngineError::message("raw mxf4 destination lane overflow"))?;
         if end_lane > 128 {
-            return Err(EngineError::message(format!(
-                "raw mxf4 destination lanes [{base_lane}, {end_lane}) exceed 128 TMEM lanes"
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                format!(
+                    "raw mxf4 destination lanes [{base_lane}, {end_lane}) exceed 128 TMEM lanes"
+                ),
+            ));
         }
         let mut row_cells = vec![[0_u8; 4]; n];
         for row in 0..m {
@@ -6384,7 +6426,8 @@ pub fn raw_tcgen05_mma_float(
         destination,
         scale: || {
             if scale_input_d > 15 {
-                return Err(EngineError::message(
+                return Err(EngineError::refused(
+                    crate::ErrorType::InvalidDescriptor,
                     "raw TF32 scale-input-d is outside 0..=15",
                 ));
             }
@@ -6429,7 +6472,7 @@ fn raw_tcgen05_validate_sparse_metadata(
     if metadata_column % 2 != 0
         || metadata_lane != raw_tcgen05_address(destination_address, 0, 0)?.0
     {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(crate::ErrorType::MisalignedTmem,
             "sparse floating MMA metadata requires two-column alignment and matching datapath lanes",
         ));
     }
@@ -6558,9 +6601,10 @@ impl RawTcgenNarrowFormat {
             3 => Ok(Self::E2M3),
             4 => Ok(Self::E3M2),
             5 => Ok(Self::E2M1),
-            _ => Err(EngineError::message(format!(
-                "raw mxf8f6f4 {operand} format {bits} is reserved"
-            ))),
+            _ => Err(EngineError::refused(
+                crate::ErrorType::InvalidDescriptor,
+                format!("raw mxf8f6f4 {operand} format {bits} is reserved"),
+            )),
         }
     }
 
@@ -6672,7 +6716,8 @@ fn decode_raw_tcgen_mxf8f6f4_instruction_descriptor(
         || (descriptor & (1_u32 << 31) != 0 && layout != RawTcgenMatrixDescriptorLayout::Sm107)
         || ((descriptor >> 23) & 0x1) != 1
     {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::InvalidDescriptor,
             "raw mxf8f6f4 descriptor requires UE8M0 scales and valid K/reserved bits",
         ));
     }
@@ -6910,9 +6955,10 @@ fn raw_tcgen05_cta1_accumulator_accesses(
             .checked_add(lane_delta)
             .ok_or_else(|| EngineError::message("raw TCGEN destination lane overflow"))?;
         if lane >= 128 {
-            return Err(EngineError::message(format!(
-                "raw TCGEN destination lane {lane} is outside 128 lanes"
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                format!("raw TCGEN destination lane {lane} is outside 128 lanes"),
+            ));
         }
         if ((disable_output_lane[lane / 32] >> (lane % 32)) & 1) != 0 {
             continue;
@@ -6975,9 +7021,10 @@ fn raw_tcgen05_cta1_scale_accesses(
             .checked_add(row % lanes_per_column)
             .ok_or_else(|| EngineError::message("raw TCGEN scale lane overflow"))?;
         if lane >= 128 {
-            return Err(EngineError::message(format!(
-                "raw TCGEN scale location lane={lane}, byte={scale_id} is outside TMEM"
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                format!("raw TCGEN scale location lane={lane}, byte={scale_id} is outside TMEM"),
+            ));
         }
         let mut vector = 0;
         while vector < scale_bytes {
@@ -7039,9 +7086,12 @@ fn raw_tcgen05_cta2_scale_accesses(
                 .checked_add(matrix_row % lanes_per_column)
                 .ok_or_else(|| EngineError::message("raw TCGEN cta2 scale lane overflow"))?;
             if lane >= 128 {
-                return Err(EngineError::message(format!(
+                return Err(EngineError::refused(
+                    crate::ErrorType::OutsideTmem,
+                    format!(
                     "raw TCGEN cta2 scale location lane={lane}, byte={scale_id} is outside TMEM"
-                )));
+                ),
+                ));
             }
             let mut vector = 0;
             while vector < scale_bytes {
@@ -7705,12 +7755,15 @@ fn raw_tcgen05_gather_mxf8f6f4_matrix(
                     byte: scale_id,
                     value: None,
                 };
-                return Err(EngineError::message("raw TCGEN SFB copies disagree across CTAs")
-                    .with_subject(ErrorSubject {
-                        operand: "B",
-                        index,
-                        cells: vec![copy(first_cta), copy(target_cta)],
-                    }));
+                return Err(EngineError::refused(
+                    crate::ErrorType::ScaleCopiesDiffer,
+                    "the two CTAs hold different copies of one block scale",
+                )
+                .with_subject(ErrorSubject {
+                    operand: Some("B".into()),
+                    index: Some(index),
+                    cells: vec![copy(first_cta), copy(target_cta)],
+                }));
             }
             joint_scales = Some(scales.clone());
         }
@@ -7770,9 +7823,10 @@ fn raw_tcgen05_scatter_cta2(
             .checked_add(lane_count)
             .ok_or_else(|| EngineError::message("raw cta_group=2 lane overflow"))?;
         if lane_end > 128 {
-            return Err(EngineError::message(format!(
-                "raw cta_group=2 lanes [{base_lane}, {lane_end}) exceed 128 lanes"
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                format!("raw cta_group=2 lanes [{base_lane}, {lane_end}) exceed 128 lanes"),
+            ));
         }
         let column_end = base_col
             .checked_add(columns_per_bank)
@@ -7832,9 +7886,10 @@ fn raw_tcgen05_scatter_cta2(
                         .checked_add(lane_delta)
                         .ok_or_else(|| EngineError::message("raw cta_group=2 lane overflow"))?;
                     if lane >= 128 {
-                        return Err(EngineError::message(format!(
-                            "raw cta_group=2 destination lane {lane} is outside 128 lanes"
-                        )));
+                        return Err(EngineError::refused(
+                            crate::ErrorType::OutsideTmem,
+                            format!("raw cta_group=2 destination lane {lane} is outside 128 lanes"),
+                        ));
                     }
                     // Pair-word split is the documented inference; see
                     // `raw_tcgen05_cta2_f32_tmem_footprints`.

@@ -6,9 +6,10 @@ use super::instruction::{
 use super::mode_axis::for_each_engine_mode;
 use super::transport::engine;
 use super::{
-    Address, EngineError, ExecCtx, Global, LaneMask, R, Shared, SiteId, TensorMapHandle,
-    WarpHandle, begin, finish,
+    begin, finish, Address, EngineError, ExecCtx, Global, LaneMask, Shared, SiteId,
+    TensorMapHandle, WarpHandle, R,
 };
+use crate::executor::NameOperand;
 use crate::runtime::PtxStateSpace;
 use crate::{AsyncGroupDomain, MemoryAccessSemantics, OperationKind};
 
@@ -1151,7 +1152,7 @@ fn validate_global_cache_hint_address(
             .inner()
             .lane_physical_byte_offset(lane, valid_byte_len)?;
         if physical % alignment != 0 {
-            return Err(EngineError::message(format!(
+            return Err(EngineError::refused(crate::ErrorType::MisalignedCacheRange, format!(
                 "{label} requires a {alignment}-byte aligned global address on lane {lane}, got byte offset {physical}"
             )));
         }
@@ -1290,7 +1291,10 @@ fn execute_tma_cache_hint(
     // innermost (first) coordinate operand.
     if let Some(inner) = coordinate_operands.first() {
         for lane in context.active_mask().into_inner() {
-            tensor_map.inner().validate_box_start(inner[lane])?;
+            tensor_map
+                .inner()
+                .validate_box_start(inner[lane])
+                .operand("coordinates")?;
         }
     }
     if !bulk_group {

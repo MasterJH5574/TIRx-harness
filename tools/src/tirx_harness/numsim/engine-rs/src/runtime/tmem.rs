@@ -31,48 +31,73 @@ fn fast_tmem_f32_view(
         itemsize,
     } = buffer
     else {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
             "fast TMEM-to-local transfer requires a TMEM source",
         ));
     };
     if *itemsize != size_of::<f32>() {
-        return Err(EngineError::message(format!(
-            "fast TMEM-to-local f32 transfer received {itemsize}-byte elements"
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!("fast TMEM-to-local f32 transfer received {itemsize}-byte elements"),
+        ));
     }
-    let base_lane = usize::try_from(base_lane)
-        .map_err(|_| EngineError::message("fast TMEM-to-local transfer has a negative TLane"))?;
-    let last_lane = base_lane
-        .checked_add(maximum_lane_offset)
-        .ok_or_else(|| EngineError::message("fast TMEM-to-local TLane range overflow"))?;
+    let base_lane = usize::try_from(base_lane).map_err(|_| {
+        EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            "fast TMEM-to-local transfer has a negative TLane",
+        )
+    })?;
+    let last_lane = base_lane.checked_add(maximum_lane_offset).ok_or_else(|| {
+        EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            "fast TMEM-to-local TLane range overflow",
+        )
+    })?;
     if last_lane >= *lane_span {
-        return Err(EngineError::message(format!(
-            "fast TMEM-to-local TLane {last_lane} is outside layout span {lane_span}"
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!("fast TMEM-to-local TLane {last_lane} is outside layout span {lane_span}"),
+        ));
     }
     let base_tcol = usize::try_from(base_tcol).map_err(|_| {
-        EngineError::message("fast TMEM-to-local transfer has a negative TCol element")
+        EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            "fast TMEM-to-local transfer has a negative TCol element",
+        )
     })?;
     if !(1..=FAST_TMEM_F32_COLUMNS).contains(&column_count) {
-        return Err(EngineError::message(format!(
-            "fast TMEM-to-local transfer has invalid f32 column count {column_count}"
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!("fast TMEM-to-local transfer has invalid f32 column count {column_count}"),
+        ));
     }
-    let tcol_end = base_tcol
-        .checked_add(column_count)
-        .ok_or_else(|| EngineError::message("fast TMEM-to-local TCol range overflow"))?;
+    let tcol_end = base_tcol.checked_add(column_count).ok_or_else(|| {
+        EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            "fast TMEM-to-local TCol range overflow",
+        )
+    })?;
     if tcol_end > *tcol_span_elements {
-        return Err(EngineError::message(format!(
+        return Err(EngineError::refused(crate::ErrorType::OutsideTmem, format!(
             "fast TMEM-to-local TCol range [{base_tcol}, {tcol_end}) exceeds layout span {tcol_span_elements}"
         )));
     }
     let allocated_addr = usize::try_from(allocated_addr).map_err(|_| {
-        EngineError::message("fast TMEM-to-local transfer has a negative allocated_addr")
+        EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            "fast TMEM-to-local transfer has a negative allocated_addr",
+        )
     })?;
     let first_column = allocated_addr
         .checked_add(*elem_offset)
         .and_then(|column| column.checked_add(base_tcol))
-        .ok_or_else(|| EngineError::message("fast TMEM-to-local column offset overflow"))?;
+        .ok_or_else(|| {
+            EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                "fast TMEM-to-local column offset overflow",
+            )
+        })?;
     lifecycle.validate_access_range_at_cta(
         *context,
         context.cta_id_in_cluster(),
@@ -95,18 +120,29 @@ fn write_fast_tmem_f32_rows(
     values: &[f32],
     columns_per_lane: usize,
 ) -> Result<(), EngineError> {
-    let expected = WARP_SIZE
-        .checked_mul(columns_per_lane)
-        .ok_or_else(|| EngineError::message("fast TMEM-to-local output shape overflow"))?;
+    let expected = WARP_SIZE.checked_mul(columns_per_lane).ok_or_else(|| {
+        EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            "fast TMEM-to-local output shape overflow",
+        )
+    })?;
     if values.len() != expected {
-        return Err(EngineError::message(format!(
-            "fast TMEM-to-local output has {} values, expected {expected}",
-            values.len()
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!(
+                "fast TMEM-to-local output has {} values, expected {expected}",
+                values.len()
+            ),
+        ));
     }
     let row_bytes = columns_per_lane
         .checked_mul(size_of::<f32>())
-        .ok_or_else(|| EngineError::message("fast TMEM-to-local row byte size overflow"))?;
+        .ok_or_else(|| {
+            EngineError::refused(
+                crate::ErrorType::OutsideTmem,
+                "fast TMEM-to-local row byte size overflow",
+            )
+        })?;
     let mut encoded = Vec::with_capacity(expected * size_of::<f32>());
     for value in values {
         encoded.extend_from_slice(&value.to_le_bytes());
@@ -252,7 +288,8 @@ pub(crate) fn copy_register_32x32b_to_tmem_warp<T: RuntimeScalar>(
             },
         )?;
         if location.byte_in_cell != 0 {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTmem,
                 "canonical tcgen05.st.32x32b TMEM origin is not register aligned",
             ));
         }
@@ -338,7 +375,8 @@ pub(crate) fn copy_tmem_32x32b_to_register_warp<T: RuntimeScalar>(
             },
         )?;
         if location.byte_in_cell != 0 {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTmem,
                 "canonical tcgen05.ld.32x32b TMEM origin is not register aligned",
             ));
         }
@@ -676,22 +714,24 @@ fn resolve_tmem_element_at_cta_validated<'a>(
         _ => {}
     }
     let mapped_lane = usize::try_from(mapped_lane).map_err(|_| {
-        EngineError::message(format!(
-            "negative TMEM TLane {mapped_lane} on execution lane {execution_lane}"
-        ))
+        EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!("negative TMEM TLane {mapped_lane} on execution lane {execution_lane}"),
+        )
     })?;
     if mapped_lane >= *lane_span {
-        return Err(EngineError::message(format!(
+        return Err(EngineError::refused(crate::ErrorType::OutsideTmem, format!(
             "TMEM TLane {mapped_lane} is outside layout span {lane_span} on execution lane {execution_lane}"
         )));
     }
     let tcol_element = usize::try_from(tcol_element).map_err(|_| {
-        EngineError::message(format!(
-            "negative TMEM TCol element {tcol_element} on execution lane {execution_lane}"
-        ))
+        EngineError::refused(
+            crate::ErrorType::OutsideTmem,
+            format!("negative TMEM TCol element {tcol_element} on execution lane {execution_lane}"),
+        )
     })?;
     if tcol_element >= *tcol_span_elements {
-        return Err(EngineError::message(format!(
+        return Err(EngineError::refused(crate::ErrorType::OutsideTmem, format!(
             "TMEM TCol element {tcol_element} is outside layout span {tcol_span_elements} on execution lane {execution_lane}"
         )));
     }
@@ -701,7 +741,7 @@ fn resolve_tmem_element_at_cta_validated<'a>(
             .checked_add(element_count)
             .ok_or_else(|| EngineError::message("TMEM contiguous TCol span overflow"))?;
         if tcol_end > *tcol_span_elements {
-            return Err(EngineError::message(format!(
+            return Err(EngineError::refused(crate::ErrorType::OutsideTmem, format!(
                 "TMEM TCol span [{tcol_element}, {tcol_end}) exceeds layout span {tcol_span_elements} on execution lane {execution_lane}"
             )));
         }
@@ -1113,7 +1153,8 @@ pub fn store_tcgen_mma_f32_matrix_at_cta(
         .checked_add(physical_columns)
         .ok_or_else(|| EngineError::message("TCGEN matrix TCol overflow"))?;
     if end_tcol > *tcol_span_elements {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
             "TCGEN matrix exceeds the buffer TCol span",
         ));
     }
@@ -1146,7 +1187,8 @@ pub fn store_tcgen_mma_f32_matrix_at_cta(
         })
         .collect::<Vec<_>>();
     if lanes.iter().any(|&lane| lane >= *lane_span) {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTmem,
             "TCGEN matrix row exceeds the buffer TLane span",
         ));
     }

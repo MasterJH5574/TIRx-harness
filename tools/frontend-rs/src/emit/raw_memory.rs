@@ -793,6 +793,7 @@ impl<'a> Emitter<'a> {
 
     fn emit_ldu_address_check(&mut self, pointer: &RustValue, byte_count: i64) {
         let address = self.control_name("ldu_uniform_address");
+        let locate = self.naming_operand("address", |this| this.locate_operand_error());
         self.emit_line("if !ctx.active_mask().is_empty() {");
         self.emit_line(&format!(
             "let {address} = ({}).resolve_uniform(&ctx, ctx.active_mask())?;",
@@ -802,7 +803,7 @@ impl<'a> Emitter<'a> {
             "if {address}.byte_offset() % {byte_count}_usize != 0 {{"
         ));
         self.emit_line(&format!(
-            "return Err(EngineError::message(\"ldu requires {byte_count}-byte alignment\"));"
+            "return Err(EngineError::refused(ErrorType::MisalignedLoad, \"ldu requires {byte_count}-byte alignment\")){locate};"
         ));
         self.emit_line("}");
         self.emit_line("}");
@@ -831,9 +832,10 @@ impl<'a> Emitter<'a> {
             "    let {physical_offset} = {source_base}.lane_physical_byte_offset(b128_lane, 16_usize)?;"
         ));
         self.emit_line(&format!("    if {physical_offset} % 16_usize != 0 {{"));
-        self.emit_line(
-            "        return Err(EngineError::message(format!(\"load b128 requires 16-byte alignment on lane {b128_lane}\")));",
-        );
+        let locate = self.locate_operand_error();
+        self.emit_line(&format!(
+            "        return Err(EngineError::refused(ErrorType::MisalignedLoad, \"load b128 requires 16-byte alignment\").on_lane(b128_lane)){locate};"
+        ));
         self.emit_line("    }");
         self.emit_line("}");
         let mut loaded_halves = Vec::new();

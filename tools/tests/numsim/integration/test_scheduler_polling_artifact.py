@@ -398,7 +398,7 @@ def test_finite_for_uses_native_loop_iteration_budget(tmp_path):
     module = numsim.transpile(time_sliced_finite_for, cache_dir=tmp_path)
 
     with pytest.raises(
-        numsim.NumSimExecutionError, match="configured native loop iteration budget 5"
+        numsim.NumSimExecutionError, match="did not end within 5 iterations"
     ):
         numsim.Engine(native_loop_iteration_budget=5, native_loop_reschedule_quantum=64).run(
             module, {"signal": np.zeros(1, dtype=np.int32), "output": np.zeros(1, dtype=np.int32)}
@@ -426,7 +426,7 @@ def test_finite_loop_can_exceed_default_budget_when_configured(tmp_path):
     args = {"output": np.zeros(1, dtype=np.int32)}
 
     with pytest.raises(
-        numsim.NumSimExecutionError, match="configured native loop iteration budget 5"
+        numsim.NumSimExecutionError, match="did not end within 5 iterations"
     ):
         numsim.Engine(native_loop_iteration_budget=5, native_loop_reschedule_quantum=2_000_000).run(
             module, args

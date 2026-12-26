@@ -79,7 +79,7 @@ impl RuntimeTensorMapRegistry {
 
     fn descriptor_address(view: &BufferView) -> Result<PhysicalAddress, EngineError> {
         if view.byte_len() < TENSOR_MAP_DESCRIPTOR_BYTES {
-            return Err(EngineError::out_of_bounds(format!(
+            return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, format!(
                 "TensorMap descriptor requires {TENSOR_MAP_DESCRIPTOR_BYTES} bytes, but only {} remain",
                 view.byte_len()
             )));
@@ -88,11 +88,14 @@ impl RuntimeTensorMapRegistry {
             .byte_offset()
             .is_multiple_of(TENSOR_MAP_DESCRIPTOR_BYTES)
         {
-            return Err(EngineError::message(format!(
-                "TensorMap descriptor address {}:{} must be 128-byte aligned",
-                view.allocation(),
-                view.byte_offset()
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedDescriptor,
+                format!(
+                    "TensorMap descriptor address {}:{} must be 128-byte aligned",
+                    view.allocation(),
+                    view.byte_offset()
+                ),
+            ));
         }
         Ok(PhysicalAddress::new(
             view.allocation().as_u64(),
@@ -246,9 +249,11 @@ impl RuntimeTensorMapRegistry {
     ) -> Result<(), EngineError> {
         let mask = WarpMask::from_bits(1 << lane);
         Self::descriptor_space(descriptor, mask, "tensormap.query")?;
-        if descriptor.resolve_uniform(context, mask)?.byte_offset() % TENSOR_MAP_DESCRIPTOR_BYTES != 0
+        if descriptor.resolve_uniform(context, mask)?.byte_offset() % TENSOR_MAP_DESCRIPTOR_BYTES
+            != 0
         {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedDescriptor,
                 "tensormap.query requires 128-byte alignment",
             ));
         }
@@ -337,7 +342,8 @@ impl RuntimeTensorMapRegistry {
         let space = Self::descriptor_space(descriptor, mask, "tensormap.replace")?;
         let address = descriptor.resolve_uniform(context, mask)?;
         if address.byte_offset() % TENSOR_MAP_DESCRIPTOR_BYTES != 0 {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedDescriptor,
                 "tensormap.replace requires 128-byte alignment",
             ));
         }

@@ -1,5 +1,6 @@
 //! Engine implementation of raw v2 TCGEN05 instruction specializations.
 
+use crate::executor::NameOperand;
 use std::marker::PhantomData;
 
 use super::instruction::{async_instruction, instruction_variant, sync_instruction};
@@ -725,6 +726,7 @@ fn uniform_tmem_address(
                  warp must pass the same taddr, otherwise the behavior is undefined",
                 expected.0, expected.1, actual.0, actual.1
             ))
+            .with_operand("taddr")
             .into());
         }
     }
@@ -1420,149 +1422,153 @@ fn execute_ld_entry(
         expected,
     )?;
     let operation = begin(warp, issue_context, site, OperationKind::TcgenWork, true)?;
-    engine(warp).tcgen_instruction_issue(
-        operation.as_ref(),
-        1,
-        TcgenPipelineOperation::Load,
-        None,
-        |_, record_tmem| {
-            record_tmem(
-                OperationKind::Load,
-                &footprint_anchor,
-                &logical_buffer,
-                access,
-                &footprints,
-            )
-        },
-        || {
-            if let Some((maximum, absolute)) = compression {
-                let mut values = vec![[0_u32; 32]; num];
-                let mut valid = vec![[false; 32]; num];
-                for index in 0..num {
-                    crate::runtime::raw_tcgen05_read_register(
+    engine(warp)
+        .tcgen_instruction_issue(
+            operation.as_ref(),
+            1,
+            TcgenPipelineOperation::Load,
+            None,
+            |_, record_tmem| {
+                record_tmem(
+                    OperationKind::Load,
+                    &footprint_anchor,
+                    &logical_buffer,
+                    access,
+                    &footprints,
+                )
+            },
+            || {
+                if let Some((maximum, absolute)) = compression {
+                    let mut values = vec![[0_u32; 32]; num];
+                    let mut valid = vec![[false; 32]; num];
+                    for index in 0..num {
+                        crate::runtime::raw_tcgen05_read_register(
+                            &physical,
+                            &numeric_context,
+                            &lifecycle,
+                            access,
+                            anchor.inner(),
+                            address,
+                            row,
+                            column,
+                            shape,
+                            packed,
+                            index,
+                            numeric_context.active_mask(),
+                            |lane, bytes, validity| {
+                                values[index][lane] = u32::from_le_bytes(bytes);
+                                valid[index][lane] = validity.iter().all(|v| *v);
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    for lane in numeric_context.active_mask() {
+                        let metadata_count = num.div_ceil(32);
+                        let mut output = vec![0_u32; destinations.len()];
+                        let mut output_valid = vec![true; destinations.len()];
+                        for group in 0..num / 4 {
+                            let group_valid = (0..4).all(|i| valid[group * 4 + i][lane]);
+                            let pair = super::reg::sparse_pair_indices(
+                                std::array::from_fn(|i| {
+                                    let value = f32::from_bits(values[group * 4 + i][lane]);
+                                    if absolute {
+                                        value.abs()
+                                    } else {
+                                        value
+                                    }
+                                }),
+                                maximum,
+                            );
+                            for (j, index) in pair.into_iter().enumerate() {
+                                let element = group * 2 + j;
+                                output[element / 16] |= (index as u32) << ((element % 16) * 2);
+                                output_valid[element / 16] &= group_valid;
+                                output[metadata_count + element] = values[group * 4 + index][lane];
+                                output_valid[metadata_count + element] = group_valid;
+                            }
+                        }
+                        for (index, destination) in destinations.iter().enumerate() {
+                            let destination = destination.inner();
+                            crate::runtime::write_runtime_bytes_with_validity(
+                                &physical,
+                                &numeric_context,
+                                destination.buffer(),
+                                lane,
+                                destination.lane_write_byte_offset(lane, 4)?,
+                                &output[index].to_le_bytes(),
+                                &[output_valid[index]; 4],
+                            )?;
+                        }
+                        if let (Some(reduce), Some(destination)) =
+                            (reduction, &reduction_destination)
+                        {
+                            let value = values.iter().map(|v| v[lane]).reduce(reduce).unwrap();
+                            let initialized = valid.iter().all(|v| v[lane]);
+                            let destination = destination.inner();
+                            crate::runtime::write_runtime_bytes_with_validity(
+                                &physical,
+                                &numeric_context,
+                                destination.buffer(),
+                                lane,
+                                destination.lane_write_byte_offset(lane, 4)?,
+                                &value.to_le_bytes(),
+                                &[initialized; 4],
+                            )?;
+                        }
+                    }
+                    return Ok(());
+                }
+                for (register_index, destination) in destinations.iter().enumerate() {
+                    raw_tcgen05_ld_register(
                         &physical,
                         &numeric_context,
                         &lifecycle,
                         access,
                         anchor.inner(),
+                        destination.inner(),
                         address,
                         row,
                         column,
                         shape,
                         packed,
-                        index,
+                        register_index,
                         numeric_context.active_mask(),
-                        |lane, bytes, validity| {
-                            values[index][lane] = u32::from_le_bytes(bytes);
-                            valid[index][lane] = validity.iter().all(|v| *v);
-                            Ok(())
-                        },
                     )?;
                 }
-                for lane in numeric_context.active_mask() {
-                    let metadata_count = num.div_ceil(32);
-                    let mut output = vec![0_u32; destinations.len()];
-                    let mut output_valid = vec![true; destinations.len()];
-                    for group in 0..num / 4 {
-                        let group_valid = (0..4).all(|i| valid[group * 4 + i][lane]);
-                        let pair = super::reg::sparse_pair_indices(
-                            std::array::from_fn(|i| {
-                                let value = f32::from_bits(values[group * 4 + i][lane]);
-                                if absolute {
-                                    value.abs()
-                                } else {
-                                    value
-                                }
-                            }),
-                            maximum,
-                        );
-                        for (j, index) in pair.into_iter().enumerate() {
-                            let element = group * 2 + j;
-                            output[element / 16] |= (index as u32) << ((element % 16) * 2);
-                            output_valid[element / 16] &= group_valid;
-                            output[metadata_count + element] = values[group * 4 + index][lane];
-                            output_valid[metadata_count + element] = group_valid;
+                if let (Some(reduce), Some(destination)) = (reduction, &reduction_destination) {
+                    // Reduction consumes the values just loaded, not a second
+                    // TMEM read. It shares the load's footprint and lifetime.
+                    for lane in numeric_context.active_mask() {
+                        let mut result = None;
+                        for source in &destinations {
+                            let source = source.inner();
+                            let mut bytes = [0; 4];
+                            crate::runtime::read_runtime_bytes_into(
+                                &physical,
+                                &numeric_context,
+                                source.buffer(),
+                                lane,
+                                source.lane_read_byte_offset(lane, 4)?,
+                                &mut bytes,
+                            )?;
+                            let value = u32::from_le_bytes(bytes);
+                            result = Some(result.map_or(value, |prior| reduce(prior, value)));
                         }
-                    }
-                    for (index, destination) in destinations.iter().enumerate() {
                         let destination = destination.inner();
-                        crate::runtime::write_runtime_bytes_with_validity(
+                        crate::runtime::write_runtime_bytes(
                             &physical,
                             &numeric_context,
                             destination.buffer(),
                             lane,
                             destination.lane_write_byte_offset(lane, 4)?,
-                            &output[index].to_le_bytes(),
-                            &[output_valid[index]; 4],
-                        )?;
-                    }
-                    if let (Some(reduce), Some(destination)) = (reduction, &reduction_destination) {
-                        let value = values.iter().map(|v| v[lane]).reduce(reduce).unwrap();
-                        let initialized = valid.iter().all(|v| v[lane]);
-                        let destination = destination.inner();
-                        crate::runtime::write_runtime_bytes_with_validity(
-                            &physical,
-                            &numeric_context,
-                            destination.buffer(),
-                            lane,
-                            destination.lane_write_byte_offset(lane, 4)?,
-                            &value.to_le_bytes(),
-                            &[initialized; 4],
+                            &result.expect("at least two reduction inputs").to_le_bytes(),
                         )?;
                     }
                 }
-                return Ok(());
-            }
-            for (register_index, destination) in destinations.iter().enumerate() {
-                raw_tcgen05_ld_register(
-                    &physical,
-                    &numeric_context,
-                    &lifecycle,
-                    access,
-                    anchor.inner(),
-                    destination.inner(),
-                    address,
-                    row,
-                    column,
-                    shape,
-                    packed,
-                    register_index,
-                    numeric_context.active_mask(),
-                )?;
-            }
-            if let (Some(reduce), Some(destination)) = (reduction, &reduction_destination) {
-                // Reduction consumes the values just loaded, not a second
-                // TMEM read. It shares the load's footprint and lifetime.
-                for lane in numeric_context.active_mask() {
-                    let mut result = None;
-                    for source in &destinations {
-                        let source = source.inner();
-                        let mut bytes = [0; 4];
-                        crate::runtime::read_runtime_bytes_into(
-                            &physical,
-                            &numeric_context,
-                            source.buffer(),
-                            lane,
-                            source.lane_read_byte_offset(lane, 4)?,
-                            &mut bytes,
-                        )?;
-                        let value = u32::from_le_bytes(bytes);
-                        result = Some(result.map_or(value, |prior| reduce(prior, value)));
-                    }
-                    let destination = destination.inner();
-                    crate::runtime::write_runtime_bytes(
-                        &physical,
-                        &numeric_context,
-                        destination.buffer(),
-                        lane,
-                        destination.lane_write_byte_offset(lane, 4)?,
-                        &result.expect("at least two reduction inputs").to_le_bytes(),
-                    )?;
-                }
-            }
-            Ok(())
-        },
-    )?;
+                Ok(())
+            },
+        )
+        .operand("taddr")?;
     finish(warp, &operation)
 }
 
@@ -1651,41 +1657,43 @@ fn execute_st_entry(
         sources.len(),
     )?;
     let operation = begin(warp, issue_context, site, OperationKind::TcgenWork, true)?;
-    engine(warp).tcgen_instruction_issue(
-        operation.as_ref(),
-        1,
-        TcgenPipelineOperation::Store,
-        None,
-        |_, record_tmem| {
-            record_tmem(
-                OperationKind::Store,
-                &footprint_anchor,
-                &logical_buffer,
-                access,
-                &footprints,
-            )
-        },
-        || {
-            for (register_index, source) in sources.iter().enumerate() {
-                raw_tcgen05_st_register(
-                    &physical,
-                    &numeric_context,
-                    &lifecycle,
+    engine(warp)
+        .tcgen_instruction_issue(
+            operation.as_ref(),
+            1,
+            TcgenPipelineOperation::Store,
+            None,
+            |_, record_tmem| {
+                record_tmem(
+                    OperationKind::Store,
+                    &footprint_anchor,
+                    &logical_buffer,
                     access,
-                    anchor.inner(),
-                    source.inner(),
-                    address,
-                    row,
-                    column,
-                    shape,
-                    unpacked,
-                    register_index,
-                    numeric_context.active_mask(),
-                )?;
-            }
-            Ok(())
-        },
-    )?;
+                    &footprints,
+                )
+            },
+            || {
+                for (register_index, source) in sources.iter().enumerate() {
+                    raw_tcgen05_st_register(
+                        &physical,
+                        &numeric_context,
+                        &lifecycle,
+                        access,
+                        anchor.inner(),
+                        source.inner(),
+                        address,
+                        row,
+                        column,
+                        shape,
+                        unpacked,
+                        register_index,
+                        numeric_context.active_mask(),
+                    )?;
+                }
+                Ok(())
+            },
+        )
+        .operand("taddr")?;
     finish(warp, &operation)
 }
 
@@ -1827,7 +1835,8 @@ fn execute_cp_entry(
                 cta_group,
                 lane,
                 descriptor_layout,
-            )?;
+            )
+            .operand("source")?;
             record_runtime(
                 false,
                 OperationKind::Load,
@@ -4066,10 +4075,13 @@ fn shift_entry(
             crate::StaticOpId::new(site.get()),
             OperationKind::TcgenWork,
         )?;
-        return Err(crate::EngineError::message(format!(
-            "tcgen05.shift column {} is misaligned: SM107 hardware requires a multiple of 4",
-            address & 0xffff
-        ))
+        return Err(crate::EngineError::refused(
+            crate::ErrorType::MisalignedTmem,
+            format!(
+                "tcgen05.shift column {} is misaligned: SM107 hardware requires a multiple of 4",
+                address & 0xffff
+            ),
+        )
         .with_operation_context(&operation)
         .into());
     }

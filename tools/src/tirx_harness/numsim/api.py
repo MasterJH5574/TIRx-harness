@@ -602,8 +602,8 @@ class Engine:
                     native_loop_reschedule_quantum=self._execution_policy.native_loop_reschedule_quantum,
                 )
         except Exception as error:  # PyO3 exception boundary
-            raise NumSimExecutionError(
-                f"native synccheck artifact execution failed: {error}"
+            raise _execution_error(
+                module.spec, error, "native synccheck artifact execution failed"
             ) from error
         if not isinstance(payload, dict):
             raise NumSimExecutionError(
@@ -679,8 +679,8 @@ class Engine:
                     native_loop_reschedule_quantum=self._execution_policy.native_loop_reschedule_quantum,
                 )
         except Exception as error:  # PyO3 exception boundary
-            raise NumSimExecutionError(
-                f"native racecheck artifact execution failed: {error}"
+            raise _execution_error(
+                module.spec, error, "native racecheck artifact execution failed"
             ) from error
         if not isinstance(payload, dict):
             raise NumSimExecutionError(
@@ -867,7 +867,9 @@ class Engine:
 _ERROR_FACTS = "\nnumsim-facts: "
 
 
-def _execution_error(spec: ModuleSpec, error: Exception) -> NumSimExecutionError:
+def _execution_error(
+    spec: ModuleSpec, error: Exception, failure: str = "NumSim artifact execution failed"
+) -> NumSimExecutionError:
     """The error of a run that stopped, with what the engine recorded about it.
 
     The engine appends its facts as a last line (``EngineError::text_with_facts``).
@@ -876,12 +878,18 @@ def _execution_error(spec: ModuleSpec, error: Exception) -> NumSimExecutionError
 
     text, separator, line = str(error).rpartition(_ERROR_FACTS)
     if not separator:
-        return NumSimExecutionError(f"NumSim artifact execution failed: {error}")
+        return NumSimExecutionError(f"{failure}: {error}")
     error.args = (text,)
-    message = f"NumSim artifact execution failed: {text}"
+    message = f"{failure}: {text}"
     facts = json.loads(line)
-    operation = facts.get("operation")
-    if operation is not None:
+    if "operation" not in facts:  # an error in what a TensorMap declares, before the kernel runs
+        name = (facts.get("subject") or {}).get("operand")
+        for kernel in spec.kernels:
+            if name in kernel.tensor_map_sources:
+                facts["operation"] = {"source": kernel.tensor_map_sources[name]}
+    for operation in (facts.get("operation"), facts.get("released_by")):
+        if operation is None or "source" in operation:
+            continue
         kernel = spec.kernels[operation["kernel_index"]]
         source = next((s for s in kernel.source_map if s.op_id == operation["source_op_id"]), None)
         if source is not None:

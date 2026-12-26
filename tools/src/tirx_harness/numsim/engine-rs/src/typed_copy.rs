@@ -24,9 +24,11 @@ pub(crate) struct TypedTileCopyElement {
 
 fn checked_index(index: i64, lane: usize, role: &str) -> Result<usize, EngineError> {
     usize::try_from(index).map_err(|_| {
-        EngineError::out_of_bounds(format!(
-            "tile copy {role} index {index} is negative on lane {lane}"
-        ))
+        EngineError::out_of_bounds(
+            crate::ErrorType::OutsideArray,
+            format!("tile copy {role} index {index} is negative"),
+        )
+        .on_lane(lane)
     })
 }
 
@@ -149,10 +151,13 @@ impl<M: EngineMode> WarpEngine<M> {
                         return if zero_fill {
                             Ok(vec![0_u8; itemsize])
                         } else {
-                            Err(EngineError::out_of_bounds(format!(
-                                "tile copy source coordinate is outside its buffer on lane {}",
-                                element.source_lane
-                            )))
+                            Err(EngineError::out_of_bounds(
+                                crate::ErrorType::OutsideMemory,
+                                format!(
+                                    "tile copy source coordinate is outside its buffer on lane {}",
+                                    element.source_lane
+                                ),
+                            ))
                         };
                     }
                     let lane = element.source_lane;
@@ -223,10 +228,13 @@ impl<M: EngineMode> WarpEngine<M> {
                     if uniform_space(destination, "destination")? == PhysicalAccessSpace::Global {
                         continue;
                     }
-                    return Err(EngineError::out_of_bounds(format!(
-                        "tile copy destination coordinate is outside its buffer on lane {}",
-                        element.destination_lane
-                    )));
+                    return Err(EngineError::out_of_bounds(
+                        crate::ErrorType::OutsideMemory,
+                        format!(
+                            "tile copy destination coordinate is outside its buffer on lane {}",
+                            element.destination_lane
+                        ),
+                    ));
                 }
                 let lane = element.destination_lane;
                 let index = checked_index(element.destination_index, lane, "destination")?;

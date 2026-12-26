@@ -309,7 +309,7 @@ impl<'a, 'b> Predicate<'a, 'b> {
         ));
         let index_name = self.emitter.control_name("declared_wait_index");
         Ok(format!(
-            "({{ let {index_name} = {index}; match {index_name} {{ {arms} _ => return Err(EngineError::message({error})), }} }})"
+            "({{ let {index_name} = {index}; match {index_name} {{ {arms} _ => return Err(EngineError::out_of_bounds(ErrorType::OutsideArray, {error})), }} }})"
         ))
     }
 

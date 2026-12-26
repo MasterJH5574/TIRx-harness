@@ -38,7 +38,9 @@ impl<'a> Emitter<'a> {
             self.diagnostics.visited_calls.add(node.clone());
         }
         self.call_site_stack.push(self.op_ids.get(node).copied());
+        let operand_name = self.operand_name.take();
         let result = self.emit_call_inner(node);
+        self.operand_name = operand_name;
         self.call_site_stack.pop();
         match result {
             Err(crate::analyze::util::Failure::Unsupported { message, .. })

@@ -1,3 +1,4 @@
+use crate::executor::NameOperand;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
@@ -677,10 +678,7 @@ impl<M: EngineMode> WarpEngine<M> {
             .expect("while-loop state was created");
         let ordinal = usize::try_from(state.next_ordinal).ok();
         if ordinal.is_none_or(|ordinal| ordinal >= budget) {
-            return Err(EngineError::native_loop_iteration_limit(
-                format!("site {site}"),
-                budget,
-            ));
+            return Err(self.native_loop_limit(site, budget));
         }
         state.in_body = true;
         let ordinal = state.next_ordinal;
@@ -789,10 +787,7 @@ impl<M: EngineMode> WarpEngine<M> {
             .execution_policy()
             .native_loop_iteration_budget();
         if ordinal >= budget {
-            return Err(EngineError::native_loop_iteration_limit(
-                format!("site {site}"),
-                budget,
-            ));
+            return Err(self.native_loop_limit(site, budget));
         }
         self.push_loop_frame(site, iteration_ordinal)
     }
@@ -980,6 +975,17 @@ impl<M: EngineMode> WarpEngine<M> {
             context.active_mask(),
         )
         .with_control_provenance(context.control_provenance()))
+    }
+
+    /// The check's iteration budget ended the loop at `site`.
+    #[cold]
+    fn native_loop_limit(&self, site: u64, budget: usize) -> EngineError {
+        EngineError::native_loop_iteration_limit(format!("loop at site {site}"), budget)
+            .with_located_operation(&self.located_operation_context(
+                self.context(),
+                site,
+                OperationKind::Control,
+            ))
     }
 
     /// The identity of the operation `source_op_id` would open next, for an
@@ -2351,10 +2357,10 @@ impl<M: EngineMode> WarpEngine<M> {
                         Some(byte_offsets) => byte_offsets[lane],
                         None => {
                             let index = usize::try_from(indices[lane]).map_err(|_| {
-                                EngineError::out_of_bounds(format!(
-                                    "negative buffer index {} on lane {lane}",
+                                EngineError::out_of_bounds(crate::ErrorType::OutsideArray, format!(
+                                    "negative buffer index {}",
                                     indices[lane]
-                                ))
+                                )).on_lane(lane)
                             })?;
                             element_byte_offset(buffer, index, element_stride, lane)?
                         }
@@ -2386,10 +2392,11 @@ impl<M: EngineMode> WarpEngine<M> {
                     Some(byte_offsets) => byte_offsets[lane],
                     None => {
                         let index = usize::try_from(indices[lane]).map_err(|_| {
-                            EngineError::out_of_bounds(format!(
-                                "negative buffer index {} on lane {lane}",
-                                indices[lane]
-                            ))
+                            EngineError::out_of_bounds(
+                                crate::ErrorType::OutsideArray,
+                                format!("negative buffer index {}", indices[lane]),
+                            )
+                            .on_lane(lane)
                         })?;
                         element_byte_offset(buffer, index, element_stride, lane)?
                     }
@@ -3063,13 +3070,13 @@ impl<M: EngineMode> WarpEngine<M> {
                 |lane| {
                     let byte_offset = match kind {
                         PhysicalAccessKind::Read => {
-                            pointer.lane_read_byte_offset(lane, byte_width)?
+                            pointer.lane_read_byte_offset(lane, byte_width).operand("address")?
                         }
                         PhysicalAccessKind::Write => {
-                            pointer.lane_write_byte_offset(lane, byte_width)?
+                            pointer.lane_write_byte_offset(lane, byte_width).operand("address")?
                         }
                         PhysicalAccessKind::AtomicReadModifyWrite => {
-                            pointer.lane_read_write_byte_offset(lane, byte_width)?
+                            pointer.lane_read_write_byte_offset(lane, byte_width).operand("address")?
                         }
                     };
                     let resolved = resolve_runtime_physical_access(
@@ -3097,10 +3104,10 @@ impl<M: EngineMode> WarpEngine<M> {
             |provenance| {
             let lane = provenance.lane();
             let byte_offset = match kind {
-                PhysicalAccessKind::Read => pointer.lane_read_byte_offset(lane, byte_width)?,
-                PhysicalAccessKind::Write => pointer.lane_write_byte_offset(lane, byte_width)?,
+                PhysicalAccessKind::Read => pointer.lane_read_byte_offset(lane, byte_width).operand("address")?,
+                PhysicalAccessKind::Write => pointer.lane_write_byte_offset(lane, byte_width).operand("address")?,
                 PhysicalAccessKind::AtomicReadModifyWrite => {
-                    pointer.lane_read_write_byte_offset(lane, byte_width)?
+                    pointer.lane_read_write_byte_offset(lane, byte_width).operand("address")?
                 }
             };
             let resolved = resolve_runtime_physical_access(
@@ -3319,7 +3326,9 @@ impl<M: EngineMode> WarpEngine<M> {
     ) -> Result<Vec<crate::PhysicalByteSpan>, EngineError> {
         let mut spans = Vec::with_capacity(mask.len());
         for lane in mask {
-            let byte_offset = pointer.lane_read_byte_offset(lane, byte_width)?;
+            let byte_offset = pointer
+                .lane_read_byte_offset(lane, byte_width)
+                .operand("address")?;
             spans.push(
                 resolve_runtime_physical_access(
                     &self.context,
@@ -3406,7 +3415,9 @@ impl<M: EngineMode> WarpEngine<M> {
             return Ok(());
         }
         for lane in mask {
-            let byte_offset = pointer.lane_read_byte_offset(lane, byte_width)?;
+            let byte_offset = pointer
+                .lane_read_byte_offset(lane, byte_width)
+                .operand("address")?;
             let resolved = resolve_runtime_physical_access(
                 &self.context,
                 pointer.buffer(),
@@ -5054,11 +5065,15 @@ impl<M: EngineMode> WarpEngine<M> {
                 "mbarrier completion payload requires exactly one issuing lane",
             ));
         }
-        destination.require_ptx_space_for_mask(PtxStateSpace::Shared, issue_mask)?;
+        destination
+            .require_ptx_space_for_mask(PtxStateSpace::Shared, issue_mask)
+            .operand("destination")?;
         let lane = issue_mask
             .first_active()
             .expect("one-lane payload issue has an active lane");
-        let byte_offset = destination.lane_write_byte_offset(lane, 16)?;
+        let byte_offset = destination
+            .lane_write_byte_offset(lane, 16)
+            .operand("destination")?;
         let target_ctas = if let Some(masks) = multicast_cta_masks {
             let mask = u64::try_from(masks[lane])
                 .map_err(|_| EngineError::message("negative completion payload CTA mask"))?;
@@ -6224,7 +6239,9 @@ impl<M: EngineMode> WarpEngine<M> {
             issue_mask,
             || {
                 for lane in issue_mask {
-                    let offset = mapped_destination.lane_write_byte_offset(lane, byte_len)?;
+                    let offset = mapped_destination
+                        .lane_write_byte_offset(lane, byte_len)
+                        .operand("destination")?;
                     let mut bytes = [0_u8; 16];
                     for (index, value) in values.iter().enumerate() {
                         let start = index * 4;
@@ -6317,7 +6334,9 @@ impl<M: EngineMode> WarpEngine<M> {
                 "remote asynchronous store requires at least one issuing lane",
             ));
         }
-        mapped_destination.require_ptx_space_for_mask(PtxStateSpace::SharedCluster, issue_mask)?;
+        mapped_destination
+            .require_ptx_space_for_mask(PtxStateSpace::SharedCluster, issue_mask)
+            .operand("destination")?;
 
         let mut barrier_ids = Vec::with_capacity(issue_mask.len());
         for lane in issue_mask {
@@ -6349,7 +6368,9 @@ impl<M: EngineMode> WarpEngine<M> {
                     descriptor,
                     |provenance| {
                         let lane = provenance.lane();
-                        let offset = mapped_destination.lane_write_byte_offset(lane, byte_len)?;
+                        let offset = mapped_destination
+                            .lane_write_byte_offset(lane, byte_len)
+                            .operand("destination")?;
                         resolve_runtime_physical_access(
                             context,
                             mapped_destination.buffer(),
@@ -6389,7 +6410,8 @@ impl<M: EngineMode> WarpEngine<M> {
         report_pattern: u32,
         im2col: Option<(crate::runtime::tensor_map::Im2colMode, &[i64])>,
     ) -> Result<(), EngineError> {
-        self.validate_raw_tma_shared_pointer_alignment(operation, context, destination)?;
+        self.validate_raw_tma_shared_pointer_alignment(operation, context, destination)
+            .operand("destination")?;
         let operation_context = self.required_operation(operation, OperationKind::AsyncIssue)?;
         let targets = resolve_mbarrier_completion_targets(
             context,
@@ -6520,9 +6542,11 @@ impl<M: EngineMode> WarpEngine<M> {
                 return Ok(());
             }
             let element_index = usize::try_from(element_index).map_err(|_| {
-                EngineError::out_of_bounds(format!(
-                    "TMA shared element index {element_index} is negative on lane {lane}"
-                ))
+                EngineError::out_of_bounds(
+                    crate::ErrorType::OutsideMemory,
+                    format!("TMA shared element index {element_index} is negative"),
+                )
+                .on_lane(lane)
             })?;
             let byte_offset = element_byte_offset(shared, element_index, itemsize, lane)?;
             let access = resolve_runtime_physical_access(
@@ -6651,7 +6675,8 @@ impl<M: EngineMode> WarpEngine<M> {
         cta_group: i64,
         report_pattern: u32,
     ) -> Result<(), EngineError> {
-        self.validate_raw_tma_shared_pointer_alignment(operation, context, destination)?;
+        self.validate_raw_tma_shared_pointer_alignment(operation, context, destination)
+            .operand("destination")?;
         let operation_context = self.required_operation(operation, OperationKind::AsyncIssue)?;
         let issue_mask = context.active_mask();
         let source_barrier =
@@ -6787,7 +6812,8 @@ impl<M: EngineMode> WarpEngine<M> {
         reduction: Option<RawTmaReductionOp>,
         im2col: Option<crate::runtime::tensor_map::Im2colMode>,
     ) -> Result<(), EngineError> {
-        self.validate_raw_tma_shared_pointer_alignment(operation, context, source)?;
+        self.validate_raw_tma_shared_pointer_alignment(operation, context, source)
+            .operand("source")?;
         let operation_context = self.required_operation(operation, OperationKind::AsyncIssue)?;
         let plan = if let Some(mode) = im2col {
             RawTmaS2gTransferPlan::im2col(context, source, tensor_map, origin, mode)
@@ -7521,7 +7547,9 @@ impl<M: EngineMode> WarpEngine<M> {
         {
             return Err(EngineError::message("invalid async release width/scope"));
         }
-        destination.require_ptx_space_for_mask(PtxStateSpace::Global, mask)?;
+        destination
+            .require_ptx_space_for_mask(PtxStateSpace::Global, mask)
+            .operand("destination")?;
         let kind = if reduction {
             PhysicalAccessKind::AtomicReadModifyWrite
         } else {
@@ -7546,9 +7574,13 @@ impl<M: EngineMode> WarpEngine<M> {
         let memory = self.kernel.physical().global();
         for lane in mask {
             let offset = if reduction {
-                destination.lane_read_write_byte_offset(lane, byte_len)?
+                destination
+                    .lane_read_write_byte_offset(lane, byte_len)
+                    .operand("destination")?
             } else {
-                destination.lane_write_byte_offset(lane, byte_len)?
+                destination
+                    .lane_write_byte_offset(lane, byte_len)
+                    .operand("destination")?
             };
             let access = resolve_runtime_physical_access(
                 context,
@@ -7570,7 +7602,8 @@ impl<M: EngineMode> WarpEngine<M> {
                 % byte_len as u64
                 != 0
             {
-                return Err(EngineError::message(
+                return Err(EngineError::refused(
+                    crate::ErrorType::MisalignedCacheRange,
                     "async release address is not naturally aligned",
                 ));
             }

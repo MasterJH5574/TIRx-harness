@@ -928,9 +928,10 @@ fn byte_index<S: MemorySpace>(
     let itemsize = i128::try_from(itemsize)
         .map_err(|_| EngineError::message("typed copy itemsize exceeds i128"))?;
     if offset % itemsize != 0 {
-        return Err(EngineError::message(format!(
-            "{label} byte offset {offset} is not aligned to {itemsize} bytes"
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::MisalignedView,
+            format!("{label} byte offset {offset} is not aligned to {itemsize} bytes"),
+        ));
     }
     let index = i64::try_from(offset / itemsize)
         .map_err(|_| EngineError::message(format!("{label} element index exceeds i64")))?;
@@ -2826,9 +2827,10 @@ fn byte_offset(
     let offset = usize::try_from(offset)
         .map_err(|_| EngineError::message(format!("{label} has a negative/oversized offset")))?;
     if offset % itemsize != 0 {
-        return Err(EngineError::message(format!(
-            "{label} byte offset {offset} is not aligned to itemsize {itemsize}"
-        )));
+        return Err(EngineError::refused(
+            crate::ErrorType::MisalignedView,
+            format!("{label} byte offset {offset} is not aligned to itemsize {itemsize}"),
+        ));
     }
     Ok(offset)
 }
@@ -4915,10 +4917,13 @@ fn read_gemm_value<I: GemmInput>(
             EngineError::message(format!("{label} expected a byte-addressed element"))
         })?;
         if byte_offset % I::Storage::BYTE_LEN != 0 {
-            return Err(EngineError::message(format!(
-                "{label} byte offset {byte_offset} is not aligned to {}",
-                I::Storage::BYTE_LEN
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedView,
+                format!(
+                    "{label} byte offset {byte_offset} is not aligned to {}",
+                    I::Storage::BYTE_LEN
+                ),
+            ));
         }
         let index = i64::try_from(byte_offset / I::Storage::BYTE_LEN)
             .map_err(|_| EngineError::message(format!("{label} index exceeds i64")))?;

@@ -1811,7 +1811,7 @@ pub fn plan_tcgen_commit_issue(
             cta_mask >> ctas_per_cluster
         };
         if invalid_bits != 0 {
-            return Err(EngineError::message(format!(
+            return Err(EngineError::refused(crate::ErrorType::OutsideCluster, format!(
                 "tcgen05.commit cta_mask {cta_mask:#x} names a CTA outside cluster size {ctas_per_cluster}"
             )));
         }

@@ -321,6 +321,8 @@ pub struct Emitter<'a> {
     /// Source op ids of the calls being emitted, innermost last: the site an
     /// operand-resolution error names.
     pub call_site_stack: Vec<Option<i64>>,
+    /// The operand of the innermost call whose address is being resolved.
+    pub operand_name: Option<&'static str>,
     pub integer_error_context: &'static str,
     pub integer_error_label: Option<String>,
     /// Ordinary numerical artifacts call typed `frontend_expr` and local-memory helpers.
@@ -620,6 +622,7 @@ impl<'a> Emitter<'a> {
             nonnegative_floor: false,
             call_expr_stack: Vec::new(),
             call_site_stack: Vec::new(),
+            operand_name: None,
             integer_error_context: "engine",
             integer_error_label: None,
             use_typed_helpers: !options.analysis_capable,

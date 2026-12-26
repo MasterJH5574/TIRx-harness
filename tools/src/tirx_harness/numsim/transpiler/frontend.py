@@ -7,7 +7,7 @@ import re
 import threading
 import weakref
 from collections import Counter
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
 from typing import Any
 
@@ -25,6 +25,7 @@ from .source_map import (
     SourceEntry,
     deserialize_source_span,
     format_source_span,
+    serialize_source_span,
     source_span_from_node,
 )
 
@@ -136,6 +137,9 @@ class PrimFuncSpec:
     # an element of one of those views; the role is "address", or "source" or
     # "destination" of a copy.
     shared_accesses: tuple[tuple[int, int, str], ...] = ()
+    # {name: source} of each TensorMap that the kernel declares, for an error in
+    # what it declares. Like `script`, not in the manifest.
+    tensor_map_sources: dict[str, dict[str, Any]] = field(default_factory=dict, compare=False)
 
     def to_manifest(self, *, include_source_spans: bool = True) -> dict[str, Any]:
         manifest = {
@@ -354,6 +358,7 @@ def attach_source_nodes(
                 kernel,
                 script=_kernel_script(func) if _render_script else "",
                 source_map=rebound_source_map,
+                tensor_map_sources=_tensor_map_sources(func),
             )
         )
     attached = _substituted_source(spec, tuple(kernels))
@@ -376,6 +381,18 @@ def source_kernels(func: Any) -> tuple[Function, ...]:
             raise TypeError(f"NumSim expects tvm_tirx.tirx.Function, got {type(item).__name__}")
         kernels.append(normalize_host_tensor_map_prelude(item))
     return tuple(kernels)
+
+
+def _tensor_map_sources(func: Function) -> dict[str, dict[str, Any]]:
+    """Where the kernel encodes its implicit TensorMaps, as normalization recorded it."""
+
+    key = "numsim.tensor_map_sources"
+    names = func.attrs[key] if func.attrs is not None and key in func.attrs else ()
+    return {
+        str(name.value): {"op_name": "TensorMap", "source_span": serialize_source_span(span)}
+        for name in names
+        if (span := source_span_from_node(name)) is not None
+    }
 
 
 def _kernel_script(func: Function) -> str:
@@ -417,6 +434,7 @@ def native_module_spec(
                 spec,
                 source_map=source_map,
                 script=_kernel_script(func) if render_script else "",
+                tensor_map_sources=_tensor_map_sources(func),
             )
         )
     result = ModuleSpec(kernels=tuple(bound))

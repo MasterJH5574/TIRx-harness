@@ -1071,10 +1071,12 @@ impl<'a> Emitter<'a> {
             return self.emit_mqa_wrelu_reduce_64(&parsed, expr);
         }
         if parsed.kind == KnownCudaFuncKind::StAsyncClusterTaskInfo {
-            let destination =
-                self.emit_raw_shared_pointer(&parsed.arguments[0], None, "ctx.active_mask()")?;
-            let barrier =
-                self.emit_raw_shared_pointer(&parsed.arguments[1], None, "ctx.active_mask()")?;
+            let destination = self.naming_operand("destination", |emitter| {
+                emitter.emit_raw_shared_pointer(&parsed.arguments[0], None, "ctx.active_mask()")
+            })?;
+            let barrier = self.naming_operand("barrier", |emitter| {
+                emitter.emit_raw_shared_pointer(&parsed.arguments[1], None, "ctx.active_mask()")
+            })?;
             if destination.rust_type != "PhysicalPtr" || barrier.rust_type != "PhysicalPtr" {
                 return unsupported(
                     "tvm_builtin_st_async_cluster_task_info pointers did not resolve to physical addresses",

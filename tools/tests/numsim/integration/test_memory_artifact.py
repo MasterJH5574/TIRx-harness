@@ -1235,7 +1235,7 @@ def test_native_loop_with_extra_body_effect_uses_engine_budget(tmp_path):
     module = numsim.transpile(non_polling_loop_with_extra_body_effect, cache_dir=tmp_path)
 
     with pytest.raises(
-        numsim.NumSimExecutionError, match="configured native loop iteration budget 1"
+        numsim.NumSimExecutionError, match="did not end within 1 iterations"
     ):
         numsim.Engine(native_loop_iteration_budget=1).run(
             module,
@@ -1268,7 +1268,7 @@ def test_all_native_while_shapes_use_engine_loop_budget(kernel, inputs, tmp_path
     module = numsim.transpile(kernel, cache_dir=tmp_path)
 
     with pytest.raises(
-        numsim.NumSimExecutionError, match="configured native loop iteration budget 1"
+        numsim.NumSimExecutionError, match="did not end within 1 iterations"
     ):
         numsim.Engine(native_loop_iteration_budget=1).run(module, inputs)
 

@@ -1722,6 +1722,26 @@ pub(crate) fn engine_error_to_py<'py>(
     let value = PyDict::new(py);
     value.set_item("kind", engine_error_kind(error))?;
     value.set_item("message", error.to_string())?;
+    // The same facts as `EngineError::text_with_facts`.
+    value.set_item("reason", error.reason())?;
+    if let Some(error_type) = error.error_type() {
+        value.set_item("error_type", error_type.name())?;
+    }
+    if let Some(lane) = error.lane() {
+        value.set_item("lane", lane)?;
+    }
+    if let Some(source_op_id) = error
+        .tmem_access()
+        .and_then(crate::TmemAccessError::released_by)
+    {
+        let released_by = PyDict::new(py);
+        let kernel_index = error
+            .operation_context()
+            .map_or(0, |operation| operation.id().kernel_index());
+        released_by.set_item("kernel_index", kernel_index)?;
+        released_by.set_item("source_op_id", source_op_id)?;
+        value.set_item("released_by", released_by)?;
+    }
     if let Some(subject) = error.subject() {
         value.set_item("subject", error_subject_to_py(py, subject)?)?;
     }
@@ -1920,6 +1940,10 @@ pub(crate) fn engine_incomplete_to_py<'py>(
         value.set_item("resource", "native_loop_iterations")?;
         value.set_item("loop", label)?;
         value.set_item("limit", limit)?;
+        value.set_item("message", error.reason())?;
+        if let Some(operation) = error.operation_context() {
+            value.set_item("operation", dynamic_op_to_py(py, operation.id())?)?;
+        }
         return Ok(value);
     }
     match error.kind() {
@@ -2175,8 +2199,15 @@ fn error_subject_to_py<'py>(
     subject: &crate::executor::ErrorSubject,
 ) -> PyResult<Bound<'py, PyDict>> {
     let value = PyDict::new(py);
-    value.set_item("operand", subject.operand)?;
-    value.set_item("index", subject.index)?;
+    if let Some(operand) = &subject.operand {
+        value.set_item("operand", operand.as_ref())?;
+    }
+    if let Some(index) = subject.index {
+        value.set_item("index", index)?;
+    }
+    if subject.cells.is_empty() {
+        return Ok(value);
+    }
     let cells = PyList::empty(py);
     for cell in &subject.cells {
         let item = PyDict::new(py);

@@ -118,9 +118,9 @@ pub(crate) use effect::{
 };
 pub(crate) use engine_mode::{EngineMode, EngineModeImpl, NumSimMode};
 pub(crate) use executor::{
-    engine_error_kind, synchronization_error_kind,
-    ClusterBarrierParticipantExitEvidence, EngineError, EngineErrorKind, ExecutionReport,
-    ExecutionStats, Executor, OutOfBoundsError, WarpTask, OUT_OF_BOUNDS_ERROR_PREFIX,
+    engine_error_kind, synchronization_error_kind, ClusterBarrierParticipantExitEvidence,
+    EngineError, EngineErrorKind, ErrorType, ExecutionReport, ExecutionStats, Executor, WarpTask,
+    OUT_OF_BOUNDS_ERROR_PREFIX,
 };
 pub(crate) use hardware_barriers::{
     MbarrierInitFenceTracker, NamedBarrierArrivalOutcome, NamedBarrierHub, NamedBarrierId,

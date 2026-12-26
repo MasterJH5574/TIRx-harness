@@ -272,7 +272,8 @@ fn multicast_mbarrier(
     let ctas = ctx.topology().ctas_per_cluster();
     for lane in ctx.active_mask() {
         if ctas < 32 && (masks[lane] >> ctas) != 0 {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideCluster,
                 "mbarrier multicast mask targets a CTA outside the cluster",
             ));
         }
@@ -1461,8 +1462,8 @@ instruction_variant! {
                     )
                 })
                 .map_err(|error| {
-                    EngineError::message(format!(
-                        "tensormap.query lane {lane} has an invalid descriptor address, which faults on SM107 hardware even when the instruction predicate is false: {error}"
+                    error.with_context(format_args!(
+                        "tensormap.query lane {lane} has an invalid descriptor address, which faults on SM107 hardware even when the instruction predicate is false: "
                     ))
                 })?;
         }
@@ -1539,7 +1540,7 @@ instruction_variant! {
         for pointer in [source.inner(), destination.inner()] {
             let address = pointer.resolve_uniform(&ctx, mask)?;
             if address.byte_offset() % 128 != 0 {
-                return Err(EngineError::message(
+                return Err(EngineError::refused(crate::ErrorType::MisalignedDescriptor,
                     "tensormap.cp_fenceproxy requires 128-byte aligned addresses",
                 ));
             }

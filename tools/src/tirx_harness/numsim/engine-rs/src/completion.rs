@@ -30,8 +30,20 @@ impl DiagnosticLabel {
         crate::EngineError::message(format!("{}{detail}", self.value))
     }
 
+    /// An operation whose operands break a rule of `error_type`.
+    pub(crate) fn refused(
+        &self,
+        error_type: crate::ErrorType,
+        detail: fmt::Arguments<'_>,
+    ) -> crate::EngineError {
+        crate::EngineError::refused(error_type, format!("{}{detail}", self.value))
+    }
+
     pub(crate) fn out_of_bounds(&self, detail: fmt::Arguments<'_>) -> crate::EngineError {
-        crate::EngineError::out_of_bounds(format!("{}{detail}", self.value))
+        crate::EngineError::out_of_bounds(
+            crate::ErrorType::AddressOverflow,
+            format!("{}{detail}", self.value),
+        )
     }
 
     pub(crate) fn wrap_engine_error(&self, error: crate::EngineError) -> crate::EngineError {
@@ -86,6 +98,7 @@ impl DiagnosticLabel {
         SynchronizationError::CollectivePublication {
             key,
             message: format!("{}{detail}", self.value),
+            access: None,
         }
     }
 }
@@ -1069,6 +1082,8 @@ pub enum SynchronizationError {
     CollectivePublication {
         key: OccurrenceKey,
         message: String,
+        /// The refused access of tensor memory that `message` words.
+        access: Option<Box<crate::tcgen::TmemAccessError>>,
     },
     CompletionSourceOperationFailed {
         source_name: &'static str,
@@ -1095,6 +1110,14 @@ impl SynchronizationError {
         Self::AtOperations {
             operations,
             source: Box::new(self),
+        }
+    }
+
+    pub(crate) fn tmem_access(&self) -> Option<&crate::tcgen::TmemAccessError> {
+        match self {
+            Self::CollectivePublication { access, .. } => access.as_deref(),
+            Self::AtOperations { source, .. } => source.tmem_access(),
+            _ => None,
         }
     }
 
@@ -1320,7 +1343,7 @@ impl fmt::Display for SynchronizationError {
             ),
             Self::TcgenLifecycle(error) => error.fmt(f),
             Self::Setmaxnreg(error) => error.fmt(f),
-            Self::CollectivePublication { key, message } => {
+            Self::CollectivePublication { key, message, .. } => {
                 f.write_str("collective ")?;
                 write_occurrence(f, key)?;
                 write!(f, " publication failed: {message}")

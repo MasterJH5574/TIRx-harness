@@ -131,6 +131,11 @@ def test_host_promotion_preserves_parameters_types_spans_and_references(native_c
     assert promoted.same_as(variable) == (not rename)
     assert promoted.ty.same_as(variable.ty) and promoted.loc.same_as(span)
     assert normalized.loc.same_as(span) and normalized.ret_type.same_as(func.ret_type)
+    (source,) = normalized.attrs["numsim.tensor_map_sources"]
+    assert source.value == promoted.name and frontend.source_span_from_node(source) is not None
+    # The place is for messages only: the kernel keeps its hash when its lines move.
+    moved = ir.StringImm(source.value, span)
+    assert tvm_ffi.structural_hash(source) == tvm_ffi.structural_hash(moved)
     metadata = json.loads(str(normalized.attrs["numsim.implicit_tensor_maps"]))
     assert metadata[0]["name"] == str(promoted.name)
     assert str(promoted.name) == ("output_tmap" if rename else str(variable.name))

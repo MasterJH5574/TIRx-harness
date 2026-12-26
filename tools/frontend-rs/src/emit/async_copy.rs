@@ -339,12 +339,11 @@ impl<'a> Emitter<'a> {
             "red.async predicate must be bool or integer",
         )?;
         let mut addresses = Vec::new();
-        for field in ["addr", "mbar"] {
-            let pointer = self.emit_raw_shared_pointer(
-                &decoded.scalar_operand(field)?,
-                None,
-                "ctx.active_mask()",
-            )?;
+        for (field, operand) in [("addr", "address"), ("mbar", "barrier")] {
+            let source = decoded.scalar_operand(field)?;
+            let pointer = self.naming_operand(operand, |emitter| {
+                emitter.emit_raw_shared_pointer(&source, None, "ctx.active_mask()")
+            })?;
             addresses.push(abi::address(
                 "v2::Shared",
                 &abi::cloned(&pointer.code),
@@ -440,9 +439,12 @@ impl<'a> Emitter<'a> {
             "st_async",
             "st.async predicate must be bool or integer",
         )?;
-        let destination =
-            self.emit_raw_shared_pointer(&parts.destination, None, "ctx.active_mask()")?;
-        let barrier = self.emit_raw_shared_pointer(&parts.barrier, None, "ctx.active_mask()")?;
+        let destination = self.naming_operand("destination", |emitter| {
+            emitter.emit_raw_shared_pointer(&parts.destination, None, "ctx.active_mask()")
+        })?;
+        let barrier = self.naming_operand("barrier", |emitter| {
+            emitter.emit_raw_shared_pointer(&parts.barrier, None, "ctx.active_mask()")
+        })?;
         let mut words = Vec::new();
         for (index, expression) in parts.values.iter().enumerate() {
             let value = self.emit_as_unsigned_bits(

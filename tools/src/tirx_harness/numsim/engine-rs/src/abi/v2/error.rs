@@ -13,6 +13,10 @@ impl EngineError {
     pub(crate) fn message(message: impl Into<String>) -> Self {
         Self(crate::EngineError::message(message))
     }
+
+    pub(crate) fn refused(error_type: crate::ErrorType, details: impl Into<String>) -> Self {
+        Self(crate::EngineError::refused(error_type, details))
+    }
 }
 
 impl From<crate::EngineError> for EngineError {

@@ -18,7 +18,7 @@ pub use crate::worker_affinity::prime_host_load_sample;
 
 pub use crate::context::WarpContext;
 pub use crate::engine_mode::EngineMode;
-pub use crate::executor::{EngineError, ExecutionStats};
+pub use crate::executor::{EngineError, ErrorType, ExecutionStats};
 pub use crate::instruction_codec::{
     decode_generic_shared_address, encode_shared_address, generic_shared_address,
     replace_generic_shared_address_cta_rank, replace_shared_address_cta_rank,
@@ -244,25 +244,31 @@ pub fn artifact_warp_context<M: crate::engine_mode::EngineMode>(
 }
 
 /// Attach the source operation `source_op_id` to an error its operand
-/// resolution raised before the operation opened, so the report names that
-/// operation's kernel line. The error's kind and message are unchanged.
+/// resolution raised before the operation opened, and the operand's name, so
+/// the report names both and that operation's kernel line. The error's kind and message are unchanged.
 #[doc(hidden)]
 #[cold]
 pub fn locate_error<M: crate::engine_mode::EngineMode>(
     warp: &WarpEngine<M>,
     ctx: &WarpContext,
     source_op_id: u64,
+    operand: &'static str,
     error: EngineError,
 ) -> EngineError {
     let operation =
         warp.located_operation_context(*ctx, source_op_id, crate::OperationKind::Control);
-    error.with_located_operation(&operation)
+    error
+        .with_operand(operand)
+        .with_located_operation(&operation)
 }
 
 /// Materialize a frontend-owned index list without unrolling every buffer clone.
 #[inline(never)]
 pub fn select_runtime_buffers(buffers: &[RuntimeBuffer], indices: &[usize]) -> Vec<RuntimeBuffer> {
-    indices.iter().map(|&index| buffers[index].clone()).collect()
+    indices
+        .iter()
+        .map(|&index| buffers[index].clone())
+        .collect()
 }
 
 pub fn runtime_buffer_global(view: crate::BufferView) -> RuntimeBuffer {

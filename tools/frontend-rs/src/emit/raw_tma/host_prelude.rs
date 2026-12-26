@@ -19,6 +19,7 @@ use tvm_tirx::ir::{
     CallObj,
     DictAttrs,
     Expr,
+    Location,
     Op,
     PtrTypeObj,
     StringImm,
@@ -32,10 +33,14 @@ use tvm_tirx::tirx::Function;
 use crate::analyze::topology::{is_launch_entry, LAUNCH_THREAD};
 use tvm_tirx::tvm_ffi::object::ObjectRef;
 use tvm_tirx::tvm_ffi::{
-    Any, DLDataType, DLDataTypeExt, Map, ObjectRefCore, String as FfiString,
+    Any, Array, DLDataType, DLDataTypeExt, Map, ObjectRefCore, String as FfiString,
 };
 
 use super::{implicit_tensor_map_metadata, scalar_parameters, IMPLICIT_TENSOR_MAP_ATTR};
+
+/// The names of the implicit TensorMaps, each at the location of its encode. Only error messages
+/// read it. The structural hash ignores a location, so it stays that of the same kernel elsewhere.
+const TENSOR_MAP_SOURCES_ATTR: &str = "numsim.tensor_map_sources";
 
 struct Context<'a> {
     func: &'a Function,
@@ -530,7 +535,7 @@ pub fn normalize(func: Function, tvm_version: FfiString) -> AResult<Function> {
         );
     }
     let mut allocations: Vec<Var> = Vec::new();
-    let mut encodes: Vec<Option<Call>> = Vec::new();
+    let mut encodes: Vec<Option<(Call, Option<Location>)>> = Vec::new();
     let mut substitutions: Vec<(Var, Expr)> = Vec::new();
     for (statement, (variable, call)) in statements.iter().zip(classified) {
         if let Some(variable) = variable {
@@ -596,7 +601,12 @@ pub fn normalize(func: Function, tvm_version: FfiString) -> AResult<Function> {
                 ffi_text(&allocations[index].name)
             ));
         }
-        encodes[index] = Some(call);
+        // The place that declares the map: TIRx may record it on the statement only.
+        let location = [oref(call.clone()), oref(statement.clone())]
+            .iter()
+            .filter_map(node_span)
+            .find(|location| span_json(Some(location)).is_some());
+        encodes[index] = Some((call, location));
     }
     if allocations.is_empty() {
         return unsupported(
@@ -620,14 +630,26 @@ pub fn normalize(func: Function, tvm_version: FfiString) -> AResult<Function> {
     let substitutions: Map<Var, Expr> = substitutions.into_iter().collect();
     let mut metadata = allocations
         .iter()
-        .zip(encodes)
-        .map(|(variable, call)| {
+        .zip(&encodes)
+        .map(|(variable, encode)| {
+            let (call, location) = encode.as_ref().expect("encoded allocation");
             let call = crate::substitute(
-                oref(call.expect("encoded allocation")),
+                oref(call.clone()),
                 substitutions.clone(),
             )?
             .try_cast()?;
-            context.parse_encode(&bindings, &call, variable)
+            context
+                .parse_encode(&bindings, &call, variable)
+                .map_err(|failure| match failure {
+                    Failure::InvalidLaunch {
+                        message,
+                        span: None,
+                    } => Failure::InvalidLaunch {
+                        message,
+                        span: span_json(location.as_ref()),
+                    },
+                    failure => failure,
+                })
         })
         .collect::<AResult<Vec<_>>>()?;
     let mut used: HashSet<String> = func
@@ -637,7 +659,8 @@ pub fn normalize(func: Function, tvm_version: FfiString) -> AResult<Function> {
         .collect();
     let mut params: Vec<Var> = func.params.iter().cloned().collect();
     let mut renames: Vec<(Var, Expr)> = Vec::new();
-    for (variable, item) in allocations.iter().zip(&mut metadata) {
+    let mut sources: Vec<StringImm> = Vec::new();
+    for ((variable, item), encode) in allocations.iter().zip(&mut metadata).zip(encodes) {
         let original = ffi_text(&variable.name);
         let mut name = original.clone();
         if used.contains(&name)
@@ -657,6 +680,9 @@ pub fn normalize(func: Function, tvm_version: FfiString) -> AResult<Function> {
         }
         used.insert(name.clone());
         item["name"] = Json::from(name.clone());
+        if let Some(location) = encode.expect("encoded allocation").1 {
+            sources.push(StringImm::new(&name, location));
+        }
         let normalized = if name == original {
             variable.clone()
         } else {
@@ -674,6 +700,10 @@ pub fn normalize(func: Function, tvm_version: FfiString) -> AResult<Function> {
     attrs.push((
         FfiString::from(IMPLICIT_TENSOR_MAP_ATTR),
         FfiString::from(Json::Array(metadata).to_string()).into(),
+    ));
+    attrs.push((
+        FfiString::from(TENSOR_MAP_SOURCES_ATTR),
+        sources.into_iter().collect::<Array<StringImm>>().into(),
     ));
     let body = SeqStmt::new([entry.try_cast::<Stmt>()?], tvm_tirx::ir::UNKNOWN_LOC);
     Ok(Function::new(

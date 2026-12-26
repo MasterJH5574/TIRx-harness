@@ -1,3 +1,4 @@
+use crate::executor::NameOperand;
 use crate::physical_access::ProxyMemoryDomain;
 use crate::{
     DeferredGlobalReduction, DeferredGlobalWrite, DiagnosticLabel, EngineError,
@@ -30,7 +31,9 @@ pub(crate) fn raw_ldmatrix_b16_fragments(
         )));
     }
     super::require_full_warp_sync(mask, "ldmatrix.sync.aligned.m8n8.shared.b16")?;
-    source.require_ptx_space_for_mask(PtxStateSpace::Shared, mask)?;
+    source
+        .require_ptx_space_for_mask(PtxStateSpace::Shared, mask)
+        .operand("address")?;
     if !matches!(source.buffer(), RuntimeBuffer::Shared { .. }) {
         return Err(EngineError::message(
             "ldmatrix source must address local CTA shared memory",
@@ -58,8 +61,12 @@ pub(crate) fn raw_ldmatrix_b16_fragments(
                 let relative1 = source_base(source_lane1)?
                     .checked_add(column_offset)
                     .ok_or_else(|| EngineError::message("ldmatrix source offset overflow"))?;
-                let offset0 = source.lane_read_byte_offset_at(source_lane0, relative0, 2)?;
-                let offset1 = source.lane_read_byte_offset_at(source_lane1, relative1, 2)?;
+                let offset0 = source
+                    .lane_read_byte_offset_at(source_lane0, relative0, 2)
+                    .operand("address")?;
+                let offset1 = source
+                    .lane_read_byte_offset_at(source_lane1, relative1, 2)
+                    .operand("address")?;
                 let low = read_runtime_bytes(
                     physical,
                     context,
@@ -82,7 +89,9 @@ pub(crate) fn raw_ldmatrix_b16_fragments(
                 let relative = source_base(address_lane)?
                     .checked_add(fragment * 4)
                     .ok_or_else(|| EngineError::message("ldmatrix source offset overflow"))?;
-                let byte_offset = source.lane_read_byte_offset_at(address_lane, relative, 4)?;
+                let byte_offset = source
+                    .lane_read_byte_offset_at(address_lane, relative, 4)
+                    .operand("address")?;
                 let bytes = read_runtime_bytes(
                     physical,
                     context,
@@ -119,13 +128,18 @@ fn ldmatrix_b8_element(
     let bit = column * source_bits;
     let shift = bit % 8;
     let width = (shift + source_bits).div_ceil(8);
-    let row_base = source.lane_read_byte_offset_at(provider, 0, 0)?;
+    let row_base = source
+        .lane_read_byte_offset_at(provider, 0, 0)
+        .operand("address")?;
     if row_base % 16 != 0 {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::MisalignedMatrixRow,
             "ldmatrix row address must be 16-byte aligned",
         ));
     }
-    let offset = source.lane_read_byte_offset_at(provider, bit / 8, width)?;
+    let offset = source
+        .lane_read_byte_offset_at(provider, bit / 8, width)
+        .operand("address")?;
     Ok((provider, offset, width, shift))
 }
 
@@ -137,7 +151,9 @@ pub(crate) fn raw_ldmatrix_b8_fragments(
     transpose: bool,
     source_bits: usize,
 ) -> Result<Vec<WarpValue<u32>>, EngineError> {
-    source.require_ptx_space_for_mask(PtxStateSpace::Shared, context.active_mask())?;
+    source
+        .require_ptx_space_for_mask(PtxStateSpace::Shared, context.active_mask())
+        .operand("address")?;
     if !matches!(source.buffer(), RuntimeBuffer::Shared { .. }) {
         return Err(EngineError::message(
             "ldmatrix source must address local CTA shared memory",
@@ -180,7 +196,9 @@ pub(crate) fn plan_raw_ldmatrix_access(
         )));
     }
     super::require_full_warp_sync(mask, "ldmatrix.sync.aligned")?;
-    source.require_ptx_space_for_mask(PtxStateSpace::Shared, mask)?;
+    source
+        .require_ptx_space_for_mask(PtxStateSpace::Shared, mask)
+        .operand("address")?;
     if !matches!(source.buffer(), RuntimeBuffer::Shared { .. }) {
         return Err(EngineError::message(
             "ldmatrix source must address local CTA shared memory",
@@ -229,8 +247,9 @@ pub(crate) fn plan_raw_ldmatrix_access(
                 let source_lane1 = source_lane0 + 1;
                 let column_offset = row * 2;
                 for source_lane in [source_lane0, source_lane1] {
-                    let byte_offset =
-                        source.lane_read_byte_offset_at(source_lane, column_offset, 2)?;
+                    let byte_offset = source
+                        .lane_read_byte_offset_at(source_lane, column_offset, 2)
+                        .operand("address")?;
                     spans.push(
                         resolve_runtime_physical_access(
                             context,
@@ -245,7 +264,9 @@ pub(crate) fn plan_raw_ldmatrix_access(
                 }
             } else {
                 let address_lane = matrix * 8 + row;
-                let byte_offset = source.lane_read_byte_offset_at(address_lane, fragment * 4, 4)?;
+                let byte_offset = source
+                    .lane_read_byte_offset_at(address_lane, fragment * 4, 4)
+                    .operand("address")?;
                 spans.push(
                     resolve_runtime_physical_access(
                         context,
@@ -285,11 +306,15 @@ fn raw_stmatrix_write(
     byte_delta: usize,
     bytes: &[u8],
 ) -> Result<(), EngineError> {
-    destination.require_ptx_space_for_mask(
-        PtxStateSpace::Shared,
-        WarpMask::from_bits(1_u32 << provider_lane),
-    )?;
-    let offset = destination.lane_write_byte_offset_at(provider_lane, byte_delta, bytes.len())?;
+    destination
+        .require_ptx_space_for_mask(
+            PtxStateSpace::Shared,
+            WarpMask::from_bits(1_u32 << provider_lane),
+        )
+        .operand("address")?;
+    let offset = destination
+        .lane_write_byte_offset_at(provider_lane, byte_delta, bytes.len())
+        .operand("address")?;
     write_runtime_bytes(
         physical,
         context,
@@ -332,7 +357,9 @@ pub(crate) fn plan_raw_stmatrix_access(
         )));
     }
     super::require_full_warp_sync(context.active_mask(), "stmatrix.sync.aligned")?;
-    destination.require_ptx_space_for_mask(stmatrix.state_space(), context.active_mask())?;
+    destination
+        .require_ptx_space_for_mask(stmatrix.state_space(), context.active_mask())
+        .operand("address")?;
     let descriptor = PhysicalAccessDescriptor::new(
         PhysicalAccessKind::Write,
         PhysicalAccessSpace::Shared,
@@ -352,8 +379,9 @@ pub(crate) fn plan_raw_stmatrix_access(
                             (source_lane / 4, 2 * (source_lane % 4) + half_index)
                         };
                         let provider_lane = matrix * 8 + row;
-                        let byte_offset =
-                            destination.lane_write_byte_offset_at(provider_lane, column * 2, 2)?;
+                        let byte_offset = destination
+                            .lane_write_byte_offset_at(provider_lane, column * 2, 2)
+                            .operand("address")?;
                         spans.push(
                             resolve_runtime_physical_access(
                                 context,
@@ -374,8 +402,9 @@ pub(crate) fn plan_raw_stmatrix_access(
                         let row = 2 * (source_lane % 4) + (byte_index % 2);
                         let column = source_lane / 4 + 8 * (byte_index / 2);
                         let provider_lane = matrix * 8 + row;
-                        let byte_offset =
-                            destination.lane_write_byte_offset_at(provider_lane, column, 1)?;
+                        let byte_offset = destination
+                            .lane_write_byte_offset_at(provider_lane, column, 1)
+                            .operand("address")?;
                         spans.push(
                             resolve_runtime_physical_access(
                                 context,
@@ -418,7 +447,9 @@ pub fn raw_stmatrix(
             "stmatrix state space must be shared or shared::cta, got {ptx_space}"
         )));
     }
-    destination.require_ptx_space_for_mask(ptx_space, context.active_mask())?;
+    destination
+        .require_ptx_space_for_mask(ptx_space, context.active_mask())
+        .operand("address")?;
     if !matches!(destination.buffer(), RuntimeBuffer::Shared { .. }) {
         return Err(EngineError::message(
             "stmatrix destination must address local CTA shared memory",
@@ -426,11 +457,14 @@ pub fn raw_stmatrix(
     }
     super::require_full_warp_sync(context.active_mask(), "stmatrix.sync.aligned")?;
     for provider_lane in 0..sources.len() * 8 {
-        let address = destination.lane_physical_byte_offset(provider_lane, 16)?;
+        let address = destination
+            .lane_physical_byte_offset(provider_lane, 16)
+            .operand("address")?;
         if address % 16 != 0 {
-            return Err(EngineError::message(format!(
-                "stmatrix row address requires 16-byte alignment on lane {provider_lane}"
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedMatrixRow,
+                format!("stmatrix row address requires 16-byte alignment on lane {provider_lane}"),
+            ));
         }
     }
 
@@ -523,13 +557,17 @@ pub fn raw_st_bulk_zero(
             "generic st.bulk address must resolve to shared memory",
         ));
     }
-    destination.require_ptx_space_for_mask(ptx_space, mask)?;
+    destination
+        .require_ptx_space_for_mask(ptx_space, mask)
+        .operand("address")?;
     for lane in mask {
         let byte_len = st_bulk_byte_count(num_bytes[lane], lane)?;
         if byte_len == 0 {
             continue;
         }
-        let byte_offset = destination.lane_write_byte_offset(lane, byte_len)?;
+        let byte_offset = destination
+            .lane_write_byte_offset(lane, byte_len)
+            .operand("address")?;
         let bytes = vec![0_u8; byte_len];
         write_runtime_bytes(
             physical,
@@ -568,7 +606,9 @@ pub(crate) fn plan_raw_st_bulk_zero_access(
             "generic st.bulk address must resolve to shared memory",
         ));
     }
-    destination.require_ptx_space_for_mask(ptx_space, mask)?;
+    destination
+        .require_ptx_space_for_mask(ptx_space, mask)
+        .operand("address")?;
     PhysicalAccessBatch::resolve_lane_widths(
         operation.clone(),
         PhysicalAccessKind::Write,
@@ -576,7 +616,9 @@ pub(crate) fn plan_raw_st_bulk_zero_access(
         |provenance| {
             let lane = provenance.lane();
             let byte_len = st_bulk_byte_count(num_bytes[lane], lane)?;
-            let byte_offset = destination.lane_write_byte_offset(lane, byte_len)?;
+            let byte_offset = destination
+                .lane_write_byte_offset(lane, byte_len)
+                .operand("address")?;
             Ok(vec![resolve_runtime_physical_access(
                 context,
                 destination.buffer(),
@@ -598,6 +640,21 @@ pub(crate) fn plan_raw_st_bulk_zero_access(
         PhysicalAccessBatchError::LaneResolution { source, .. } => source,
         other => EngineError::message(other.to_string()),
     })
+}
+
+/// A bulk copy of which one address, given the source's, is not aligned.
+#[cold]
+fn misaligned_bulk_copy(source: usize, operation: &DiagnosticLabel) -> EngineError {
+    operation
+        .refused(
+            crate::ErrorType::MisalignedCopy,
+            format_args!(" requires 16-byte aligned source and destination addresses"),
+        )
+        .with_operand(if source % 16 != 0 {
+            "source"
+        } else {
+            "destination"
+        })
 }
 
 fn bulk_byte_len(
@@ -628,19 +685,29 @@ fn raw_bulk_copy_payloads(
     source_space: PtxStateSpace,
     operation: &DiagnosticLabel,
 ) -> Result<Vec<(usize, usize, Vec<u8>)>, EngineError> {
-    destination.require_ptx_space_for_mask(destination_space, mask)?;
-    source.require_ptx_space_for_mask(source_space, mask)?;
+    destination
+        .require_ptx_space_for_mask(destination_space, mask)
+        .operand("destination")?;
+    source
+        .require_ptx_space_for_mask(source_space, mask)
+        .operand("source")?;
     let mut payloads = Vec::with_capacity(mask.len());
     for lane in mask {
         let byte_len = bulk_byte_len(num_bytes, lane, operation)?;
-        let source_offset = source.lane_read_byte_offset(lane, byte_len)?;
-        let destination_offset = destination.lane_write_byte_offset(lane, byte_len)?;
-        let source_physical = source.lane_physical_byte_offset(lane, byte_len)?;
-        let destination_physical = destination.lane_physical_byte_offset(lane, byte_len)?;
+        let source_offset = source
+            .lane_read_byte_offset(lane, byte_len)
+            .operand("source")?;
+        let destination_offset = destination
+            .lane_write_byte_offset(lane, byte_len)
+            .operand("destination")?;
+        let source_physical = source
+            .lane_physical_byte_offset(lane, byte_len)
+            .operand("source")?;
+        let destination_physical = destination
+            .lane_physical_byte_offset(lane, byte_len)
+            .operand("destination")?;
         if source_physical % 16 != 0 || destination_physical % 16 != 0 {
-            return Err(operation.engine_error(format_args!(
-                " requires 16-byte aligned source and destination addresses on lane {lane}"
-            )));
+            return Err(misaligned_bulk_copy(source_physical, operation).on_lane(lane));
         }
         let bytes = read_runtime_bytes(
             physical,
@@ -665,8 +732,12 @@ fn raw_bulk_copy_layout(
     source_space: PtxStateSpace,
     operation: &str,
 ) -> Result<(usize, usize, usize, usize), EngineError> {
-    destination.require_ptx_space_for_mask(destination_space, mask)?;
-    source.require_ptx_space_for_mask(source_space, mask)?;
+    destination
+        .require_ptx_space_for_mask(destination_space, mask)
+        .operand("destination")?;
+    source
+        .require_ptx_space_for_mask(source_space, mask)
+        .operand("source")?;
     let lane = single_issuing_lane(mask, operation)?;
     let byte_len = usize::try_from(num_bytes)
         .map_err(|_| EngineError::message(format!("{operation} byte count is negative")))?;
@@ -675,8 +746,12 @@ fn raw_bulk_copy_layout(
             "{operation} byte count {byte_len} must be a positive multiple of 16"
         )));
     }
-    let source_offset = source.lane_read_byte_offset(lane, byte_len)?;
-    let destination_offset = destination.lane_write_byte_offset(lane, byte_len)?;
+    let source_offset = source
+        .lane_read_byte_offset(lane, byte_len)
+        .operand("source")?;
+    let destination_offset = destination
+        .lane_write_byte_offset(lane, byte_len)
+        .operand("destination")?;
     Ok((lane, source_offset, destination_offset, byte_len))
 }
 
@@ -1221,8 +1296,12 @@ pub(crate) fn plan_raw_bulk_copy_lane_varying_accesses(
             mask.bits(),
         )));
     }
-    destination.require_ptx_space_for_mask(destination_space, mask)?;
-    source.require_ptx_space_for_mask(source_space, mask)?;
+    destination
+        .require_ptx_space_for_mask(destination_space, mask)
+        .operand("destination")?;
+    source
+        .require_ptx_space_for_mask(source_space, mask)
+        .operand("source")?;
     let mut delivered = WarpValue::splat(0_u64);
     // One batch carries one space and one proxy domain, and the PTX state space
     // is pinned across the mask above, so every lane must agree. Recording the
@@ -1235,14 +1314,20 @@ pub(crate) fn plan_raw_bulk_copy_lane_varying_accesses(
 
     for lane in mask {
         let byte_len = bulk_byte_len(num_bytes, lane, label)?;
-        let source_offset = source.lane_read_byte_offset(lane, byte_len)?;
-        let destination_offset = destination.lane_write_byte_offset(lane, byte_len)?;
-        let source_physical = source.lane_physical_byte_offset(lane, byte_len)?;
-        let destination_physical = destination.lane_physical_byte_offset(lane, byte_len)?;
+        let source_offset = source
+            .lane_read_byte_offset(lane, byte_len)
+            .operand("source")?;
+        let destination_offset = destination
+            .lane_write_byte_offset(lane, byte_len)
+            .operand("destination")?;
+        let source_physical = source
+            .lane_physical_byte_offset(lane, byte_len)
+            .operand("source")?;
+        let destination_physical = destination
+            .lane_physical_byte_offset(lane, byte_len)
+            .operand("destination")?;
         if source_physical % 16 != 0 || destination_physical % 16 != 0 {
-            return Err(label.engine_error(format_args!(
-                " requires 16-byte aligned source and destination addresses on lane {lane}"
-            )));
+            return Err(misaligned_bulk_copy(source_physical, label).on_lane(lane));
         }
         delivered[lane] = u64::try_from(byte_len)
             .map_err(|_| label.engine_error(format_args!(" byte count exceeds u64")))?;
@@ -1392,13 +1477,20 @@ fn raw_bulk_copy_ignore_oob_lane_window(
             "{IGNORE_OOB_LABEL} ignored byte counts must be in 0..=15 on lane {lane}"
         )));
     }
-    let destination_offset = destination.lane_write_byte_offset(lane, byte_len)?;
-    let source_physical = source.lane_physical_byte_offset(lane, 0)?;
-    let destination_physical = destination.lane_physical_byte_offset(lane, byte_len)?;
+    let destination_offset = destination
+        .lane_write_byte_offset(lane, byte_len)
+        .operand("destination")?;
+    let source_physical = source
+        .lane_physical_byte_offset(lane, 0)
+        .operand("source")?;
+    let destination_physical = destination
+        .lane_physical_byte_offset(lane, byte_len)
+        .operand("destination")?;
     if source_physical % 16 != 0 || destination_physical % 16 != 0 {
-        return Err(EngineError::message(format!(
-            "{IGNORE_OOB_LABEL} requires 16-byte aligned source and destination addresses on lane {lane}"
-        )));
+        return Err(
+            misaligned_bulk_copy(source_physical, &DiagnosticLabel::new(IGNORE_OOB_LABEL))
+                .on_lane(lane),
+        );
     }
     let valid_start = ignore_left.min(byte_len);
     let valid_end = byte_len.saturating_sub(ignore_right).max(valid_start);
@@ -1406,7 +1498,11 @@ fn raw_bulk_copy_ignore_oob_lane_window(
     let source_offset = if valid_len == 0 {
         None
     } else {
-        Some(source.lane_read_byte_offset_at(lane, valid_start, valid_len)?)
+        Some(
+            source
+                .lane_read_byte_offset_at(lane, valid_start, valid_len)
+                .operand("source")?,
+        )
     };
     Ok(RawBulkCopyIgnoreOobWindow {
         destination_offset,
@@ -1433,8 +1529,12 @@ pub(crate) fn plan_raw_bulk_copy_g2s_ignore_oob_accesses(
     ignore_bytes_right: &WarpValue<i64>,
     mask: WarpMask,
 ) -> Result<(Vec<crate::PhysicalAccessBatch>, u64), EngineError> {
-    destination.require_ptx_space_for_mask(PtxStateSpace::SharedCta, mask)?;
-    source.require_ptx_space_for_mask(PtxStateSpace::Global, mask)?;
+    destination
+        .require_ptx_space_for_mask(PtxStateSpace::SharedCta, mask)
+        .operand("destination")?;
+    source
+        .require_ptx_space_for_mask(PtxStateSpace::Global, mask)
+        .operand("source")?;
     let lane = single_issuing_lane(mask, IGNORE_OOB_LABEL)?;
     let window = raw_bulk_copy_ignore_oob_lane_window(
         destination,
@@ -1503,8 +1603,12 @@ pub fn raw_bulk_copy_g2s_cta_ignore_oob(
     ignore_bytes_right: &WarpValue<i64>,
     mask: WarpMask,
 ) -> Result<WarpValue<u64>, EngineError> {
-    destination.require_ptx_space_for_mask(PtxStateSpace::SharedCta, mask)?;
-    source.require_ptx_space_for_mask(PtxStateSpace::Global, mask)?;
+    destination
+        .require_ptx_space_for_mask(PtxStateSpace::SharedCta, mask)
+        .operand("destination")?;
+    source
+        .require_ptx_space_for_mask(PtxStateSpace::Global, mask)
+        .operand("source")?;
     // The single-issuing-lane rule belongs here, not only in the planner: the
     // completion credits one lane's byte count, so a multi-lane issue that got
     // this far would under-credit the barrier and surface as a phantom

@@ -7,8 +7,9 @@ use super::tensor_map::{
 use super::tensor_map_registry::RuntimeTensorMapRegistry;
 use crate::{
     bf16_bits_to_f32, f32_to_bf16_bits, f32_to_fp16_bits, fp16_bits_to_f32, profile_reset,
-    profile_snapshot, AllocationId, BufferView, ExecutionStats, GlobalMemory, LaunchTopology,
-    PhysicalAllocationId, PhysicalUninitializedReadReview, WarpValue, NUMSIM_ABI_VERSION,
+    profile_snapshot, AllocationId, BufferView, EngineError, ExecutionStats, GlobalMemory,
+    LaunchTopology, PhysicalAllocationId, PhysicalUninitializedReadReview, WarpValue,
+    NUMSIM_ABI_VERSION,
 };
 use numsim_host_buffer::{HostByteBuffer, HostByteSource};
 use pyo3::buffer::PyBuffer;
@@ -833,6 +834,8 @@ pub fn extract_tensor_map(
         })
         .map_err(|error| PyValueError::new_err(format!("TensorMap '{name}': {error}")))
 }
+/// Build the TensorMap a kernel declares over one of its buffers. An error in
+/// its description names the map; `api._execution_error` adds the line that declares it.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_or_build_implicit_tensor_map(
     inputs: &Bound<'_, PyDict>,
@@ -852,6 +855,49 @@ pub fn extract_or_build_implicit_tensor_map(
     memory: &GlobalMemory,
     allocation_ids: &[AllocationId],
 ) -> PyResult<RuntimeTensorMap> {
+    implicit_tensor_map(
+        inputs,
+        name,
+        base_name,
+        base_byte_offset,
+        dtype,
+        tma_dtype,
+        fp4_shared_layout,
+        global_shape,
+        global_strides,
+        box_shape,
+        element_strides,
+        interleave,
+        swizzle,
+        fill_mode,
+        memory,
+        allocation_ids,
+    )?
+    .map_err(|error| {
+        let error = error.with_operand(name.to_owned());
+        PyValueError::new_err(error.text_with_facts())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn implicit_tensor_map(
+    inputs: &Bound<'_, PyDict>,
+    name: &str,
+    base_name: &str,
+    base_byte_offset: i128,
+    dtype: &str,
+    tma_dtype: Option<&str>,
+    fp4_shared_layout: Option<&str>,
+    global_shape: &[usize],
+    global_strides: &[usize],
+    box_shape: &[usize],
+    element_strides: &[usize],
+    interleave: Option<&str>,
+    swizzle: Option<&str>,
+    fill_mode: Option<&str>,
+    memory: &GlobalMemory,
+    allocation_ids: &[AllocationId],
+) -> PyResult<Result<RuntimeTensorMap, EngineError>> {
     let interleave_bytes = match interleave {
         None | Some("none") => None,
         Some("16B") => Some(16),
@@ -865,7 +911,7 @@ pub fn extract_or_build_implicit_tensor_map(
 
     let buffers = required_item(inputs, "buffers")?;
     if buffers.contains(name)? {
-        return extract_tensor_map(inputs, name, memory, allocation_ids);
+        return extract_tensor_map(inputs, name, memory, allocation_ids).map(Ok);
     }
     let base = buffers.get_item(base_name).map_err(|_| {
         PyKeyError::new_err(format!(
@@ -921,9 +967,9 @@ pub fn extract_or_build_implicit_tensor_map(
             TensorMapElementType::Tf32
         }
         Some(value) => {
-            return Err(PyValueError::new_err(format!(
+            return Ok(Err(EngineError::message(format!(
                 "implicit TensorMap '{name}' has invalid TMA dtype '{value}' for base dtype '{dtype}'"
-            )));
+            ))));
         }
     };
     let fp4_shared_layout = match (element_type, fp4_shared_layout) {
@@ -934,19 +980,19 @@ pub fn extract_or_build_implicit_tensor_map(
             Some(Fp4SharedLayout::Align16Padded)
         }
         (TensorMapElementType::Float4E2M1Fn, Some(value)) => {
-            return Err(PyValueError::new_err(format!(
+            return Ok(Err(EngineError::message(format!(
                 "implicit TensorMap '{name}' has unsupported FP4 shared layout '{value}'"
-            )));
+            ))));
         }
         (TensorMapElementType::Float4E2M1Fn, None) => {
-            return Err(PyValueError::new_err(format!(
+            return Ok(Err(EngineError::message(format!(
                 "implicit TensorMap '{name}' is missing its FP4 shared layout"
-            )));
+            ))));
         }
         (_, Some(value)) => {
-            return Err(PyValueError::new_err(format!(
+            return Ok(Err(EngineError::message(format!(
                 "implicit TensorMap '{name}' has FP4 shared layout '{value}' for non-FP4 elements"
-            )));
+            ))));
         }
         (_, None) => None,
     };
@@ -957,21 +1003,21 @@ pub fn extract_or_build_implicit_tensor_map(
         Some("96B") => Some(96_usize),
         Some("128B") => Some(128_usize),
         Some(value) => {
-            return Err(PyValueError::new_err(format!(
+            return Ok(Err(EngineError::message(format!(
                 "implicit TensorMap '{name}' has unsupported swizzle '{value}'"
-            )));
+            ))));
         }
     };
     let fill_mode = match fill_mode {
         None | Some("none" | "zero") => TensorMapFillMode::Zero,
         Some("nan") => TensorMapFillMode::OobNan,
         Some(value) => {
-            return Err(PyValueError::new_err(format!(
+            return Ok(Err(EngineError::message(format!(
                 "implicit TensorMap '{name}' has unsupported fill mode '{value}'"
-            )));
+            ))));
         }
     };
-    RuntimeTensorMap::new_with_interleave(
+    Ok(RuntimeTensorMap::new_with_interleave(
         view,
         global_shape.to_vec(),
         global_strides.to_vec(),
@@ -984,7 +1030,7 @@ pub fn extract_or_build_implicit_tensor_map(
         fill_mode,
         interleave_bytes,
     )
-    .map_err(|error| PyValueError::new_err(format!("implicit TensorMap '{name}': {error}")))
+    .map_err(|error| error.with_context(format_args!("implicit TensorMap '{name}': "))))
 }
 
 pub fn extract_tensor_map_descriptor_registry(
@@ -1365,7 +1411,7 @@ fn uninitialized_read_review_to_py<'py>(
     item.set_item(
         "message",
         format!(
-            "{} memory {} was materialized with zero",
+            "{} memory {}, which nothing has written; the simulator used 0",
             physical.space(),
             review,
         ),

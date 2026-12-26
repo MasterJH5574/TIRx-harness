@@ -457,13 +457,29 @@ impl<'a> Emitter<'a> {
         Ok(RustValue::new(pointer, "PhysicalPtr", Uniformity::Varying))
     }
 
+    /// Emit the address of one operand of the call being emitted under the name
+    /// that an error in resolving it reports.
+    pub fn naming_operand<T>(
+        &mut self,
+        operand: &'static str,
+        emit: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = self.operand_name.replace(operand);
+        let result = emit(self);
+        self.operand_name = outer;
+        result
+    }
+
     /// A `.map_err` that names the innermost call being emitted as the site of
-    /// an operand-resolution error, so its report carries that call's kernel
-    /// line; empty outside a call.
-    fn locate_operand_error(&self) -> String {
+    /// an operand-resolution error, and the operand, so its report carries that
+    /// call's kernel line; empty outside a call.
+    pub(super) fn locate_operand_error(&self) -> String {
         match self.call_site_stack.last().copied().flatten() {
             Some(op_id) => {
-                format!(".map_err(|error| locate_error(&*warp, &ctx, {op_id}_u64, error))")
+                let operand = self.operand_name.unwrap_or("address");
+                format!(
+                    ".map_err(|error| locate_error(&*warp, &ctx, {op_id}_u64, {operand:?}, error))"
+                )
             }
             None => String::new(),
         }
@@ -496,8 +512,9 @@ impl<'a> Emitter<'a> {
         }
         let pointer = self.control_name("raw_generic_pointer");
         let candidates = self.raw_generic_candidates()?;
+        let locate = self.locate_operand_error();
         self.emit_line(&format!(
-            "let {pointer} = {resolver}(&physical, {candidates}, &{}, &ctx, ({active_mask}))?;",
+            "let {pointer} = {resolver}(&physical, {candidates}, &{}, &ctx, ({active_mask})){locate}?;",
             value.code
         ));
         Ok(RustValue::new(pointer, "PhysicalPtr", Uniformity::Varying))
@@ -1101,6 +1118,7 @@ impl<'a> Emitter<'a> {
                 &format!(
                     "buffer:{name}:runtime byte offset is not a multiple of the {itemsize}-byte element"
                 ),
+                Some("MisalignedView"),
                 "view alignment check",
             )?;
         }
@@ -1163,18 +1181,24 @@ impl<'a> Emitter<'a> {
         self.emit_runtime_check(
             &oref(stmt.condition.clone()),
             &repr_text(node)?,
+            None,
             "AssertStmt",
         )
     }
 
-    /// Fail the execution with `message` when `condition` is false on any
-    /// active lane.
+    /// Fail the execution with `message`, and the `ErrorType` an address check
+    /// has, when `condition` is false on any active lane.
     fn emit_runtime_check(
         &mut self,
         condition: &ObjectRef,
         message: &str,
+        error_type: Option<&str>,
         what: &str,
     ) -> AResult<()> {
+        let error = match error_type {
+            Some(name) => format!("refused(ErrorType::{name}, "),
+            None => "message(".to_owned(),
+        };
         let condition = self.emit_expr(condition)?;
         if condition.rust_type != "bool" {
             return unsupported(format!("{what} condition must be boolean"));
@@ -1182,7 +1206,7 @@ impl<'a> Emitter<'a> {
         let message = json_string(message);
         if condition.uniformity == Uniformity::Uniform {
             self.emit_line(&format!("if !({}) {{", condition.code));
-            self.emit_line(&format!("    return Err(EngineError::message({message}));"));
+            self.emit_line(&format!("    return Err(EngineError::{error}{message}));"));
             self.emit_line("}");
             return Ok(());
         }
@@ -1199,7 +1223,7 @@ impl<'a> Emitter<'a> {
         ));
         self.emit_line(&format!("if !{failed}.is_empty() {{"));
         self.emit_line(&format!(
-            "    return Err(EngineError::message(format!(\"{{}}; failed lanes={{:?}}\", {message}, {failed}.iter().collect::<Vec<_>>() )));"
+            "    return Err(EngineError::{error}format!(\"{{}}; failed lanes={{:?}}\", {message}, {failed}.iter().collect::<Vec<_>>() )));"
         ));
         self.emit_line("}");
         Ok(())

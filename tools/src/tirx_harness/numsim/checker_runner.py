@@ -419,6 +419,8 @@ def _attach_native_source_evidence_owned(payload: dict[str, Any], module: Any) -
     """Attach the best available operation or kernel evidence to native diagnostics."""
 
     diagnostic_records = list(_native_diagnostic_records(payload))
+    if isinstance(sync := payload.get("sync"), dict):  # racecheck's synchronization findings
+        diagnostic_records += _native_diagnostic_records(sync)
     if payload.get("verdict") == "clean" and not diagnostic_records:
         return
 
@@ -954,7 +956,7 @@ def _invalid_launch_payload(
         details["source_anchor"] = {
             "scope": "launch",
             "kernel_index": 0,
-            "source_text": "T.device_entry launch configuration",
+            "source_text": "launch",
             "source_span": launch_span,
         }
     elif source_anchor is not None and _native_diagnostic_has_source_line(source_anchor):

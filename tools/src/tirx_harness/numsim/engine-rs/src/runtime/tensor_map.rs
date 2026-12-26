@@ -1,3 +1,4 @@
+use crate::executor::NameOperand;
 use std::{fmt, sync::Arc};
 
 use crate::physical_access::ProxyMemoryDomain;
@@ -725,7 +726,7 @@ impl RuntimeTensorMapImage {
         descriptor: &BufferView,
     ) -> Result<Self, EngineError> {
         if descriptor.byte_len() < TENSOR_MAP_DESCRIPTOR_BYTES {
-            return Err(EngineError::out_of_bounds(format!(
+            return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, format!(
                 "TensorMap descriptor requires {TENSOR_MAP_DESCRIPTOR_BYTES} bytes, but only {} remain",
                 descriptor.byte_len()
             )));
@@ -753,7 +754,7 @@ impl RuntimeTensorMapImage {
         descriptor: &BufferView,
     ) -> Result<(), EngineError> {
         if descriptor.byte_len() < TENSOR_MAP_DESCRIPTOR_BYTES {
-            return Err(EngineError::out_of_bounds(format!(
+            return Err(EngineError::out_of_bounds(crate::ErrorType::OutsideMemory, format!(
                 "TensorMap descriptor requires {TENSOR_MAP_DESCRIPTOR_BYTES} bytes, but only {} remain",
                 descriptor.byte_len()
             )));
@@ -780,11 +781,14 @@ impl RuntimeTensorMapImage {
         }
         let full = memory.full_view(AllocationId::from_u64(self.allocation_id))?;
         if self.base_byte_offset > full.byte_len() {
-            return Err(EngineError::out_of_bounds(format!(
-                "TensorMap base byte offset {} exceeds allocation length {}",
-                self.base_byte_offset,
-                full.byte_len()
-            )));
+            return Err(EngineError::out_of_bounds(
+                crate::ErrorType::OutsideMemory,
+                format!(
+                    "TensorMap base byte offset {} exceeds allocation length {}",
+                    self.base_byte_offset,
+                    full.byte_len()
+                ),
+            ));
         }
         let view = memory.subview(
             &full,
@@ -1084,12 +1088,14 @@ impl RuntimeTensorMap {
         let rank = self.rank();
         let observed_base = address.observed_allocation_address().unwrap_or(0);
         if (observed_base % 16 + (address.byte_offset() % 16) as u64) % 16 != 0 {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTensorMap,
                 "TMA override address must be 16-byte aligned",
             ));
         }
         if address.byte_len() < TENSOR_MAP_LARGE_ALLOC_MIN_SIZE {
             return Err(EngineError::out_of_bounds(
+                crate::ErrorType::OutsideMemory,
                 "TMA override address requires 128 KiB of accessible memory",
             ));
         }
@@ -1269,25 +1275,34 @@ impl RuntimeTensorMap {
         let bits = i128::from(inner) * self.transfer_element_bits() as i128;
         if bits.rem_euclid(128) != 0 {
             let (mode, source) = if self.im2col.is_some() {
-                ("im2col channel", "SM107 measurement; PTX 5.5.4 states no rule")
+                (
+                    "im2col channel",
+                    "SM107 measurement; PTX 5.5.4 states no rule",
+                )
             } else {
                 ("tiled", "PTX 5.5.3.1; SM107 raises an illegal instruction")
             };
-            return Err(EngineError::message(format!(
-                "{mode} TMA bounding box address must be 16-byte aligned ({source}): \
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTmaBox,
+                format!(
+                    "{mode} TMA bounding box address must be 16-byte aligned ({source}): \
                  inner coordinate {inner} of {}-bit elements starts {bits} bits from \
                  the tensor base",
-                self.transfer_element_bits(),
-            )));
+                    self.transfer_element_bits(),
+                ),
+            ));
         }
         Ok(())
     }
 
     fn validate_u6_origin(&self, origin: &[i64]) -> Result<(), EngineError> {
         if self.element_bits == 6
-            && origin.first().is_some_and(|value| value.rem_euclid(128) != 0)
+            && origin
+                .first()
+                .is_some_and(|value| value.rem_euclid(128) != 0)
         {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTmaBox,
                 "SM100 U6 TensorMap inner origin must be a multiple of 128",
             ));
         }
@@ -1554,7 +1569,8 @@ impl RuntimeTensorMap {
             ));
         }
         if !address_aligned(16) {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTensorMap,
                 "TensorMap global address must be 16-byte aligned",
             ));
         }
@@ -1570,7 +1586,8 @@ impl RuntimeTensorMap {
                 ));
             }
             if !address_aligned(32) || global_strides.iter().any(|stride| stride % 32 != 0) {
-                return Err(EngineError::message(
+                return Err(EngineError::refused(
+                    crate::ErrorType::MisalignedTensorMap,
                     "SM100 U6 TensorMap address and strides must be 32-byte aligned",
                 ));
             }
@@ -1602,7 +1619,7 @@ impl RuntimeTensorMap {
                     ));
                 }
                 if !address_aligned(32) || global_strides.iter().any(|stride| stride % 32 != 0) {
-                    return Err(EngineError::message(
+                    return Err(EngineError::refused(crate::ErrorType::MisalignedTensorMap,
                         "align16 padded FP4 TensorMap address and global strides must be 32-byte aligned",
                     ));
                 }
@@ -1825,7 +1842,8 @@ impl RuntimeTensorMap {
             (!wide && cursor[axis + first_spatial] < lower[axis])
                 || cursor[axis + first_spatial] >= upper[axis]
         }) {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideTensorMap,
                 "im2col filter origin is outside its traversal bounds",
             ));
         }
@@ -2033,7 +2051,8 @@ fn tensor_map_global_byte_offset(
     coordinates: &[i64],
 ) -> Result<(usize, usize), EngineError> {
     if !tensor_map_coordinates_in_bounds(tensor_map, coordinates) {
-        return Err(EngineError::message(
+        return Err(EngineError::refused(
+            crate::ErrorType::OutsideTensorMap,
             "TensorMap coordinate is outside global shape",
         ));
     }
@@ -2357,7 +2376,8 @@ impl TensorMapTransferTemplate {
         let end = ceil_div(global_extent - origin_inner).clamp(0, extent);
         let packed = self.geometry.packed_elements as i128;
         if start % packed != 0 || end % packed != 0 {
-            return Err(EngineError::message(
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTensorMap,
                 "TensorMap valid FP4 interval is not aligned to a packed transfer unit",
             ));
         }
@@ -2522,9 +2542,10 @@ fn raw_tma_g2c_layout(
             .first()
             .is_some_and(|value| value.rem_euclid(required_alignment) != 0)
         {
-            return Err(EngineError::message(format!(
-                "FP4 TensorMap inner origin must be a multiple of {required_alignment}"
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTmaBox,
+                format!("FP4 TensorMap inner origin must be a multiple of {required_alignment}"),
+            ));
         }
     }
     let (lane, destination_buffer, _base_relative, base_absolute) =
@@ -2754,7 +2775,9 @@ impl RawTmaG2cTransferPlan {
     ) -> Result<Self, EngineError> {
         let origins = tensor_map.im2col_origins(origin, mode, info)?;
         if let Some(&channel) = origin.first() {
-            tensor_map.validate_box_start(channel)?;
+            tensor_map
+                .validate_box_start(channel)
+                .operand("coordinates")?;
         }
         let mut layout = raw_tma_g2c_layout(
             context,
@@ -2798,7 +2821,9 @@ impl RawTmaG2cTransferPlan {
             ));
         }
         if let Some(&inner) = origin.first() {
-            tensor_map.validate_box_start(inner)?;
+            tensor_map
+                .validate_box_start(inner)
+                .operand("coordinates")?;
         }
         let layout = raw_tma_g2c_layout(
             context,
@@ -3217,7 +3242,9 @@ impl RawTmaS2gTransferPlan {
         }
         tensor_map.require_measured_store_inner_bound()?;
         if let Some(&channel) = origin.first() {
-            tensor_map.validate_box_start(channel)?;
+            tensor_map
+                .validate_box_start(channel)
+                .operand("coordinates")?;
         }
         let count = if mode == Im2colMode::Spatial {
             tensor_map.rank() - 2
@@ -3297,7 +3324,9 @@ impl RawTmaS2gTransferPlan {
             ));
         }
         if let Some(&inner) = origin.first() {
-            tensor_map.validate_box_start(inner)?;
+            tensor_map
+                .validate_box_start(inner)
+                .operand("coordinates")?;
         }
         if tensor_map.fp4_shared_layout == Some(Fp4SharedLayout::Align16Padded) {
             return Err(EngineError::message(
@@ -3684,9 +3713,12 @@ fn resolve_tma_target_completion_targets(
     let mut barrier_ids = Vec::with_capacity(target_ctas.len());
     for target_cta in target_ctas.iter().copied() {
         if target_cta >= ctas_per_cluster {
-            return Err(EngineError::message(format!(
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideCluster,
+                format!(
                 "TMA multicast target CTA {target_cta} is outside cluster size {ctas_per_cluster}"
-            )));
+            ),
+            ));
         }
         let barrier_target = if cta_group == 1 {
             target_cta
@@ -3759,9 +3791,12 @@ fn raw_tma_gather4_layout(
             }
         };
         if column.rem_euclid(required_alignment) != 0 {
-            return Err(EngineError::message(format!(
-                "FP4 TensorMap gather4 inner origin must be a multiple of {required_alignment}"
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::MisalignedTmaBox,
+                format!(
+                    "FP4 TensorMap gather4 inner origin must be a multiple of {required_alignment}"
+                ),
+            ));
         }
     }
     if geometry.outer_count != 1 {
@@ -3770,7 +3805,9 @@ fn raw_tma_gather4_layout(
         ));
     }
     // Each gathered row is its own bounding box starting at `column`.
-    tensor_map.validate_box_start(column)?;
+    tensor_map
+        .validate_box_start(column)
+        .operand("coordinates")?;
     let gather_origins = rows
         .iter()
         .copied()

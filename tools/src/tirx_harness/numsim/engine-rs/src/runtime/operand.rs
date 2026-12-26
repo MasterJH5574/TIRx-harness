@@ -1,4 +1,5 @@
 use std::fmt;
+use crate::ErrorType;
 use std::sync::Arc;
 
 use crate::warp_value::LaneOffsets;
@@ -251,7 +252,10 @@ impl RuntimeBuffer {
             Self::Global(view) => Ok(PhysicalAddress::new(
                 view.allocation().as_u64(),
                 view.byte_offset().checked_add(byte_offset).ok_or_else(|| {
-                    EngineError::out_of_bounds("global physical address overflow")
+                    EngineError::out_of_bounds(
+                        ErrorType::AddressOverflow,
+                        "global physical address overflow",
+                    )
                 })?,
             )),
             Self::Shared {
@@ -261,7 +265,8 @@ impl RuntimeBuffer {
             } => {
                 let target_global = if let Some(target_local) = target_cta_id_in_cluster {
                     if target_local >= context.topology().ctas_per_cluster() {
-                        return Err(EngineError::message(
+                        return Err(EngineError::refused(
+                            crate::ErrorType::OutsideCluster,
                             "shared physical address target CTA is outside the cluster",
                         ));
                     }
@@ -281,7 +286,10 @@ impl RuntimeBuffer {
                 Ok(PhysicalAddress::new(
                     allocation.allocation().as_u64(),
                     view_offset.checked_add(byte_offset).ok_or_else(|| {
-                        EngineError::out_of_bounds("shared physical address offset overflow")
+                        EngineError::out_of_bounds(
+                            ErrorType::AddressOverflow,
+                            "shared physical address offset overflow",
+                        )
                     })?,
                 ))
             }
@@ -299,7 +307,8 @@ impl RuntimeBuffer {
                 let target_local = usize::try_from(target_cta_ids[lane])
                     .map_err(|_| EngineError::message("negative mapped shared CTA id"))?;
                 if target_local >= context.topology().ctas_per_cluster() {
-                    return Err(EngineError::message(
+                    return Err(EngineError::refused(
+                        crate::ErrorType::OutsideCluster,
                         "mapped shared physical address target CTA is outside the cluster",
                     ));
                 }
@@ -314,12 +323,18 @@ impl RuntimeBuffer {
                     EngineError::message("mapped shared physical address allocation is missing")
                 })?;
                 let view_offset = usize::try_from(byte_offsets[lane]).map_err(|_| {
-                    EngineError::out_of_bounds("negative mapped shared byte offset")
+                    EngineError::out_of_bounds(
+                        ErrorType::OutsideMemory,
+                        "negative mapped shared byte offset",
+                    )
                 })?;
                 Ok(PhysicalAddress::new(
                     allocation.allocation().as_u64(),
                     view_offset.checked_add(byte_offset).ok_or_else(|| {
-                        EngineError::out_of_bounds("mapped shared physical address offset overflow")
+                        EngineError::out_of_bounds(
+                            ErrorType::AddressOverflow,
+                            "mapped shared physical address offset overflow",
+                        )
                     })?,
                 ))
             }
@@ -339,7 +354,10 @@ impl RuntimeBuffer {
                 let lane_base = lane
                     .checked_mul(allocation.bytes_per_lane())
                     .ok_or_else(|| {
-                        EngineError::out_of_bounds("warp-private lane offset overflow")
+                        EngineError::out_of_bounds(
+                            ErrorType::AddressOverflow,
+                            "warp-private lane offset overflow",
+                        )
                     })?;
                 Ok(PhysicalAddress::new(
                     allocation.allocation().as_u64(),
@@ -347,7 +365,10 @@ impl RuntimeBuffer {
                         .checked_add(*view_offset)
                         .and_then(|offset| offset.checked_add(byte_offset))
                         .ok_or_else(|| {
-                            EngineError::out_of_bounds("warp-private physical address overflow")
+                            EngineError::out_of_bounds(
+                                ErrorType::AddressOverflow,
+                                "warp-private physical address overflow",
+                            )
                         })?,
                 ))
             }
@@ -437,7 +458,7 @@ impl PhysicalPtr {
 
     fn unresolved_address_error(&self, lane: usize) -> EngineError {
         if self.state.byte_offsets[lane] == 0 {
-            EngineError::out_of_bounds(format!("null pointer access on lane {lane}"))
+            EngineError::out_of_bounds(ErrorType::NullAddress, "null pointer access").on_lane(lane)
         } else {
             EngineError::analysis_incomplete("integer_address_without_binding")
         }
@@ -520,9 +541,11 @@ impl PhysicalPtr {
             combined[lane] = combined[lane]
                 .checked_add(i128::from(byte_offsets[lane]))
                 .ok_or_else(|| {
-                    EngineError::out_of_bounds(format!(
-                        "pointer byte offset overflow on lane {lane}"
-                    ))
+                    EngineError::out_of_bounds(
+                        ErrorType::AddressOverflow,
+                        "pointer byte offset overflow",
+                    )
+                    .on_lane(lane)
                 })?;
         }
         let buffer = match &self.state.buffer {
@@ -668,10 +691,20 @@ impl PhysicalPtr {
                 i128::try_from(self.state.itemsize)
                     .map_err(|_| EngineError::message("pointer itemsize exceeds i128"))?,
             )
-            .ok_or_else(|| EngineError::out_of_bounds("pointer element byte offset overflow"))?;
+            .ok_or_else(|| {
+                EngineError::out_of_bounds(
+                    ErrorType::AddressOverflow,
+                    "pointer element byte offset overflow",
+                )
+            })?;
         element_bytes
             .checked_add(self.state.byte_offsets[lane])
-            .ok_or_else(|| EngineError::out_of_bounds("pointer relative byte offset overflow"))
+            .ok_or_else(|| {
+                EngineError::out_of_bounds(
+                    ErrorType::AddressOverflow,
+                    "pointer relative byte offset overflow",
+                )
+            })
     }
 
     fn lane_byte_offset_at(
@@ -708,30 +741,54 @@ impl PhysicalPtr {
         let relative = self
             .raw_relative_byte_offset(lane)?
             .checked_add(byte_delta as i128)
-            .ok_or_else(|| EngineError::out_of_bounds("pointer relative byte offset overflow"))?;
+            .ok_or_else(|| {
+                EngineError::out_of_bounds(
+                    ErrorType::AddressOverflow,
+                    "pointer relative byte offset overflow",
+                )
+            })?;
         let end = relative
             .checked_add(access_byte_len as i128)
-            .ok_or_else(|| EngineError::out_of_bounds("pointer access end overflow"))?;
+            .ok_or_else(|| {
+                EngineError::out_of_bounds(
+                    ErrorType::AddressOverflow,
+                    "pointer access end overflow",
+                )
+            })?;
         if self.state.bounded_lanes.contains(lane)
             && (relative < self.state.range_starts[lane] || end > self.state.range_ends[lane])
         {
-            return Err(EngineError::out_of_bounds(format!(
-                "pointer byte range [{relative}, {end}) is outside tvm_access_ptr range [{}, {}) on lane {lane}",
+            return Err(EngineError::out_of_bounds(
+                ErrorType::OutsideDeclaredRange,
+                format!(
+                "pointer byte range [{relative}, {end}) is outside tvm_access_ptr range [{}, {})",
                 self.state.range_starts[lane], self.state.range_ends[lane]
-            )));
+            ),
+            )
+            .on_lane(lane));
         }
         let relative_usize = usize::try_from(relative).map_err(|_| {
-            EngineError::out_of_bounds(format!(
-                "negative physical pointer byte offset {relative} on lane {lane}"
-            ))
+            EngineError::out_of_bounds(
+                ErrorType::OutsideMemory,
+                format!("negative physical pointer byte offset {relative}"),
+            )
+            .on_lane(lane)
         })?;
-        let end_usize = usize::try_from(end)
-            .map_err(|_| EngineError::out_of_bounds("pointer access end exceeds usize"))?;
+        let end_usize = usize::try_from(end).map_err(|_| {
+            EngineError::out_of_bounds(
+                ErrorType::AddressOverflow,
+                "pointer access end exceeds usize",
+            )
+        })?;
         let byte_len = runtime_buffer_byte_len_at(&self.state.buffer, lane);
         if end_usize > byte_len {
-            return Err(EngineError::out_of_bounds(format!(
-                "pointer byte range [{relative_usize}, {end_usize}) exceeds {byte_len} bytes on lane {lane}"
-            )));
+            return Err(EngineError::out_of_bounds(
+                ErrorType::OutsideMemory,
+                format!(
+                    "pointer byte range [{relative_usize}, {end_usize}) exceeds {byte_len} bytes"
+                ),
+            )
+            .on_lane(lane));
         }
         Ok(relative_usize)
     }
@@ -748,17 +805,31 @@ impl PhysicalPtr {
         let relative = self
             .raw_relative_byte_offset(lane)?
             .checked_add(byte_delta as i128)
-            .ok_or_else(|| EngineError::out_of_bounds("shared view byte offset overflow"))?;
-        let end = relative
-            .checked_add(view_byte_len as i128)
-            .ok_or_else(|| EngineError::out_of_bounds("shared view byte range overflow"))?;
-        let relative = usize::try_from(relative).map_err(|_| {
-            EngineError::out_of_bounds(format!(
-                "negative shared view byte offset {relative} on lane {lane}"
-            ))
+            .ok_or_else(|| {
+                EngineError::out_of_bounds(
+                    ErrorType::AddressOverflow,
+                    "shared view byte offset overflow",
+                )
+            })?;
+        let end = relative.checked_add(view_byte_len as i128).ok_or_else(|| {
+            EngineError::out_of_bounds(
+                ErrorType::AddressOverflow,
+                "shared view byte range overflow",
+            )
         })?;
-        let _ = usize::try_from(end)
-            .map_err(|_| EngineError::out_of_bounds("shared view byte end exceeds usize"))?;
+        let relative = usize::try_from(relative).map_err(|_| {
+            EngineError::out_of_bounds(
+                ErrorType::OutsideMemory,
+                format!("negative shared view byte offset {relative}"),
+            )
+            .on_lane(lane)
+        })?;
+        let _ = usize::try_from(end).map_err(|_| {
+            EngineError::out_of_bounds(
+                ErrorType::AddressOverflow,
+                "shared view byte end exceeds usize",
+            )
+        })?;
         Ok(relative)
     }
 
@@ -791,9 +862,11 @@ impl PhysicalPtr {
             | RuntimeBuffer::Register { byte_offset, .. } => *byte_offset,
             RuntimeBuffer::RemoteShared { byte_offsets, .. } => usize::try_from(byte_offsets[lane])
                 .map_err(|_| {
-                    EngineError::out_of_bounds(format!(
-                        "negative remote shared byte offset on lane {lane}"
-                    ))
+                    EngineError::out_of_bounds(
+                        ErrorType::OutsideMemory,
+                        "negative remote shared byte offset",
+                    )
+                    .on_lane(lane)
                 })?,
             RuntimeBuffer::AccessView { .. } => {
                 return Err(EngineError::message(
@@ -809,9 +882,12 @@ impl PhysicalPtr {
                 ));
             }
         };
-        view_offset
-            .checked_add(relative)
-            .ok_or_else(|| EngineError::out_of_bounds("physical pointer byte offset overflow"))
+        view_offset.checked_add(relative).ok_or_else(|| {
+            EngineError::out_of_bounds(
+                ErrorType::AddressOverflow,
+                "physical pointer byte offset overflow",
+            )
+        })
     }
 
     /// The active lanes' byte offsets for an access that meets its whole
@@ -905,9 +981,11 @@ impl PhysicalPtr {
                 && self.lane_physical_byte_offset_from_relative(lane, relative)? % access_byte_len
                     != 0
             {
-                return Err(EngineError::message(format!(
-                    "load requires {access_byte_len}-byte alignment on lane {lane}"
-                )));
+                return Err(EngineError::refused(
+                    ErrorType::MisalignedLoad,
+                    format!("load requires {access_byte_len}-byte alignment"),
+                )
+                .on_lane(lane));
             }
             byte_offsets[lane] = relative;
         }
@@ -1133,7 +1211,10 @@ impl PhysicalPtr {
                     }
                 }
                 let absolute = byte_offset.checked_add(relative).ok_or_else(|| {
-                    EngineError::out_of_bounds("shared DeclBuffer view offset overflow")
+                    EngineError::out_of_bounds(
+                        ErrorType::AddressOverflow,
+                        "shared DeclBuffer view offset overflow",
+                    )
                 })?;
                 Ok(RuntimeBuffer::Shared {
                     allocations: allocations.clone(),
@@ -1160,14 +1241,23 @@ impl PhysicalPtr {
                     let relative = relative_for(lane)?;
                     let absolute = usize::try_from(byte_offsets[lane])
                         .map_err(|_| {
-                            EngineError::out_of_bounds("negative mapped shared byte offset")
+                            EngineError::out_of_bounds(
+                                ErrorType::OutsideMemory,
+                                "negative mapped shared byte offset",
+                            )
                         })?
                         .checked_add(relative)
                         .ok_or_else(|| {
-                            EngineError::out_of_bounds("remote shared DeclBuffer offset overflow")
+                            EngineError::out_of_bounds(
+                                ErrorType::AddressOverflow,
+                                "remote shared DeclBuffer offset overflow",
+                            )
                         })?;
                     view_offsets[lane] = i64::try_from(absolute).map_err(|_| {
-                        EngineError::out_of_bounds("remote shared DeclBuffer offset exceeds i64")
+                        EngineError::out_of_bounds(
+                            ErrorType::AddressOverflow,
+                            "remote shared DeclBuffer offset exceeds i64",
+                        )
                     })?;
                 }
                 Ok(RuntimeBuffer::RemoteShared {
@@ -1197,7 +1287,10 @@ impl PhysicalPtr {
                 Ok(RuntimeBuffer::Local {
                     allocations: allocations.clone(),
                     byte_offset: byte_offset.checked_add(relative).ok_or_else(|| {
-                        EngineError::out_of_bounds("local DeclBuffer view offset overflow")
+                        EngineError::out_of_bounds(
+                            ErrorType::AddressOverflow,
+                            "local DeclBuffer view offset overflow",
+                        )
                     })?,
                     byte_len: view_byte_len,
                 })
@@ -1221,7 +1314,10 @@ impl PhysicalPtr {
                 Ok(RuntimeBuffer::Register {
                     allocations: allocations.clone(),
                     byte_offset: byte_offset.checked_add(relative).ok_or_else(|| {
-                        EngineError::out_of_bounds("register DeclBuffer view offset overflow")
+                        EngineError::out_of_bounds(
+                            ErrorType::AddressOverflow,
+                            "register DeclBuffer view offset overflow",
+                        )
                     })?,
                     byte_len: view_byte_len,
                 })
@@ -1249,9 +1345,9 @@ impl PhysicalPtr {
             _ => Vec::new(),
         };
         if let Some((lane, start)) = starts.into_iter().find(|(_, start)| start % alignment != 0) {
-            return Err(EngineError::message(format!(
-                "pointer-derived DeclBuffer requires {alignment}-byte alignment, got byte offset {start} on lane {lane}"
-            )));
+            return Err(EngineError::refused(ErrorType::MisalignedView, format!(
+                "pointer-derived DeclBuffer requires {alignment}-byte alignment, got byte offset {start}"
+            )).on_lane(lane));
         }
         Ok(RuntimeBuffer::AccessView {
             buffer: Arc::new(view),
@@ -1316,9 +1412,11 @@ impl PhysicalPtr {
             } => (
                 virtual_base
                     .checked_add(usize::try_from(byte_offsets[lane]).map_err(|_| {
-                        EngineError::out_of_bounds(format!(
-                            "negative remote shared byte offset on lane {lane}"
-                        ))
+                        EngineError::out_of_bounds(
+                            ErrorType::OutsideMemory,
+                            "negative remote shared byte offset",
+                        )
+                        .on_lane(lane)
                     })?)
                     .ok_or_else(|| {
                         EngineError::message("remote shared virtual address overflow")
@@ -1334,10 +1432,13 @@ impl PhysicalPtr {
             }
         };
         if rank >= context.topology().ctas_per_cluster() {
-            return Err(EngineError::message(format!(
-                "cluster shared CTA rank {rank} is outside cluster size {} on lane {lane}",
-                context.topology().ctas_per_cluster()
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideCluster,
+                format!(
+                    "cluster shared CTA rank {rank} is outside cluster size {} on lane {lane}",
+                    context.topology().ctas_per_cluster()
+                ),
+            ));
         }
         let byte_offset = u32::try_from(address_base)
             .map_err(|_| EngineError::message("shared address byte offset exceeds uint32"))?;
@@ -1513,10 +1614,13 @@ impl PhysicalPtr {
                 ))
             })?;
             if target >= context.topology().ctas_per_cluster() {
-                return Err(EngineError::message(format!(
-                    "mapa CTA rank {target} is outside cluster size {} on lane {lane}",
-                    context.topology().ctas_per_cluster()
-                )));
+                return Err(EngineError::refused(
+                    crate::ErrorType::OutsideCluster,
+                    format!(
+                        "mapa CTA rank {target} is outside cluster size {} on lane {lane}",
+                        context.topology().ctas_per_cluster()
+                    ),
+                ));
             }
             pointer_offsets[lane] = self.lane_address_byte_offset(lane, 0)? as i128;
         }
@@ -1658,7 +1762,8 @@ impl PhysicalPtr {
                 }
                 let topology = context.topology();
                 if target_local >= topology.ctas_per_cluster() {
-                    return Err(EngineError::message(
+                    return Err(EngineError::refused(
+                        crate::ErrorType::OutsideCluster,
                         "mapped shared CTA id is outside cluster",
                     ));
                 }
@@ -1671,10 +1776,18 @@ impl PhysicalPtr {
                     EngineError::message("mapped shared-memory CTA allocation is missing")
                 })?;
                 let absolute = usize::try_from(base_offset)
-                    .map_err(|_| EngineError::out_of_bounds("negative mapped shared byte offset"))?
+                    .map_err(|_| {
+                        EngineError::out_of_bounds(
+                            ErrorType::OutsideMemory,
+                            "negative mapped shared byte offset",
+                        )
+                    })?
                     .checked_add(relative)
                     .ok_or_else(|| {
-                        EngineError::out_of_bounds("mapped shared pointer offset overflow")
+                        EngineError::out_of_bounds(
+                            ErrorType::AddressOverflow,
+                            "mapped shared pointer offset overflow",
+                        )
                     })?;
                 Ok(PhysicalAddress {
                     allocation_id: allocation.allocation().as_u64(),
@@ -1811,7 +1924,10 @@ impl PhysicalPtr {
             .byte_len()
             .checked_sub(address.byte_offset())
             .ok_or_else(|| {
-                EngineError::out_of_bounds("TensorMap global address is out of bounds")
+                EngineError::out_of_bounds(
+                    ErrorType::OutsideMemory,
+                    "TensorMap global address is out of bounds",
+                )
             })?;
         physical
             .global()
@@ -1916,8 +2032,12 @@ impl PhysicalPtr {
                 target_cta_ids,
                 ..
             } => {
-                let base = usize::try_from(byte_offsets[first_lane])
-                    .map_err(|_| EngineError::out_of_bounds("negative mapped mbarrier offset"))?;
+                let base = usize::try_from(byte_offsets[first_lane]).map_err(|_| {
+                    EngineError::out_of_bounds(
+                        ErrorType::OutsideMemory,
+                        "negative mapped mbarrier offset",
+                    )
+                })?;
                 let target = usize::try_from(target_cta_ids[first_lane])
                     .map_err(|_| EngineError::message("negative mapped mbarrier CTA id"))?;
                 for lane in mask {
@@ -1954,10 +2074,13 @@ impl PhysicalPtr {
                 .unwrap_or(context.cta_id_in_cluster())
         };
         if target_local >= topology.ctas_per_cluster() {
-            return Err(EngineError::message(format!(
-                "remote mbarrier CTA {target_local} is outside cluster size {}",
-                topology.ctas_per_cluster()
-            )));
+            return Err(EngineError::refused(
+                crate::ErrorType::OutsideCluster,
+                format!(
+                    "remote mbarrier CTA {target_local} is outside cluster size {}",
+                    topology.ctas_per_cluster()
+                ),
+            ));
         }
         let target_global = context
             .cluster_id()
@@ -1971,9 +2094,10 @@ impl PhysicalPtr {
             .checked_add(relative)
             .ok_or_else(|| EngineError::message("mbarrier pointer offset overflow"))?;
         if absolute % 8 != 0 {
-            return Err(EngineError::message(format!(
-                "mbarrier pointer byte offset {absolute} is not 8-byte aligned"
-            )));
+            return Err(EngineError::refused(
+                ErrorType::MisalignedBarrier,
+                format!("mbarrier pointer byte offset {absolute} is not 8-byte aligned"),
+            ));
         }
         Ok(PhysicalBarrierId::new(
             allocation.allocation().as_u64(),
@@ -2388,19 +2512,23 @@ fn shared_pointer_pair_by_pair(
                     *backing_byte_len,
                 ));
             }
-            let relative = address.checked_sub(backing_virtual_base).ok_or_else(|| {
-                EngineError::message("raw shared address precedes its backing")
-            })?;
+            let relative = address
+                .checked_sub(backing_virtual_base)
+                .ok_or_else(|| EngineError::message("raw shared address precedes its backing"))?;
             byte_offsets[lane] = i64::try_from(relative)
                 .map_err(|_| EngineError::message("raw shared address offset exceeds int64"))?;
             matched = true;
         }
         if !matched {
-            return Err(EngineError::out_of_bounds(format!(
-                "raw shared address {address} (lane {lane}) exceeds allocation or does not name a \
-                 declared shared-memory view{}",
-                shared_address_miss(candidates, address)
-            )));
+            let (error_type, miss) = shared_address_miss(candidates, address);
+            return Err(EngineError::out_of_bounds(
+                error_type,
+                format!(
+                    "raw shared address {address} exceeds allocation or does not name a \
+                 declared shared-memory view{miss}"
+                ),
+            )
+            .on_lane(lane));
         }
     }
 
@@ -2453,11 +2581,13 @@ fn bytes_past(n: usize, what: &str) -> String {
 /// Where a shared address that no declared view names lies: past the end of
 /// the CTA's shared memory or in a gap between views, and the declared view
 /// nearest to it (the smallest one on a tie, so a sub-view wins over the pool
-/// that contains it).
+/// that contains it). An address past the end is outside any memory of the CTA;
+/// one in a gap only names bytes that no view declares.
 pub(crate) fn shared_address_miss<'a>(
     candidates: impl IntoIterator<Item = &'a RuntimeBuffer>,
     address: usize,
-) -> String {
+) -> (ErrorType, String) {
+    let mut error_type = ErrorType::OutsideDeclaredViews;
     let mut shared_end: Option<usize> = None;
     let mut nearest: Option<(usize, usize, usize)> = None;
     for candidate in candidates {
@@ -2494,6 +2624,7 @@ pub(crate) fn shared_address_miss<'a>(
     let mut text = String::new();
     if let Some(end) = shared_end {
         if address >= end {
+            error_type = ErrorType::OutsideSharedMemory;
             text.push_str(&format!(
                 ": the CTA's shared memory is bytes [0, {end}) and the address is {}",
                 bytes_past(address - end, "its end")
@@ -2517,7 +2648,7 @@ pub(crate) fn shared_address_miss<'a>(
             end - start
         ));
     }
-    text
+    (error_type, text)
 }
 
 /// Resolve ordinary CUDA generic address values against the runtime memory
@@ -2605,16 +2736,18 @@ fn physical_ptr_from_addresses_u64(
             let address = addresses[lane];
             if let Some((view, offset)) = physical.global().observed_address_owner(address)? {
                 let relative = i64::try_from(offset).map_err(|_| {
-                    EngineError::out_of_bounds("global address offset exceeds int64")
+                    EngineError::out_of_bounds(
+                        ErrorType::AddressOverflow,
+                        "global address offset exceeds int64",
+                    )
                 })?;
-                PhysicalPtr::new(
-                    RuntimeBuffer::Global(view),
-                    WarpValue::splat(relative),
-                    1,
-                )
+                PhysicalPtr::new(RuntimeBuffer::Global(view), WarpValue::splat(relative), 1)
             } else if allow_shared_offsets && address <= u64::from(u32::MAX) {
                 physical_ptr_from_shared_addresses_u32(
-                    candidates, &WarpValue::splat(address as u32), context, lane_mask,
+                    candidates,
+                    &WarpValue::splat(address as u32),
+                    context,
+                    lane_mask,
                 )?
             } else {
                 // A missing global binding is not proof of an invalid address.
@@ -2652,9 +2785,10 @@ pub fn physical_ptr_from_local_addresses_u64(
         };
         let Some((family, _)) = memory.family_at_window(addresses[first] - part) else {
             if addresses[first] != 0 {
-                return Err(EngineError::out_of_bounds(format!(
-                    "address outside the thread's local memory on lane {first}"
-                )));
+                return Err(EngineError::out_of_bounds(
+                    ErrorType::OutsideMemory,
+                    format!("address outside the thread's local memory on lane {first}"),
+                ));
             }
             // The consuming instruction reports null, as in the other spaces.
             let lane = WarpMask::from_bits(1_u32 << first);
@@ -2879,16 +3013,24 @@ fn runtime_buffer_view_offset_at(
         | RuntimeBuffer::Local { byte_offset, .. }
         | RuntimeBuffer::Register { byte_offset, .. } => *byte_offset,
         RuntimeBuffer::RemoteShared { byte_offsets, .. } => usize::try_from(byte_offsets[lane])
-            .map_err(|_| EngineError::out_of_bounds("negative remote shared byte offset"))?,
+            .map_err(|_| {
+                EngineError::out_of_bounds(
+                    ErrorType::OutsideMemory,
+                    "negative remote shared byte offset",
+                )
+            })?,
         RuntimeBuffer::Tmem { .. } => {
             return Err(EngineError::message(
                 "generic physical pointers cannot address tensor memory",
             ));
         }
     };
-    view_offset
-        .checked_add(relative)
-        .ok_or_else(|| EngineError::out_of_bounds("physical pointer byte offset overflow"))
+    view_offset.checked_add(relative).ok_or_else(|| {
+        EngineError::out_of_bounds(
+            ErrorType::AddressOverflow,
+            "physical pointer byte offset overflow",
+        )
+    })
 }
 
 fn runtime_buffer_pointer_space_at(

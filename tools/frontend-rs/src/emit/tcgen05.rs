@@ -327,7 +327,9 @@ impl<'a> Emitter<'a> {
             &format!("{}.dst", "tirx.ptx.tcgen05_alloc"),
             SharedAddressForms::TCGEN,
         )?;
-        let pointer = self.tcgen_shared_pointer(&pointer_source, "tcgen05.alloc destination")?;
+        let pointer = self.naming_operand("destination", |emitter| {
+            emitter.tcgen_shared_pointer(&pointer_source, "tcgen05.alloc destination")
+        })?;
         let address = abi::address("v2::Shared", &abi::cloned(&pointer.code), None);
         Ok(format!(
             "({address}, {} as usize, {}_usize)",
@@ -358,7 +360,9 @@ impl<'a> Emitter<'a> {
             &format!("{}.mbar", decoded.op_name),
             SharedAddressForms::TCGEN,
         )?;
-        let pointer = self.tcgen_shared_pointer(&pointer_source, "tcgen05.commit barrier")?;
+        let pointer = self.naming_operand("barrier", |emitter| {
+            emitter.tcgen_shared_pointer(&pointer_source, "tcgen05.commit barrier")
+        })?;
         let cta_masks = match &parts.cta_mask {
             None => None,
             Some(mask) => {
