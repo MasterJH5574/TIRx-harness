@@ -7,6 +7,8 @@ import hashlib
 import json
 import re
 import threading
+import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -17,6 +19,7 @@ import tvm_ffi
 
 from tvm_tirx import ir, tirx
 
+from . import second_run
 from .bindings import PreparedBindings, prepare_bindings
 from .errors import (
     InvalidLaunchError,
@@ -1050,9 +1053,6 @@ def transpile_native_checker_artifact(
     )
 
 
-_LANE_GROUP_SECONDS = 120.0
-
-
 def _run_native_checker(
     checker: NativeChecker,
     func: Any,
@@ -1067,8 +1067,12 @@ def _run_native_checker(
     max_transitions: int | None = None,
     native_loop_iteration_budget: int = 1_000_000,
     native_loop_reschedule_quantum: int = 64,
+    after_build: Callable[[], Any] = lambda: None,
 ) -> NativeCheckerRun:
-    """Transpile once and run one native checker with no implicit fallback."""
+    """Transpile once and run one native checker with no implicit fallback.
+
+    ``after_build`` is called when the artifact is built, before anything runs.
+    """
 
     from .api import Engine
 
@@ -1108,6 +1112,7 @@ def _run_native_checker(
                 source_anchor=_kernel_source_anchor(0, module.spec.kernels[0]),
             ),
         )
+    after_build()
 
     bindings = prepare_native_bindings(
         module,
@@ -1232,16 +1237,21 @@ def _is_kernel_error(payload: dict[str, Any]) -> bool:
 def _lane_group_payload(
     checker: NativeChecker, func: Any, options: dict[str, Any]
 ) -> dict[str, Any]:
-    """The payload of one run of the split build."""
+    """The payload of one run of the split build, whose limit does not count the build."""
 
+    from .apart import start_cpu_limit
     from .transpiler.suspend_scaffold import lane_groups
 
     with lane_groups():
-        return _run_native_checker(checker, func, **options).payload
+        return _run_native_checker(checker, func, **options, after_build=start_cpu_limit).payload
 
 
 def _run_lane_groups(
-    checker: NativeChecker, first: NativeCheckerRun, func: Any, options: dict[str, Any]
+    checker: NativeChecker,
+    first: NativeCheckerRun,
+    func: Any,
+    options: dict[str, Any],
+    cpu_seconds: float,
 ) -> NativeCheckerRun:
     """Settle a deadlock that a wait inside a branch may only seem to cause.
 
@@ -1249,11 +1259,15 @@ def _run_lane_groups(
     outside the branch. A second build runs both sides in turns, in a process of
     its own. Its result replaces ``first`` when it ran to the end or shows an error
     of the kernel. When it got stuck too, the finding names its waits. However else
-    it ends, ``first`` stands, and ``lane_groups`` in the payload says why.
+    it ends, ``first`` stands, and ``lane_groups`` in the payload says why; the
+    deadlock has it as ``second_run``. ``cpu_seconds``: what ``first`` took to run.
     """
 
     def keep(reason: str, **changes: Any) -> NativeCheckerRun:
         return replace(first, payload={**first.payload, **changes, "lane_groups": reason})
+
+    def undecided(outcome: str) -> NativeCheckerRun:
+        return keep(outcome, execution_error={**deadlock, "second_run": outcome})
 
     from .apart import ApartError, run_apart
     from .transpiler.suspend_scaffold import lane_groups
@@ -1277,19 +1291,19 @@ def _run_lane_groups(
             checker,
             func,
             options,
-            seconds=_LANE_GROUP_SECONDS,
+            **second_run.limits(cpu_seconds),
         )
     except ApartError as error:
-        return keep(f"the second run has no result: {error}")
+        return undecided(f"the second run has no result: {error}")
     error = payload["execution_error"]
     if error is not None:
         if error.get("kind") == "deadlock" and not payload["findings"]:
             return keep("the second run ended in deadlock", execution_error=error)
         if _is_kernel_error(payload):
             return replace(first, payload=payload)
-        return keep(f"the second run ended in {error.get('kind')}")
+        return undecided(f"the second run ended in {error.get('kind')}")
     if checker == "racecheck" and payload["verdict"] == "incomplete":
-        return keep("the second run is incomplete")
+        return undecided("the second run is incomplete")
     if checker == "synccheck" and payload["verdict"] != "clean":
         # Synccheck may miss only the proof for the other orders of the two sides.
         payload = _lane_order_incomplete_payload(payload, first.payload)
@@ -1329,9 +1343,14 @@ def run_native_checker(
         "native_loop_iteration_budget": native_loop_iteration_budget,
         "native_loop_reschedule_quantum": native_loop_reschedule_quantum,
     }
-    return _run_lane_groups(
-        checker, _run_native_checker(checker, func, **options), func, options
-    )
+    began = time.process_time()
+
+    def start() -> None:
+        nonlocal began
+        began = time.process_time()
+
+    first = _run_native_checker(checker, func, **options, after_build=start)
+    return _run_lane_groups(checker, first, func, options, time.process_time() - began)
 
 
 __all__ = [

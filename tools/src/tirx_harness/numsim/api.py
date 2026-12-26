@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import time
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -15,6 +16,7 @@ from typing import Any, Literal
 import numpy as np
 from threadpoolctl import threadpool_limits
 
+from . import second_run
 from .abi import abi_metadata
 from .bindings import PreparedBindings, prepare_bindings
 from .cases import (
@@ -35,7 +37,6 @@ from .transpiler.semantic_ir import cache_semantic_ir_serializations
 
 _DEFAULT_NATIVE_LOOP_ITERATION_BUDGET = 1_000_000
 _DEFAULT_NATIVE_LOOP_RESCHEDULE_QUANTUM = 64
-_LANE_GROUP_SECONDS = 120.0
 # How the engine names a launch in which no warp can go on.
 _DEADLOCK_KINDS = frozenset({"deadlock", "setmaxnreg_divergence", "setmaxnreg_pool_deadlock"})
 _MAX_U64 = (1 << 64) - 1
@@ -476,11 +477,13 @@ class Engine:
             if _has_lane_groups(module)
             else None
         )
+        began = time.process_time()
         try:
             return self._execute_prepared(module, execution, subset=subset)
         except NumSimExecutionError as error:
             if before is None or error.kind not in _DEADLOCK_KINDS:
                 raise
+            cpu_seconds = time.process_time() - began
             from .apart import ApartError, run_apart
 
             try:
@@ -490,15 +493,19 @@ class Engine:
                     replace(module, artifact=None, spec=None),
                     before.bindings.to_payload(),
                     _execution_subset_payload(subset, kernel_count=len(module.spec.kernels)),
-                    seconds=_LANE_GROUP_SECONDS,
+                    **second_run.limits(cpu_seconds),
                 )
-            except ApartError:
+            except ApartError as failure:
                 # The second build only settles a deadlock when it runs to the end.
-                raise error from error.__cause__
+                outcome = f"the second run has no result: {failure}"
+                raise _undecided(error, outcome) from error.__cause__
             if isinstance(payload, NumSimExecutionError):
                 if is_kernel_error(payload.kind, payload.error_type):
                     raise payload from None
-                raise error from error.__cause__
+                if payload.kind in _DEADLOCK_KINDS:
+                    raise error from error.__cause__
+                outcome = f"the second run ended in {payload.kind or 'an error'}"
+                raise _undecided(error, outcome) from error.__cause__
             return _execution_result(before, payload)
 
     def run_synccheck_phase(
@@ -939,6 +946,14 @@ def _execution_error(
     )
 
 
+def _undecided(error: NumSimExecutionError, outcome: str) -> NumSimExecutionError:
+    """The deadlock ``error``, with what became of the second run, which did not settle it."""
+
+    error.args = (f"{error}\n{second_run.text(outcome)}",)
+    error.finding["details"]["second_run"] = outcome
+    return error
+
+
 def _host_abi(module: CompiledModule) -> HostAbiContract:
     try:
         return build_host_abi(module.spec)
@@ -1159,6 +1174,7 @@ def _run_lane_groups(
 ) -> dict[str, Any] | NumSimExecutionError:
     """Build ``module`` again with lane groups; return its raw result or how it failed."""
 
+    from .apart import start_cpu_limit
     from .transpiler.suspend_scaffold import lane_groups
 
     with lane_groups():
@@ -1169,6 +1185,7 @@ def _run_lane_groups(
             _analysis_capable=module._analysis_capable,
             _analysis_checker=module._analysis_checker,
         )
+    start_cpu_limit()
     try:
         return engine._run_native(split, bindings, subset)
     except NumSimExecutionError as error:

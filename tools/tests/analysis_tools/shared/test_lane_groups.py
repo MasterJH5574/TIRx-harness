@@ -9,6 +9,8 @@ hold both directions: such kernels are no deadlock, and nothing real gets lost.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 
@@ -380,8 +382,8 @@ def test_any_number_of_waiting_branches_leaves_a_result(branches) -> None:
 def test_a_second_run_without_a_result_leaves_the_first(checker, monkeypatch) -> None:
     from tirx_harness.numsim import apart
 
-    def crash(function, *arguments, seconds):
-        return run_apart("os:abort", seconds=seconds)
+    def crash(function, *arguments, **limits):
+        return run_apart("os:abort", **limits)
 
     run_apart = apart.run_apart
     monkeypatch.setattr(apart, "run_apart", crash)
@@ -389,6 +391,104 @@ def test_a_second_run_without_a_result_leaves_the_first(checker, monkeypatch) ->
     assert _kinds(report) == {"deadlock"}
     assert _stuck(report)["in_this_order"] is False
     assert "SIGABRT" in report.native_payload["lane_groups"]
+    assert (
+        "The simulator ran the kernel again, with the lanes of a warp in turns; "
+        "the second run has no result: it was ended by SIGABRT." in report.format()
+    )
+
+
+ENDLESS = (
+    "from tirx_harness.numsim.apart import start_cpu_limit\nstart_cpu_limit()\nwhile True: pass"
+)
+
+
+def _endless_second_run(monkeypatch) -> None:
+    from tirx_harness.numsim import apart, second_run
+
+    run_apart = apart.run_apart
+    monkeypatch.setattr(second_run, "_LEAST_CPU_SECONDS", 1.0)
+    monkeypatch.setattr(second_run, "_TIMES_FIRST_RUN", 0)
+    monkeypatch.setattr(
+        apart, "run_apart", lambda *_, **limits: run_apart("builtins:exec", ENDLESS, **limits)
+    )
+
+
+def _no_time_left(monkeypatch) -> None:
+    monkeypatch.setenv("TIRX_GATE_LIMIT", f"600 {time.time() + 30:.0f}")
+
+
+NO_RESULT = [
+    pytest.param(
+        _endless_second_run, "it used more than 1 seconds of processor time", id="processor_time"
+    ),
+    pytest.param(_no_time_left, "there was no time left for it", id="caller"),
+]
+
+
+@pytest.mark.parametrize("limit, reason", NO_RESULT)
+@pytest.mark.parametrize("checker", [synccheck, racecheck])
+def test_a_second_run_at_its_limit_leaves_the_deadlock_and_says_so(
+    checker, limit, reason, monkeypatch
+) -> None:
+    limit(monkeypatch)
+    report = checker(_kernel(HANDOVER), _inputs())
+    assert _kinds(report) == {"deadlock"}
+    assert f"the second run has no result: {reason}." in report.format()
+
+
+@pytest.mark.parametrize("limit, reason", NO_RESULT)
+def test_the_simulator_says_why_its_second_run_has_no_result(limit, reason, monkeypatch) -> None:
+    limit(monkeypatch)
+    with pytest.raises(NumSimExecutionError) as raised:
+        Engine().run(transpile(_kernel(HANDOVER)), _inputs())
+    assert raised.value.kind == "deadlock"
+    assert str(raised.value).endswith(f"the second run has no result: {reason}.")
+    assert raised.value.finding["details"]["second_run"].endswith(reason)
+
+
+def _recorded(monkeypatch, module, transpile_name: str, run_name: str) -> list[str]:
+    """The order in which a second run builds, starts its limit and runs."""
+
+    from tirx_harness.numsim import apart
+
+    steps: list[str] = []
+
+    def record(owner, name: str, step: str) -> None:
+        original = getattr(owner, name)
+
+        def call(*arguments, **options):
+            result = original(*arguments, **options) if step == "build" else None
+            steps.append(step)
+            return original(*arguments, **options) if step == "run" else result
+
+        monkeypatch.setattr(owner, name, call)
+
+    record(module, transpile_name, "build")
+    record(apart, "start_cpu_limit", "limit")
+    record(Engine, run_name, "run")
+    return steps
+
+
+@pytest.mark.parametrize("checker", ["synccheck", "racecheck"])
+def test_the_build_does_not_count_against_the_limit_of_a_checker(checker, monkeypatch) -> None:
+    from tirx_harness.numsim import checker_runner
+
+    steps = _recorded(
+        monkeypatch, checker_runner, "transpile_native_checker_artifact", f"run_{checker}_phase"
+    )
+    payload = checker_runner._lane_group_payload(checker, _kernel(HANDOVER), {"inputs": _inputs()})
+    assert payload["verdict"] == "clean"
+    assert steps == ["build", "limit", "run"]
+
+
+def test_the_build_does_not_count_against_the_limit_of_the_simulator(monkeypatch) -> None:
+    from tirx_harness.numsim import api
+
+    engine, module = Engine(), transpile(_kernel(HANDOVER))
+    bindings = engine._prepare_execution(module, _inputs(), outputs=None).bindings.to_payload()
+    steps = _recorded(monkeypatch, api, "transpile", "_run_native")
+    assert isinstance(api._run_lane_groups(engine, module, bindings, None), dict)
+    assert steps == ["build", "limit", "run"]
 
 
 @pytest.mark.parametrize("checker", [synccheck, racecheck])

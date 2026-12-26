@@ -8,36 +8,46 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import math
 import pickle
+import resource
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 _REQUEST, _RESULT, _LOG = "request", "result", "log"
+_cpu_seconds: float | None = None  # of run_apart, in the process it started
 
 
 class ApartError(Exception):
     """The process ended without a result; the text says how."""
 
 
-def run_apart(function: str, *arguments: Any, seconds: float) -> Any:
+def run_apart(
+    function: str, *arguments: Any, seconds: float, cpu_seconds: float | None = None
+) -> Any:
     """Return ``function(*arguments)`` of a new process, or raise :class:`ApartError`.
 
-    ``function`` is ``"module:name"``. Arguments and result are pickled.
+    ``function`` is ``"module:name"``. Arguments and result are pickled. The process
+    ends after ``seconds``, and when it has used ``cpu_seconds`` of processor time
+    since ``function`` called :func:`start_cpu_limit`.
     """
 
+    if seconds <= 0:
+        raise ApartError("there was no time left for it")
     try:
-        request = pickle.dumps((function, arguments))
+        request = pickle.dumps((function, arguments, cpu_seconds))
     except Exception as error:
         raise ApartError(f"the arguments cannot be sent: {_text(error)}") from error
     try:
         with tempfile.TemporaryDirectory(
             prefix="numsim-apart-", ignore_cleanup_errors=True
         ) as name:
-            done, value = _run_in(Path(name), request, seconds)
+            done, value = _run_in(Path(name), request, seconds, cpu_seconds)
     except OSError as error:
         # No temporary folder, a full disk, or no new process.
         raise ApartError(f"it did not start: {_text(error)}") from error
@@ -46,7 +56,9 @@ def run_apart(function: str, *arguments: Any, seconds: float) -> Any:
     return value
 
 
-def _run_in(folder: Path, request: bytes, seconds: float) -> tuple[bool, Any]:
+def _run_in(
+    folder: Path, request: bytes, seconds: float, cpu_seconds: float | None
+) -> tuple[bool, Any]:
     (folder / _REQUEST).write_bytes(request)
     start = (
         f"import sys; sys.path[:] = {sys.path!r}; "
@@ -62,7 +74,9 @@ def _run_in(folder: Path, request: bytes, seconds: float) -> tuple[bool, Any]:
                 timeout=seconds,
             ).returncode
         except subprocess.TimeoutExpired:
-            raise ApartError(f"it took longer than {seconds:g} seconds") from None
+            raise ApartError(f"it took longer than {round(seconds, 1):g} seconds") from None
+    if code == -signal.SIGXCPU and cpu_seconds is not None:
+        raise ApartError(f"it used more than {cpu_seconds:.0f} seconds of processor time")
     if code < 0:
         raise ApartError(f"it was ended by {_signal_name(-code)}")
     try:
@@ -82,11 +96,27 @@ def _text(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def start_cpu_limit() -> None:
+    """Count the processor time of this process against ``cpu_seconds`` from here on."""
+
+    if _cpu_seconds is None:
+        return
+    end = math.ceil(time.process_time() + _cpu_seconds)
+    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    if hard != resource.RLIM_INFINITY:
+        end = min(end, hard)
+    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    # The signal would also write the memory of the process to a file.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+    resource.setrlimit(resource.RLIMIT_CPU, (end, hard))
+
+
 def _main(name: str) -> None:
+    global _cpu_seconds
     folder = Path(name)
     _end_with_the_caller()
     try:
-        function, arguments = pickle.loads((folder / _REQUEST).read_bytes())
+        function, arguments, _cpu_seconds = pickle.loads((folder / _REQUEST).read_bytes())
         module, _, attribute = function.partition(":")
         result = (True, getattr(importlib.import_module(module), attribute)(*arguments))
         data = pickle.dumps(result)
