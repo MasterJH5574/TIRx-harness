@@ -31,6 +31,7 @@ mod numpy_backend;
 mod operation;
 mod ordering;
 mod physical_access;
+mod position;
 mod profile;
 #[cfg(any(test, feature = "racecheck"))]
 #[path = "native_analysis/racecheck/race_check.rs"]

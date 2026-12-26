@@ -688,6 +688,7 @@ impl Executor {
             scheduling_domain_count,
         ));
         let reports = {
+            let _launch = crate::position::Launch::begin();
             // Workers inherit the launching thread's mask; it is restored when
             // the guard drops after the pool has joined.
             let affinity = WorkerAffinityGuard::apply(&WorkerAffinityPlan::for_workers(
@@ -2328,6 +2329,7 @@ impl WorkerPool {
                 match native_worker_builder(format!("{WORKER_THREAD_PREFIX}{worker_id}")).spawn(move || {
                     match panic::catch_unwind(AssertUnwindSafe(|| {
                         configure_worker_float_environment(worker_id)?;
+                        crate::position::enter_worker(worker_id);
                         Ok::<_, EngineError>(worker_main(
                             worker_id,
                             vec![cluster],
@@ -2485,6 +2487,7 @@ fn worker_main(
             release.widen_current_thread(&mut affinity_widened);
         }
         if remaining_clusters == 0 {
+            crate::position::leave();
             if claim_pending_cluster(
                 &mut clusters,
                 &runnable_clusters,

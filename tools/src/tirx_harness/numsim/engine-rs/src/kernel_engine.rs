@@ -818,6 +818,7 @@ impl<M: EngineMode> WarpEngine<M> {
         state.in_body = true;
         let ordinal = state.next_ordinal;
         self.loop_frames.push(LoopFrame::new(site_id, ordinal));
+        crate::position::record(site, &self.loop_frames);
         if M::OBSERVES_OPERATIONS {
             self.while_body_observations
                 .lock()
@@ -1063,6 +1064,7 @@ impl<M: EngineMode> WarpEngine<M> {
             .map_err(|_| EngineError::message("negative loop iteration ordinal"))?;
         self.loop_frames
             .push(LoopFrame::new(loop_site_id, iteration_ordinal));
+        crate::position::record(loop_site_id.get(), &self.loop_frames);
         self.loop_frames_snapshot = None;
         Ok(())
     }
@@ -1090,6 +1092,7 @@ impl<M: EngineMode> WarpEngine<M> {
         kind: OperationKind,
         loop_frames: Arc<[LoopFrame]>,
     ) -> Result<OperationContext, EngineError> {
+        crate::position::record(source_op_id.get(), &loop_frames);
         if context.global_warp_id() != self.context.global_warp_id() {
             return Err(EngineError::message(format!(
                 "operation context warp {} does not match engine warp {}",
@@ -1265,6 +1268,7 @@ impl<M: EngineMode> WarpEngine<M> {
         required: bool,
     ) -> Result<Option<OperationContext>, EngineError> {
         if !required && !M::OBSERVES_OPERATIONS {
+            crate::position::record(source_op_id, &self.loop_frames);
             return Ok(None);
         }
         self.begin_current_operation(context, StaticOpId::new(source_op_id), kind)
@@ -1494,6 +1498,7 @@ impl<M: EngineMode> WarpEngine<M> {
         buffer: &RuntimeBuffer,
     ) -> Result<Option<OperationContext>, EngineError> {
         if M::elides_physical_access_resolution_for_buffer(self.kernel.mode_state(), kind, buffer) {
+            crate::position::record(source_op_id, &self.loop_frames);
             let pending = PendingPhysicalOperation {
                 context,
                 source_op_id: StaticOpId::new(source_op_id),
@@ -1515,6 +1520,7 @@ impl<M: EngineMode> WarpEngine<M> {
         }
         let Some(space) = runtime_buffer_physical_space_for_mask(buffer, context.active_mask())?
         else {
+            crate::position::record(source_op_id, &self.loop_frames);
             self.take_operation_sequence()?;
             return Ok(None);
         };
@@ -1524,6 +1530,7 @@ impl<M: EngineMode> WarpEngine<M> {
             space,
             runtime_global_allocation(buffer),
         ) {
+            crate::position::record(source_op_id, &self.loop_frames);
             let pending = PendingPhysicalOperation {
                 context,
                 source_op_id: StaticOpId::new(source_op_id),
@@ -1562,6 +1569,7 @@ impl<M: EngineMode> WarpEngine<M> {
         numeric_effect: impl FnOnce(&PhysicalMemory) -> Result<R, EngineError>,
     ) -> Option<Result<R, EngineError>> {
         if !M::OBSERVES_OPERATIONS {
+            crate::position::record(source_op_id, &self.loop_frames);
             return Some(numeric_effect(self.kernel.physical()).map_err(|error| {
                 physical_access_error_context(error, None, Some(logical_buffer))
             }));
@@ -1570,6 +1578,7 @@ impl<M: EngineMode> WarpEngine<M> {
         {
             return None;
         }
+        crate::position::record(source_op_id, &self.loop_frames);
         let sequence = match self.take_operation_sequence() {
             Ok(sequence) => sequence,
             Err(error) => return Some(Err(error)),
