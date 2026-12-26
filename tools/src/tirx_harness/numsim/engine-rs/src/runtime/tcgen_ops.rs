@@ -2302,6 +2302,10 @@ fn raw_tcgen05_scale_columns(
 /// pair (M=256 N=128 and M=128 N=256). The other scale formats and counts,
 /// larger N, sparse A, A in tensor memory and the 128-lane SFA layout of SM107
 /// follow the same rule without a measurement.
+///
+/// Two more points were not measured, because the test inputs could not show
+/// them: that each CTA of a pair reads its own copy (both held the same one),
+/// and which byte of a cell scales which block of K (all four were equal).
 #[derive(Clone, Copy)]
 struct RawTcgenScales {
     address: u32,
