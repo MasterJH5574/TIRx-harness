@@ -3296,6 +3296,14 @@ impl RaceCheckLaunchState {
         <SyncCheckMode as EngineModeImpl>::before_effect(&self.sync, operation, effect)
     }
 
+    fn peer_before_mbarrier_query(
+        &self,
+        operation: &OperationContext,
+        barrier_ids: &[PhysicalBarrierId],
+    ) -> Result<(), EngineError> {
+        <SyncCheckMode as EngineModeImpl>::before_mbarrier_query(&self.sync, operation, barrier_ids)
+    }
+
     fn peer_after_effect(
         &self,
         operation: &OperationContext,
@@ -8557,6 +8565,14 @@ impl EngineModeImpl for RaceCheckMode {
         effect: OperationEffect<'_>,
     ) -> Result<(), EngineError> {
         state.before_effect(operation, effect)
+    }
+
+    fn before_mbarrier_query(
+        state: &Self::LaunchState,
+        operation: &OperationContext,
+        barrier_ids: &[PhysicalBarrierId],
+    ) -> Result<(), EngineError> {
+        state.peer_before_mbarrier_query(operation, barrier_ids)
     }
 
     fn after_effect(

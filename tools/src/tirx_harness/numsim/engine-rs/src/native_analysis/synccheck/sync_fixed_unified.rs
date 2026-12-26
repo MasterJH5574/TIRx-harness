@@ -1904,6 +1904,13 @@ impl FixedSyncProgram {
             }
         }
 
+        // Phases need no consumption between them on a barrier without a wait.
+        // A test that never answered true is not a command here; the live
+        // protocol has already rejected a skipped phase it could have seen.
+        let waited = self
+            .commands
+            .iter()
+            .any(|command| matches!(command.kind, FixedSyncCommandKind::MbarrierWait { .. }));
         let mut expected_generation = 0_u64;
         for (&generation, state) in &generations {
             if generation != expected_generation {
@@ -1951,7 +1958,7 @@ impl FixedSyncProgram {
                     .into_boxed_str(),
                 }));
             }
-            if has_next_generation && state.waits.is_empty() {
+            if waited && has_next_generation && state.waits.is_empty() {
                 let operation = state.mutations.first().map_or_else(
                     || init.witness.clone(),
                     |index| self.commands[*index].witness.clone(),
@@ -1966,7 +1973,7 @@ impl FixedSyncProgram {
                 }));
             }
 
-            if generation > 0 {
+            if waited && generation > 0 {
                 let prior = &generations[&(generation - 1)];
                 for &mutation_index in state
                     .mutations
@@ -5162,11 +5169,28 @@ impl SyncTransitionSystem for FixedSyncProgram {
     type Deadlock = FixedSyncDeadlock;
 
     fn initial_state(&self) -> Self::State {
+        // Every wait of the program is known, so a phase skipped on a waited
+        // barrier is rejected where it is skipped.
+        let mbarriers = StrictMbarrierProtocol::new();
+        for command in self.commands.iter() {
+            let waited = match &command.kind {
+                FixedSyncCommandKind::MbarrierWait { barrier_id, .. } => vec![*barrier_id],
+                FixedSyncCommandKind::MbarrierWaitBatch { waits, .. } => {
+                    waits.iter().map(|&(barrier_id, _, _)| barrier_id).collect()
+                }
+                _ => continue,
+            };
+            for barrier_id in waited {
+                mbarriers
+                    .observe_wait(barrier_id)
+                    .expect("a new protocol has no skipped phase");
+            }
+        }
         FixedSyncState {
             warp_cursors: vec![0; self.warp_programs.len()].into_boxed_slice(),
             blocked_warps: BTreeMap::new(),
             cluster_waits: BTreeMap::new(),
-            mbarriers: StrictMbarrierProtocol::new(),
+            mbarriers,
             // A state-searched projection never holds a named-barrier slot
             // (those projections always terminate in the causal certificate),
             // so this protocol needs no launch topology.
@@ -6256,6 +6280,64 @@ mod tests {
         assert_eq!(related_operations.as_ref(), [next_arrival.clone()]);
         assert!(details.contains("can be overtaken"), "{details}");
         assert!(details.contains(&next_arrival.to_string()), "{details}");
+    }
+
+    #[test]
+    fn unwaited_phases_need_no_consumption_but_any_wait_brings_it_back() {
+        let barrier_id = PhysicalBarrierId::new(9, 0, 0);
+        let mut commands = vec![causal_command(
+            operation(0, 0),
+            FixedSyncCommandKind::MbarrierInit {
+                barrier_ids: Box::new([barrier_id]),
+                expected_arrivals: 1,
+            },
+            None,
+            &[0],
+            &[1],
+        )];
+        for generation in 0..3 {
+            commands.push(causal_command(
+                operation(0, generation + 1),
+                FixedSyncCommandKind::MbarrierArrive {
+                    arrivals: Box::new([(barrier_id, 1, None, false)]),
+                },
+                Some(generation),
+                &[generation + 2],
+                &[generation + 3],
+            ));
+        }
+        let verify = |commands: Vec<FixedSyncCommand>| {
+            let order = (0..commands.len()).collect::<Vec<_>>();
+            let mut model =
+                direct_program(commands, [(0, order)], BTreeMap::new(), BTreeMap::new());
+            model.projection_key = Some(FixedSyncProjectionKey::Mbarrier(barrier_id));
+            (model.verify_mbarrier_causally().unwrap(), explore(&model))
+        };
+        let (causal, search) = verify(commands.clone());
+        assert_eq!(causal, Ok(()));
+        assert!(search.failures().is_empty());
+
+        // Vacuously true right after init, so it consumes nothing.
+        commands.insert(
+            1,
+            causal_command(
+                operation(0, 9),
+                FixedSyncCommandKind::MbarrierWait {
+                    barrier_id,
+                    requested_phase: 1,
+                    conditional: false,
+                },
+                None,
+                &[2],
+                &[2],
+            ),
+        );
+        let (causal, search) = verify(commands);
+        assert!(causal
+            .unwrap_err()
+            .to_string()
+            .contains("without a consuming wait"));
+        assert!(!search.failures().is_empty());
     }
 
     #[test]
