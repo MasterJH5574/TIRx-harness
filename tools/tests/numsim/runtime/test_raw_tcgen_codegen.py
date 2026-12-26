@@ -781,9 +781,9 @@ def raw_tcgen_mma_block_scaled_mxf4_mqa(
             offset = lane + copy_i * 32
             shared_a[offset] = a_physical[offset]
             shared_b[offset] = b_physical[offset]
-        for row_group in T.unroll(4):
-            _tmem_store(address, 128 + row_group, scale_a_cells[row_group, lane])
-            _tmem_store(address, 132 + row_group, scale_b_cells[row_group, lane])
+    for row_group in T.unroll(4):
+        _tmem_store(address, 128 + row_group, scale_a_cells[row_group, lane])
+        _tmem_store(address, 132 + row_group, scale_b_cells[row_group, lane])
     T.cuda.cta_sync()
 
     if warp == 0 and lane == 0:
@@ -881,14 +881,14 @@ def raw_tcgen_mma_block_scaled_mxf4nvf4_two_k_tiles(
             offset = lane + copy_i * 32
             shared_a[offset] = a_physical[offset]
             shared_b[offset] = b_physical[offset]
-        for k_tile in T.unroll(2):
-            for row_group in T.unroll(4):
-                _tmem_store(
-                    address,
-                    8 + k_tile * 4 + row_group,
-                    scale_a_cells[k_tile, row_group, lane],
-                )
-            _tmem_store(address, 16 + k_tile, scale_b_cells[k_tile, lane])
+    for k_tile in T.unroll(2):
+        for row_group in T.unroll(4):
+            _tmem_store(
+                address,
+                8 + k_tile * 4 + row_group,
+                scale_a_cells[k_tile, row_group, lane],
+            )
+        _tmem_store(address, 16 + k_tile, scale_b_cells[k_tile, lane])
     T.cuda.cta_sync()
 
     if warp == 0 and lane == 0:
@@ -977,9 +977,9 @@ def raw_tcgen_mma_block_scaled_mxf4_expression_input_d(
             offset = lane + copy_i * 32
             shared_a[offset] = a_physical[offset]
             shared_b[offset] = b_physical[offset]
-        for row_group in T.unroll(4):
-            _tmem_store(address, 128 + row_group, scale_a_cells[row_group, lane])
-            _tmem_store(address, 132 + row_group, scale_b_cells[row_group, lane])
+    for row_group in T.unroll(4):
+        _tmem_store(address, 128 + row_group, scale_a_cells[row_group, lane])
+        _tmem_store(address, 132 + row_group, scale_b_cells[row_group, lane])
     T.cuda.cta_sync()
 
     if warp == 0 and lane == 0:
@@ -1031,7 +1031,8 @@ def raw_tcgen_mxf4_bulk_reads_fail_closed(
     scale_a_cells: T.Tensor((4, 32), "uint32"),
     scale_b_cells: T.Tensor((4, 32), "uint32"),
 ):
-    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=128))
+    warp = T.cuda.warp_id()
     lane = T.cuda.lane_id()
     shared_a = T.alloc_shared((8192,), "uint8")
     shared_b = T.alloc_shared((8192,), "uint8")
@@ -1040,22 +1041,23 @@ def raw_tcgen_mxf4_bulk_reads_fail_closed(
     desc_a: T.uint64
     desc_b: T.uint64
 
-    for copy_i in T.serial(256):
-        offset = lane + copy_i * 32
-        if mode == 1:
-            if offset != 16:
+    if warp == 0:
+        for copy_i in T.serial(256):
+            offset = lane + copy_i * 32
+            if mode == 1:
+                if offset != 16:
+                    shared_a[offset] = a_physical[offset]
+            else:
                 shared_a[offset] = a_physical[offset]
-        else:
-            shared_a[offset] = a_physical[offset]
-        shared_b[offset] = b_physical[offset]
-    _tmem_alloc(address, 256)
-    T.cuda.warp_sync()
+            shared_b[offset] = b_physical[offset]
+        _tmem_alloc(address, 256)
+    T.cuda.cta_sync()
     for row_group in T.unroll(4):
         _tmem_store(address, 128 + row_group, scale_a_cells[row_group, lane])
         _tmem_store(address, 132 + row_group, scale_b_cells[row_group, lane])
     T.cuda.cta_sync()
 
-    if lane == 0:
+    if warp == 0 and lane == 0:
         T.cuda.tcgen05.encode_instr_descriptor_block_scaled(
             T.address_of(desc_i),
             d_dtype="float32",
@@ -1086,7 +1088,8 @@ def raw_tcgen_mxf4_bulk_reads_fail_closed(
             T.ptx.pred(T.cast(mode == 2, "uint32")),
         )
     T.cuda.cta_sync()
-    _tmem_free(address, 256)
+    if warp == 0:
+        _tmem_free(address, 256)
 
 
 @T.function
