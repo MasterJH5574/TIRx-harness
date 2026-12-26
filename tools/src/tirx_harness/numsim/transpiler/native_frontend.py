@@ -156,11 +156,12 @@ def _schema_payload() -> dict[str, Any]:
     """The tables the frontend shares with Python, which stays their source."""
 
     from ..dtype_abi import vector_dtype_abis
-    from .ptx_dialect import PTX_SCHEMA_BY_OP_NAME
+    from .ptx_dialect import PTX_SCHEMA_BY_OP_NAME, ptx_collectives
 
     return {
         # Every target PTX operation requires an explicit Rust registry row.
         "ptx_table_names": sorted(PTX_SCHEMA_BY_OP_NAME),
+        "ptx_collectives": sorted(ptx_collectives()),
         "vector_dtype_abis": {
             abi.dtype: [abi.element_dtype, abi.lanes, abi.element_bits, abi.total_bits]
             for abi in vector_dtype_abis()

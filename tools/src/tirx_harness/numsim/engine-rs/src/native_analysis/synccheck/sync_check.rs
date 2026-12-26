@@ -17,6 +17,8 @@ use crate::effect::{
     PhysicalMbarrierExpectTxOutcome, PhysicalMbarrierExpectTxPlan, PhysicalMbarrierInitPlan,
     PhysicalMbarrierWaitPlan, TcgenCommitIssuePlan,
 };
+use crate::engine_mode::LaneGroupChange;
+use crate::sync_causality::WHOLE_WARP_GROUP;
 use crate::MbarrierCompletionCausalToken;
 use crate::{
     profile_count, retire_named_barrier_generations, AnalysisGapEffect,
@@ -692,6 +694,22 @@ pub struct SyncCheckLaunchState {
     effect_diagnostic_limit: u64,
     retained_effect_diagnostic_bytes: AtomicU64,
     effect_journal_overflowed: AtomicBool,
+    lane_group_spans: Mutex<Vec<LaneGroupSpan>>,
+}
+
+/// Operations of one warp that ran as lane groups in turns: their order in the
+/// warp is the one that happened, not one the kernel guarantees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneGroupSpan {
+    warp_id: usize,
+    sequences: std::ops::Range<u64>,
+}
+
+impl LaneGroupSpan {
+    pub(crate) fn contains(&self, operation: &DynamicOpId) -> bool {
+        self.warp_id == operation.global_warp_id()
+            && self.sequences.contains(&operation.per_warp_sequence())
+    }
 }
 
 impl Default for SyncCheckLaunchState {
@@ -816,7 +834,57 @@ impl SyncCheckLaunchState {
             effect_diagnostic_limit,
             retained_effect_diagnostic_bytes: AtomicU64::new(0),
             effect_journal_overflowed: AtomicBool::new(false),
+            lane_group_spans: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn lane_group_spans(&self) -> Vec<LaneGroupSpan> {
+        self.lane_group_spans
+            .lock()
+            .expect("lane group spans poisoned")
+            .clone()
+    }
+
+    fn lane_groups(
+        &self,
+        warp_id: usize,
+        change: LaneGroupChange,
+        sequence: u64,
+    ) -> Result<(), EngineError> {
+        let mut state = self
+            .inner_for_global_warp(warp_id)
+            .lock()
+            .expect("sync-check state poisoned");
+        match change {
+            LaneGroupChange::Fork(group) => state.causality.fork_lane_groups(warp_id, group),
+            LaneGroupChange::Select(group) => state.causality.select_lane_group(warp_id, group),
+            LaneGroupChange::Join(group) => state.causality.join_lane_groups(warp_id, group),
+        }
+        .map_err(|error| {
+            EngineError::message(format!(
+                "synccheck could not order the lane groups of warp {warp_id}: {error}"
+            ))
+        })?;
+        let mut spans = self
+            .lane_group_spans
+            .lock()
+            .expect("lane group spans poisoned");
+        match change {
+            LaneGroupChange::Fork(WHOLE_WARP_GROUP) => spans.push(LaneGroupSpan {
+                warp_id,
+                sequences: sequence..u64::MAX,
+            }),
+            LaneGroupChange::Join(WHOLE_WARP_GROUP) => {
+                let span = spans
+                    .iter_mut()
+                    .rev()
+                    .find(|span| span.warp_id == warp_id)
+                    .expect("a joined warp was split before");
+                span.sequences.end = sequence;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn with_options(
@@ -2982,14 +3050,17 @@ impl SyncCheckLaunchState {
                 .waiting_warps()
                 .iter()
                 .any(|waiter| {
-                    waiter.warp_id() == plan.warp_id() && waiter.generation() == generation
+                    waiter.warp_id() == plan.warp_id()
+                        && waiter.lanes() == plan.lanes()
+                        && waiter.generation() == generation
                 });
             if !already_registered {
                 let registered = candidate
-                    .wait(
+                    .wait_lanes(
                         plan.barrier_id(),
                         plan.requested_phase(),
                         plan.warp_id(),
+                        plan.lanes(),
                         Some(wait_operation),
                     )
                     .map_err(|error| {
@@ -3634,6 +3705,15 @@ impl crate::engine_mode::EngineModeImpl for SyncCheckMode {
         _operation: &OperationContext,
     ) -> Result<(), EngineError> {
         Ok(())
+    }
+
+    fn lane_groups(
+        state: &Self::LaunchState,
+        warp_id: usize,
+        change: LaneGroupChange,
+        sequence: u64,
+    ) -> Result<(), EngineError> {
+        state.lane_groups(warp_id, change, sequence)
     }
 
     /// Synccheck layers nothing on operation close. The `fence.mbarrier_init`
@@ -4313,10 +4393,11 @@ impl OwnedSyncEffect {
                 outcome: None,
             } => Ok(SyncEffectPreview::Wait(
                 protocol
-                    .wait(
+                    .wait_lanes(
                         plan.barrier_id(),
                         plan.requested_phase(),
                         plan.warp_id(),
+                        plan.lanes(),
                         witness,
                     )?
                     .into(),

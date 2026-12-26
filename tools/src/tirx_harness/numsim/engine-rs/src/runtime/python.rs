@@ -95,6 +95,8 @@ impl RunResultBuilder {
             );
     }
 
+    /// Run one kernel. The Python error ends with the engine's facts, which
+    /// `api._execution_error` turns into the finding.
     pub fn run_phase<F>(
         &mut self,
         py: Python<'_>,
@@ -104,12 +106,13 @@ impl RunResultBuilder {
         run: F,
     ) -> PyResult<()>
     where
-        F: Ungil + FnOnce() -> Result<ExecutionStats, String>,
+        F: Ungil + FnOnce() -> Result<ExecutionStats, EngineError>,
     {
         profile_reset();
         let stats = py.detach(run).map_err(|error| {
             PyRuntimeError::new_err(format!(
-                "NumSim kernel phase {kernel_index} failed: {error}"
+                "NumSim kernel phase {kernel_index} failed: {}",
+                error.text_with_facts()
             ))
         })?;
         self.record_phase(kernel_index, name, topology, stats, profile_snapshot());
@@ -1727,11 +1730,12 @@ mod tests {
             assert_eq!(builder.phases[0].name, "phase");
 
             let error = builder
-                .run_phase(py, 4, "broken", topology, || Err("failure".to_string()))
+                .run_phase(py, 4, "broken", topology, || Err(EngineError::message("failure")))
                 .unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("NumSim kernel phase 4 failed: failure"));
+            let text = error.to_string();
+            let (message, facts) = text.split_once("\nnumsim-facts: ").unwrap();
+            assert!(message.ends_with("NumSim kernel phase 4 failed: failure"));
+            assert!(facts.contains(r#""kind":"engine_error""#));
         });
     }
 

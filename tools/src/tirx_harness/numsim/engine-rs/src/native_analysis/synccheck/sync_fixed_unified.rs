@@ -14,7 +14,7 @@ use crate::strict_cluster_barrier::StrictClusterBarrierSemanticState;
 use crate::strict_mbarrier::StrictMbarrierSemanticState;
 use crate::strict_named_barrier::StrictNamedBarrierSemanticState;
 use crate::{
-    setmaxnreg_default_register_count, ClusterBarrierId, DynamicOpId, NamedBarrierId,
+    setmaxnreg_default_register_count, ClusterBarrierId, DynamicOpId, LaneGroupSpan, NamedBarrierId,
     OwnedOperationEffect, PhysicalBarrierId, ResolvedSyncResourceKey,
     ResolvedSynchronizationEffect, ResolvedTransitionLog, ResolvedTransitionSummary,
     SetmaxnregAction, SetmaxnregResource, StrictClusterBarrierProtocol,
@@ -3985,6 +3985,17 @@ impl FixedSyncProgram {
         self.commands
             .get(command.get())
             .map(|command| &command.witness)
+    }
+
+    pub(crate) fn first_operation_in(&self, spans: &[LaneGroupSpan]) -> Option<DynamicOpId> {
+        if spans.is_empty() {
+            return None;
+        }
+        self.commands
+            .iter()
+            .map(|command| &command.witness)
+            .find(|operation| spans.iter().any(|span| span.contains(operation)))
+            .cloned()
     }
 
     pub fn first_operation(&self) -> Option<&DynamicOpId> {

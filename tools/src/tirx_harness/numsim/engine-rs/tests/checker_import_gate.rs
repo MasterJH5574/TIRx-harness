@@ -97,6 +97,11 @@ const ALLOWED_MODULE_PATHS: &[ModuleAllowance] = &[
         "checker-owned: src/native_analysis/synccheck/strict_mbarrier.rs",
         &[],
     ),
+    allow(
+        "sync_causality",
+        "checker-owned: src/native_analysis/sync_causality.rs",
+        &[],
+    ),
     // ---- residual allowlist (ratchets to empty) ----
     allow(
         "runtime",
@@ -137,6 +142,8 @@ const ALLOWED_MODULE_PATHS: &[ModuleAllowance] = &[
             "GlobalMemoryProgress",
             "GlobalMemoryProgressEpoch",
             "GlobalMemoryProgressSnapshot",
+            // The argument of the observer hook `lane_groups`.
+            "LaneGroupChange",
         ],
     ),
     allow(
@@ -256,6 +263,7 @@ const CHECKER_OWNED: &[&str] = &[
     "FixedSyncVerificationIncomplete",
     "FixedSyncVerificationResult",
     "GlobalScopeMismatchDiagnostic",
+    "LaneGroupSpan",
     "PhysicalRaceFinding",
     "PhysicalRaceKind",
     "PhysicalRaceWitness",

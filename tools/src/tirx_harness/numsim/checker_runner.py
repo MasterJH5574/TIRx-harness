@@ -18,7 +18,13 @@ import tvm_ffi
 from tvm_tirx import ir, tirx
 
 from .bindings import PreparedBindings, prepare_bindings
-from .errors import InvalidLaunchError, NumSimExecutionError, UnsupportedTIRxError
+from .errors import (
+    InvalidLaunchError,
+    NumSimError,
+    NumSimExecutionError,
+    UnsupportedTIRxError,
+    is_kernel_error,
+)
 from .host_abi import HostAbiContract, HostBindingSlot, build_host_abi
 from .transpiler.frontend import _extract_topology
 from .transpiler.source_map import (
@@ -29,6 +35,10 @@ from .transpiler.source_map import (
 )
 
 NativeChecker = Literal["synccheck", "racecheck"]
+_LANE_ORDER_MESSAGE = (
+    "a wait inside a branch is signalled by other lanes of the same warp; the kernel ran to "
+    "the end with both sides of the branch taking turns, but other orders were not checked"
+)
 
 
 @dataclass(frozen=True)
@@ -1040,7 +1050,10 @@ def transpile_native_checker_artifact(
     )
 
 
-def run_native_checker(
+_LANE_GROUP_SECONDS = 120.0
+
+
+def _run_native_checker(
     checker: NativeChecker,
     func: Any,
     *,
@@ -1159,6 +1172,165 @@ def run_native_checker(
         module=module,
         bindings=replace(bindings, prepared_bindings=None),
         payload=_attach_native_metadata_owned(payload, module, bindings),
+    )
+
+
+def _stuck(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The deadlock this execution ended in, when nothing else was found.
+
+    A deadlock among ``findings`` is one synccheck derived for another order of an
+    execution that finished; a second execution could not take it back.
+    """
+
+    error = payload.get("execution_error")
+    if not isinstance(error, dict) or error.get("kind") != "deadlock" or payload.get("findings"):
+        return None
+    return error
+
+
+def _has_lane_groups(checker: NativeChecker, source: Any) -> bool:
+    """Whether the split build of ``source`` differs from its normal one."""
+
+    from .transpiler.compile_cache import compile_module_cached
+
+    _spec, generated = compile_module_cached(source, analysis_capable=True, analysis_checker=checker)
+    return "control::run_lane_groups(" in generated
+
+
+def _lane_order_incomplete_payload(payload: dict[str, Any], first: dict[str, Any]) -> dict[str, Any]:
+    """The kernel ran to the end, but not every order of the two sides is proven."""
+
+    deadlock = _stuck(first) or {}
+    item = {
+        "kind": "lane_order_not_covered",
+        "status": "incomplete",
+        "message": _LANE_ORDER_MESSAGE,
+        # Derived with the order in which the two sides happened to run: not proven.
+        "unproven_findings": payload["findings"],
+        **{key: deadlock[key] for key in ("blocked_operations", "source_anchor") if key in deadlock},
+    }
+    payload = {
+        **payload,
+        "verdict": "incomplete",
+        "findings": [],
+        "incomplete": [*payload["incomplete"], item],
+    }
+    payload["coverage"] = {**(payload.get("coverage") or {}), "eligible_for_clean": False}
+    return payload
+
+
+def _is_kernel_error(payload: dict[str, Any]) -> bool:
+    """Whether a run that did not reach the end shows something the kernel did wrong."""
+
+    findings = [*payload["findings"], *((payload.get("sync") or {}).get("findings") or ())]
+    if any(finding.get("status", "error") == "error" for finding in findings):
+        return True
+    error = payload["execution_error"]
+    return is_kernel_error(error.get("kind"), error.get("error_type"))
+
+
+def _lane_group_payload(
+    checker: NativeChecker, func: Any, options: dict[str, Any]
+) -> dict[str, Any]:
+    """The payload of one run of the split build."""
+
+    from .transpiler.suspend_scaffold import lane_groups
+
+    with lane_groups():
+        return _run_native_checker(checker, func, **options).payload
+
+
+def _run_lane_groups(
+    checker: NativeChecker, first: NativeCheckerRun, func: Any, options: dict[str, Any]
+) -> NativeCheckerRun:
+    """Settle a deadlock that a wait inside a branch may only seem to cause.
+
+    The normal build runs a warp as one task, so such a wait also stops the lanes
+    outside the branch. A second build runs both sides in turns, in a process of
+    its own. Its result replaces ``first`` when it ran to the end or shows an error
+    of the kernel. When it got stuck too, the finding names its waits. However else
+    it ends, ``first`` stands, and ``lane_groups`` in the payload says why.
+    """
+
+    def keep(reason: str, **changes: Any) -> NativeCheckerRun:
+        return replace(first, payload={**first.payload, **changes, "lane_groups": reason})
+
+    from .apart import ApartError, run_apart
+    from .transpiler.suspend_scaffold import lane_groups
+
+    deadlock = _stuck(first.payload)
+    if first.module is None or deadlock is None:
+        return first
+    if (deadlock.get("stuck") or {}).get("proven"):
+        # In the order the simulator took, no lanes were held back that the split could
+        # let run. This saves a run; it does not say that the GPU cannot finish.
+        return first
+    try:
+        with lane_groups():
+            if not _has_lane_groups(checker, first.module.source):
+                return keep("no branch to split")
+    except NumSimError as error:
+        return keep(f"{type(error).__name__}: {error}")
+    try:
+        payload = run_apart(
+            f"{__name__}:_lane_group_payload",
+            checker,
+            func,
+            options,
+            seconds=_LANE_GROUP_SECONDS,
+        )
+    except ApartError as error:
+        return keep(f"the second run has no result: {error}")
+    error = payload["execution_error"]
+    if error is not None:
+        if error.get("kind") == "deadlock" and not payload["findings"]:
+            return keep("the second run ended in deadlock", execution_error=error)
+        if _is_kernel_error(payload):
+            return replace(first, payload=payload)
+        return keep(f"the second run ended in {error.get('kind')}")
+    if checker == "racecheck" and payload["verdict"] == "incomplete":
+        return keep("the second run is incomplete")
+    if checker == "synccheck" and payload["verdict"] != "clean":
+        # Synccheck may miss only the proof for the other orders of the two sides.
+        payload = _lane_order_incomplete_payload(payload, first.payload)
+    return replace(first, payload=payload)
+
+
+def run_native_checker(
+    checker: NativeChecker,
+    func: Any,
+    *,
+    inputs: dict[str, Any] | None,
+    coverage_bounds: Any | None = None,
+    resource_limits: Any | None = None,
+    subset: Any | None = None,
+    cache_dir: Any | None = None,
+    max_workers: int | Literal["auto"] = 8,
+    max_polls: int | None = None,
+    max_transitions: int | None = None,
+    native_loop_iteration_budget: int = 1_000_000,
+    native_loop_reschedule_quantum: int = 64,
+) -> NativeCheckerRun:
+    """Transpile and run one native checker.
+
+    A deadlock that lanes outside the waiting branch could resolve is run a second
+    time with the two sides of that branch in turns; there is no other fallback.
+    """
+
+    options = {
+        "inputs": inputs,
+        "coverage_bounds": coverage_bounds,
+        "resource_limits": resource_limits,
+        "subset": subset,
+        "cache_dir": cache_dir,
+        "max_workers": max_workers,
+        "max_polls": max_polls,
+        "max_transitions": max_transitions,
+        "native_loop_iteration_budget": native_loop_iteration_budget,
+        "native_loop_reschedule_quantum": native_loop_reschedule_quantum,
+    }
+    return _run_lane_groups(
+        checker, _run_native_checker(checker, func, **options), func, options
     )
 
 

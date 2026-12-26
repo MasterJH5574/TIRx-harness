@@ -140,7 +140,7 @@ def test_timing_and_observation_surfaces_declare_representative_fidelity():
 
 def test_registry_entries_have_complete_audit_metadata():
     for spec in native_frontend.registry_ops():
-        assert set(spec) == {"ir_name", "family", "support", "reason", "suspends"}
+        assert set(spec) == {"ir_name", "family", "support", "reason", "suspends", "per_thread"}
         assert isinstance(spec["suspends"], bool)
         assert spec["family"]
         if spec["support"] == "rejected":

@@ -489,7 +489,14 @@ pub struct SyncCausalityTracker {
     barriers: BTreeMap<PhysicalBarrierId, MbarrierCausalState>,
     completion_tokens: BTreeMap<MbarrierCompletionCausalTokenId, MbarrierCompletionCausalToken>,
     next_completion_token_id: u64,
+    /// Clock slots of warps that run as lane groups, by warp and group. While a
+    /// group runs, its slot stands in `warp_slots` for the warp, so two groups are
+    /// ordered only by what they synchronize on.
+    lane_group_slots: BTreeMap<(usize, u64), usize>,
 }
+
+/// The group of a warp that is not split; groups `2 * g` and `2 * g + 1` split `g`.
+pub(crate) const WHOLE_WARP_GROUP: u64 = 1;
 
 impl SyncCausalityTracker {
     pub fn new(warp_count: usize) -> Self {
@@ -500,7 +507,70 @@ impl SyncCausalityTracker {
             barriers: BTreeMap::new(),
             completion_tokens: BTreeMap::new(),
             next_completion_token_id: 0,
+            lane_group_slots: BTreeMap::new(),
         }
+    }
+
+    /// Split `group` of `warp_id`: both parts continue from its clock.
+    pub(crate) fn fork_lane_groups(
+        &mut self,
+        warp_id: usize,
+        group: u64,
+    ) -> Result<(), SyncCausalityError> {
+        self.ensure_warp(warp_id);
+        let slot = self.warp_slot(warp_id)?;
+        self.lane_group_slots.insert((warp_id, group), slot);
+        // A slot is used again by a later split of the same group: its earlier
+        // events were joined into the clock both parts now start from.
+        let parts = [2 * group, 2 * group + 1].map(|part| {
+            match self.lane_group_slots.get(&(warp_id, part)) {
+                Some(&slot) => slot,
+                None => {
+                    let slot = self.add_slot();
+                    self.lane_group_slots.insert((warp_id, part), slot);
+                    slot
+                }
+            }
+        });
+        let clock = self.warp_clocks[slot].clone();
+        for part in parts {
+            self.warp_clocks[part] = clock.clone();
+        }
+        Ok(())
+    }
+
+    /// Later events of `warp_id` belong to `group`.
+    pub(crate) fn select_lane_group(
+        &mut self,
+        warp_id: usize,
+        group: u64,
+    ) -> Result<(), SyncCausalityError> {
+        let slot = self.lane_group_slot(warp_id, group)?;
+        self.warp_slots.insert(warp_id, slot);
+        Ok(())
+    }
+
+    /// Continue `group` after everything both of its parts did.
+    pub(crate) fn join_lane_groups(
+        &mut self,
+        warp_id: usize,
+        group: u64,
+    ) -> Result<(), SyncCausalityError> {
+        let mut clock = self.warp_clocks[self.lane_group_slot(warp_id, 2 * group)?].clone();
+        clock.merge(&self.warp_clocks[self.lane_group_slot(warp_id, 2 * group + 1)?])?;
+        let slot = self.lane_group_slot(warp_id, group)?;
+        self.warp_clocks[slot] = clock;
+        self.select_lane_group(warp_id, group)
+    }
+
+    fn lane_group_slot(&self, warp_id: usize, group: u64) -> Result<usize, SyncCausalityError> {
+        self.lane_group_slots
+            .get(&(warp_id, group))
+            .copied()
+            .ok_or(SyncCausalityError::InvalidWarp {
+                warp_id,
+                warp_count: self.warp_count(),
+            })
     }
 
     pub const fn warp_count(&self) -> usize {
@@ -1123,6 +1193,11 @@ impl SyncCausalityTracker {
         if self.warp_slots.contains_key(&warp_id) {
             return;
         }
+        let slot = self.add_slot();
+        self.warp_slots.insert(warp_id, slot);
+    }
+
+    fn add_slot(&mut self) -> usize {
         let slot = self.warp_clocks.len();
         let warp_count = slot + 1;
         for clock in &mut self.warp_clocks {
@@ -1149,7 +1224,7 @@ impl SyncCausalityTracker {
             token.issuer_clock.ensure_warp_count(warp_count);
         }
         self.warp_clocks.push(SyncVectorClock::zero(warp_count));
-        self.warp_slots.insert(warp_id, slot);
+        slot
     }
 
     fn validate_init_happens_before(
@@ -1340,6 +1415,41 @@ mod tests {
     fn same_warp_program_order_publishes_mbarrier_init() {
         let mut tracker = SyncCausalityTracker::new(1);
         tracker.mbarrier_init(barrier_id(), 0, 0).unwrap();
+        tracker.mbarrier_arrive(barrier_id(), 0, 0).unwrap();
+    }
+
+    /// One lane group initializes, the other one arrives after it in time only.
+    #[test]
+    fn taking_turns_does_not_order_two_lane_groups() {
+        let mut tracker = SyncCausalityTracker::new(1);
+        tracker.fork_lane_groups(0, WHOLE_WARP_GROUP).unwrap();
+        tracker.select_lane_group(0, 2).unwrap();
+        tracker.mbarrier_init(barrier_id(), 0, 0).unwrap();
+        tracker.select_lane_group(0, 3).unwrap();
+        assert!(matches!(
+            tracker.mbarrier_arrive(barrier_id(), 0, 0),
+            Err(SyncCausalityError::InitNotHappensBeforeUse { .. })
+        ));
+        tracker.join_lane_groups(0, WHOLE_WARP_GROUP).unwrap();
+        tracker.mbarrier_arrive(barrier_id(), 0, 0).unwrap();
+    }
+
+    #[test]
+    fn nested_and_repeated_lane_groups_keep_what_ran_before_the_split() {
+        let mut tracker = SyncCausalityTracker::new(2);
+        for _ in 0..2 {
+            tracker.fork_lane_groups(0, WHOLE_WARP_GROUP).unwrap();
+            tracker.select_lane_group(0, 3).unwrap();
+            tracker.fork_lane_groups(0, 3).unwrap();
+            tracker.select_lane_group(0, 6).unwrap();
+            tracker.join_lane_groups(0, 3).unwrap();
+            tracker.join_lane_groups(0, WHOLE_WARP_GROUP).unwrap();
+        }
+        // Two warps, two groups of warp 0 and two parts of one of them.
+        assert_eq!(tracker.warp_count(), 6);
+        tracker.mbarrier_init(barrier_id(), 0, 0).unwrap();
+        tracker.fork_lane_groups(0, WHOLE_WARP_GROUP).unwrap();
+        tracker.select_lane_group(0, 2).unwrap();
         tracker.mbarrier_arrive(barrier_id(), 0, 0).unwrap();
     }
 

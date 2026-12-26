@@ -1,6 +1,9 @@
 //! Engine implementation of v2 control-flow and scheduling operations.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 
 use super::EngineError;
 use crate::abi::v2::transport::{engine, Address, ExecCtx, LaneMask, Shared, SiteId, R};
@@ -280,6 +283,101 @@ fn branch_context_entry(
         parent.with_active_mask(selected)
     };
     Ok(ExecCtx::from_inner(child))
+}
+
+/// Split a warp into two lane groups; the wrapped engines run one group each.
+/// `lanes` are the lanes of each group.
+#[inline(never)]
+pub fn fork_lane_groups(
+    warp: &mut super::Engine,
+    lanes: [LaneMask; 2],
+) -> Result<[super::Engine; 2], EngineError> {
+    engine(warp)
+        .fork_lane_groups(lanes.map(LaneMask::into_inner))
+        .map_err(Into::into)
+}
+
+/// The statements one lane group runs.
+///
+/// It is boxed: a group contains the splits of the later branches, and both groups
+/// of a split contain them, so without the box the size of a warp's future would
+/// double with every branch that can wait.
+pub type LaneGroup<'a, E> = Pin<Box<dyn Future<Output = Result<LaneMask, E>> + Send + 'a>>;
+
+pub fn lane_group<'a, E>(
+    statements: impl Future<Output = Result<LaneMask, E>> + Send + 'a,
+) -> LaneGroup<'a, E> {
+    Box::pin(statements)
+}
+
+/// What the lanes of both groups do after the split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneGroupsMeet {
+    /// Nothing: the kernel ends.
+    KernelEnd,
+    /// Run the named instruction, for which PTX needs all of them.
+    AllLanes(&'static str),
+    /// Run statements the split does not cover. PTX would not make them wait.
+    Simulation,
+}
+
+/// Run two lane groups of one warp in turns until both have ended.
+///
+/// PTX schedules the threads of a warp independently, so while one group waits
+/// the other one runs on. The warp is blocked only when both groups are; `meet`
+/// then says what a group that has ended waits for. Returns the lanes that are
+/// active at the ends of the groups.
+pub async fn run_lane_groups<E: From<EngineError>>(
+    warp: &mut super::Engine,
+    lanes: [LaneMask; 2],
+    meet: LaneGroupsMeet,
+    groups: [LaneGroup<'_, E>; 2],
+) -> Result<LaneMask, E> {
+    let warp = engine(warp);
+    let awaited = match meet {
+        LaneGroupsMeet::KernelEnd => crate::AwaitedOperation::LaneGroupKernelEnd,
+        LaneGroupsMeet::AllLanes(name) => crate::AwaitedOperation::LaneGroupAllLanes(name),
+        LaneGroupsMeet::Simulation => crate::AwaitedOperation::LaneGroupJoin,
+    };
+    let lanes = lanes.map(LaneMask::into_inner);
+    let mut groups = groups;
+    let mut ends = [None, None];
+    std::future::poll_fn(move |context| {
+        for (part, (group, end)) in groups.iter_mut().zip(&mut ends).enumerate() {
+            if end.is_some() {
+                continue;
+            }
+            warp.select_lane_group(part as u64)
+                .map_err(EngineError::from)?;
+            if let Poll::Ready(lanes) = group.as_mut().poll(context) {
+                *end = Some(lanes?.into_inner());
+            }
+        }
+        let ended = ends.map(|end| end.is_some());
+        for part in 0..2 {
+            let waits = ended[part] && !ended[1 - part] && !lanes[part].is_empty();
+            if waits || ended == [true; 2] {
+                warp.park_lane_group(part as u64, waits.then_some((lanes[part], awaited)));
+            }
+        }
+        match ends {
+            [Some(first), Some(second)] => Poll::Ready(Ok(LaneMask::from_inner(first.union(second)))),
+            _ => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// End the split after `run_lane_groups`; `lanes` are the lanes of each group.
+#[inline(never)]
+pub fn join_lane_groups(
+    warp: &mut super::Engine,
+    groups: [super::Engine; 2],
+    lanes: [LaneMask; 2],
+) -> Result<(), EngineError> {
+    engine(warp)
+        .join_lane_groups(groups, lanes.map(LaneMask::into_inner))
+        .map_err(Into::into)
 }
 
 /// Enter one dynamic native `for` body occurrence.  The body ordinal is a

@@ -11,19 +11,23 @@ use crate::analyze::util::{ffi_error, Json};
 use crate::registry::{self, OpRow};
 
 /// One registry row as the Python registry export spells it.
-fn row_json(ir_name: &str, row: &OpRow) -> Json {
+fn row_json(ir_name: &str, row: &OpRow, per_thread: bool) -> Json {
     json_object(vec![
         ("ir_name", Json::from(ir_name)),
         ("family", Json::from(row.family)),
         ("support", Json::from(row.support)),
         ("reason", Json::from(row.reason)),
         ("suspends", Json::Bool(row.suspends)),
+        ("per_thread", Json::Bool(per_thread)),
     ])
 }
 
 #[derive(Default)]
 pub struct Schema {
     pub registered_ops: HashMap<String, OpRow>,
+    /// Operations of the PTX table that each thread executes for itself. The others
+    /// are spelled with `.sync` or `.aligned`, or are CTA or cluster barriers.
+    pub ptx_per_thread: HashSet<String>,
     pub supported_cast_dtypes: HashSet<String>,
     pub supported_buffer_dtypes: HashSet<String>,
     pub supported_parameter_scalar_dtypes: HashSet<String>,
@@ -169,8 +173,13 @@ impl Schema {
                 )));
             }
         }
+        let ptx_collectives: HashSet<_> = strings(map, "ptx_collectives")?.into_iter().collect();
         Ok(Schema {
             registered_ops,
+            ptx_per_thread: ptx_table_names
+                .into_iter()
+                .filter(|name| !ptx_collectives.contains(name))
+                .collect(),
             supported_cast_dtypes: crate::dtypes::with_capability("cast"),
             supported_buffer_dtypes: crate::dtypes::with_capability("buffer"),
             supported_parameter_scalar_dtypes: crate::dtypes::with_capability("scalar"),
@@ -197,6 +206,15 @@ impl Schema {
         })
     }
 
+    /// Whether each thread executes this operation for itself, whatever the other
+    /// lanes of its warp do.
+    pub fn acts_per_thread(&self, name: &str) -> bool {
+        self.registered_ops.get(name).is_some_and(|row| {
+            row.support != "rejected"
+                && row.per_thread.unwrap_or_else(|| self.ptx_per_thread.contains(name))
+        })
+    }
+
     /// Registry rows in name order, the public helper policy, contextual
     /// paths and tile operation names.
     pub fn registry_json(&self) -> Json {
@@ -208,7 +226,7 @@ impl Schema {
                 Json::Array(
                     names
                         .iter()
-                        .map(|name| row_json(name, &self.registered_ops[*name]))
+                        .map(|name| row_json(name, &self.registered_ops[*name], self.acts_per_thread(name)))
                         .collect(),
                 ),
             ),
@@ -220,7 +238,7 @@ impl Schema {
                         .map(|(name, row)| {
                             json_object(vec![
                                 ("name", Json::from(*name)),
-                                ("op", row_json(row.ir_name, row)),
+                                ("op", row_json(row.ir_name, row, self.acts_per_thread(row.ir_name))),
                             ])
                         })
                         .collect(),

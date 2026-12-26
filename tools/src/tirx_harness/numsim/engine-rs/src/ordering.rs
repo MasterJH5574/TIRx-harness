@@ -192,6 +192,8 @@ struct ParkRecord {
 #[derive(Default)]
 pub(crate) struct ParkRegistry {
     parked: Mutex<BTreeMap<usize, ParkRecord>>,
+    /// Lane groups that wait for the other lanes of their warp, by warp and group.
+    lane_groups: Mutex<BTreeMap<(usize, u64), (crate::AwaitedOperation, crate::WaitingLanes)>>,
 }
 
 impl ParkRegistry {
@@ -210,6 +212,27 @@ impl ParkRegistry {
     }
 
     fn blocked_operations(&self) -> Vec<crate::BlockedOperation> {
+        let lane_groups = self
+            .lane_groups
+            .lock()
+            .expect("lane group registry mutex poisoned");
+        let lane_groups = lane_groups.iter().map(|(&(warp_id, group), &(awaited, lanes))| {
+            crate::BlockedOperation::new(
+                warp_id,
+                awaited,
+                crate::OccurrenceKey::new(
+                    group,
+                    "engine.lane_group",
+                    std::iter::empty::<i64>(),
+                    crate::ScopeInstance::Warp {
+                        global_warp_id: warp_id,
+                    },
+                ),
+                None,
+                crate::ParticipantState::counted([], 1, 0, None, None),
+            )
+            .with_lanes(Some(lanes))
+        });
         let parked = self.parked.lock().expect("park registry mutex poisoned");
         parked
             .iter()
@@ -242,6 +265,7 @@ impl ParkRegistry {
                 )
                 .with_operation(record.operation.clone())
             })
+            .chain(lane_groups)
             .collect()
     }
 }
@@ -440,6 +464,25 @@ impl OrderingHub {
             registry: &self.parks,
             warp_id,
         }
+    }
+
+    /// Record that a lane group has nothing to run until the other lanes of its
+    /// warp arrive, or with `None` that it runs again.
+    pub(crate) fn park_lane_group(
+        &self,
+        warp_id: usize,
+        group: u64,
+        wait: Option<(crate::AwaitedOperation, crate::WaitingLanes)>,
+    ) {
+        let mut groups = self
+            .parks
+            .lane_groups
+            .lock()
+            .expect("lane group registry mutex poisoned");
+        match wait {
+            Some(wait) => groups.insert((warp_id, group), wait),
+            None => groups.remove(&(warp_id, group)),
+        };
     }
 
     /// Warps parked outside every completion source, with the reason they

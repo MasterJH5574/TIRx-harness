@@ -164,6 +164,7 @@ where
         let verification = py.detach(|| {
             verify_fixed_sync_programs(
                 sync_state.transition_log(),
+                &sync_state.lane_group_spans(),
                 options.fixed_sync_search_limits,
                 max_workers,
             )
@@ -314,7 +315,8 @@ pub fn build_native_sync_check_phase_result(
                 }
                 FixedSyncVerificationIncomplete::ProgramBuild { .. }
                 | FixedSyncVerificationIncomplete::ProgramModel { .. }
-                | FixedSyncVerificationIncomplete::FirstFailureStop { .. } => None,
+                | FixedSyncVerificationIncomplete::FirstFailureStop { .. }
+                | FixedSyncVerificationIncomplete::LaneGroupOrder { .. } => None,
             })
     });
     let coverage_resource_limit = fixed_resource_limit
@@ -858,6 +860,10 @@ fn fixed_sync_verification_incomplete_to_py<'py>(
     value.set_item("kind", "analysis_incomplete")?;
     value.set_item("message", reason.to_string())?;
     match reason {
+        FixedSyncVerificationIncomplete::LaneGroupOrder { operation } => {
+            value.set_item("reason", "lane_group_order")?;
+            value.set_item("operation", dynamic_op_to_py(py, operation)?)?;
+        }
         FixedSyncVerificationIncomplete::ProgramBuild { source } => {
             value.set_item("reason", "fixed_sync_program_build")?;
             value.set_item("source", source.to_string())?;
@@ -1769,7 +1775,8 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
     error: &EngineError,
     result: &SyncCheckResult,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let Some((blocked_warps, blocked_operations, poll_count)) = engine_deadlock(error) else {
+    let Some((blocked_warps, blocked_operations, poll_count, unproven)) = engine_deadlock(error)
+    else {
         return engine_error_to_py(py, error);
     };
 
@@ -1792,6 +1799,13 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
         engine_error_to_py(py, error)?
     };
 
+    // Proven in the order the simulator took, see `stuck.rs`; another order may finish.
+    // Neither the verdict nor the kind of the finding uses it.
+    let stuck = PyDict::new(py);
+    stuck.set_item("proven", unproven.is_none())?;
+    stuck.set_item("reason", unproven)?;
+    value.set_item("stuck", stuck)?;
+
     let representative = blocked_operations
         .iter()
         .find_map(BlockedOperation::operation);
@@ -1811,6 +1825,7 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
         item.set_item("phase", blocked.phase)?;
         item.set_item("description", blocked.to_string())?;
         if let Some(lanes) = blocked.lanes() {
+            item.set_item("launched_lanes", lanes.launched().iter().collect::<Vec<_>>())?;
             item.set_item("waiting_lanes", lanes.waiting().iter().collect::<Vec<_>>())?;
             item.set_item(
                 "held_back_lanes",
@@ -1886,13 +1901,21 @@ pub(crate) fn engine_error_to_py_with_sync_evidence<'py>(
     Ok(value)
 }
 
-fn engine_deadlock(error: &EngineError) -> Option<(&[usize], &[BlockedOperation], usize)> {
+type DeadlockParts<'a> = (&'a [usize], &'a [BlockedOperation], usize, Option<&'a str>);
+
+fn engine_deadlock(error: &EngineError) -> Option<DeadlockParts<'_>> {
     match error.kind() {
         EngineErrorKind::Deadlock {
             blocked_warps,
             blocked_operations,
             poll_count,
-        } => Some((blocked_warps, blocked_operations, *poll_count)),
+            unproven,
+        } => Some((
+            blocked_warps,
+            blocked_operations,
+            *poll_count,
+            unproven.as_deref(),
+        )),
         EngineErrorKind::Context { source, .. } | EngineErrorKind::WarpFailed { source, .. } => {
             engine_deadlock(source)
         }

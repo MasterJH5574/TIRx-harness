@@ -373,11 +373,12 @@ fn physical_barrier_blocked_operation_preserves_exact_wait_identity() {
         WarpMask::from_bits(0b1),
         WarpMask::from_bits(0b11),
         WarpMask::from_bits(0xff),
+        WarpMask::from_bits(0xff),
     );
     let task = {
         let hub = Arc::clone(&hub);
         WarpTask::new(7, async move {
-            hub.wait_with_operation(physical_id(), 0, 7, Some(operation), Some(lanes))?
+            hub.wait_with_operation(physical_id(), 0, 7, WarpMask::FULL, Some(operation), Some(lanes))?
                 .await?;
             Ok(())
         })

@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use crate::{DynamicOpId, PhysicalBarrierId, MAX_MBARRIER_EXPECTED_ARRIVALS};
+use crate::{DynamicOpId, PhysicalBarrierId, WarpMask, MAX_MBARRIER_EXPECTED_ARRIVALS};
 
 type SharedWitness = Option<Arc<DynamicOpId>>;
 
@@ -105,6 +105,7 @@ impl StrictMbarrierCompletionToken {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StrictMbarrierWaiter {
     warp_id: usize,
+    lanes: WarpMask,
     generation: u64,
     requested_phase: u64,
     witness: SharedWitness,
@@ -113,6 +114,10 @@ pub struct StrictMbarrierWaiter {
 impl StrictMbarrierWaiter {
     pub const fn warp_id(&self) -> usize {
         self.warp_id
+    }
+
+    pub const fn lanes(&self) -> WarpMask {
+        self.lanes
     }
 
     pub const fn generation(&self) -> u64 {
@@ -716,7 +721,7 @@ struct StrictSlot {
     last_completed_generation: Option<u64>,
     lifecycle: StrictMbarrierLifecycle,
     phase: StrictPhase,
-    waiters: BTreeMap<(u64, usize), StrictMbarrierWaiter>,
+    waiters: BTreeMap<(u64, usize, WarpMask), StrictMbarrierWaiter>,
     buffered_transactions: BTreeMap<u64, BufferedTransactions>,
     /// Pending-arrival raises issued after the current phase completed; they
     /// belong to the next one.
@@ -1450,6 +1455,19 @@ impl StrictMbarrierProtocol {
         warp_id: usize,
         witness: Option<DynamicOpId>,
     ) -> Result<StrictMbarrierWaitOutcome, StrictMbarrierError> {
+        self.wait_lanes(barrier_id, requested_phase, warp_id, WarpMask::FULL, witness)
+    }
+
+    /// `wait` of some lanes. A lane waits once at a time, but lane groups of one
+    /// warp can wait for the same barrier together.
+    pub fn wait_lanes(
+        &self,
+        barrier_id: PhysicalBarrierId,
+        requested_phase: u64,
+        warp_id: usize,
+        lanes: WarpMask,
+        witness: Option<DynamicOpId>,
+    ) -> Result<StrictMbarrierWaitOutcome, StrictMbarrierError> {
         let witness = shared_witness(witness);
         if requested_phase > 1 {
             return Err(StrictMbarrierError::InvalidPhase {
@@ -1472,7 +1490,7 @@ impl StrictMbarrierProtocol {
         if let Some(waiter) = slot
             .waiters
             .values()
-            .find(|waiter| waiter.warp_id == warp_id)
+            .find(|waiter| waiter.warp_id == warp_id && !(waiter.lanes & lanes).is_empty())
         {
             return Err(StrictMbarrierError::DuplicateWaiter {
                 barrier_id,
@@ -1510,9 +1528,10 @@ impl StrictMbarrierProtocol {
             StrictMbarrierLifecycle::Uninitialized => unreachable!("stored slots are initialized"),
         };
         candidate.waiters.insert(
-            (generation, warp_id),
+            (generation, warp_id, lanes),
             StrictMbarrierWaiter {
                 warp_id,
+                lanes,
                 generation,
                 requested_phase,
                 witness,
@@ -1816,7 +1835,7 @@ impl StrictSlot {
         let ready_keys = self
             .waiters
             .iter()
-            .filter_map(|(&key @ (generation, _), waiter)| {
+            .filter_map(|(&key @ (generation, ..), waiter)| {
                 (generation == self.generation && waiter.requested_phase == self.current_phase)
                     .then_some(key)
             })
@@ -2665,6 +2684,26 @@ mod tests {
             })
         ));
         assert_eq!(protocol.snapshot(barrier_id()), before);
+    }
+
+    #[test]
+    fn two_lane_groups_of_one_warp_can_wait_together() {
+        let protocol = StrictMbarrierProtocol::new();
+        init(&protocol, 1);
+        for lane in [0, 1] {
+            let lanes = WarpMask::from_lanes([lane]).unwrap();
+            assert_eq!(
+                protocol
+                    .wait_lanes(barrier_id(), 0, 4, lanes, Some(witness(4, lane as u64 + 1)))
+                    .unwrap(),
+                StrictMbarrierWaitOutcome::Registered { generation: 0 }
+            );
+        }
+        let effect = protocol
+            .arrive(barrier_id(), 4, 1, Some(witness(4, 3)))
+            .unwrap();
+        assert_eq!(effect.ready_waiters().len(), 2);
+        assert!(protocol.snapshot(barrier_id()).waiting_warps().is_empty());
     }
 
     #[test]

@@ -56,6 +56,7 @@ mod strict_cluster_barrier;
 #[path = "native_analysis/synccheck/strict_mbarrier.rs"]
 mod strict_mbarrier;
 mod strict_named_barrier;
+mod stuck;
 #[path = "native_analysis/sync_causality.rs"]
 mod sync_causality;
 #[path = "native_analysis/synccheck/sync_check.rs"]
@@ -224,9 +225,9 @@ pub(crate) use sync_causality::{
     SyncVectorClock,
 };
 pub(crate) use sync_check::{
-    SyncCheckEffectKind, SyncCheckEffectOutcome, SyncCheckEffectRecord, SyncCheckFinding,
-    SyncCheckIncompleteReason, SyncCheckLaunchState, SyncCheckMode, SyncCheckProtocolError,
-    SyncCheckResult, SyncCheckStatus, SyncCheckWaitState,
+    LaneGroupSpan, SyncCheckEffectKind, SyncCheckEffectOutcome, SyncCheckEffectRecord,
+    SyncCheckFinding, SyncCheckIncompleteReason, SyncCheckLaunchState, SyncCheckMode,
+    SyncCheckProtocolError, SyncCheckResult, SyncCheckStatus, SyncCheckWaitState,
 };
 #[cfg(feature = "python")]
 pub(crate) use sync_check_python::build_native_sync_check_phase_result;

@@ -65,6 +65,7 @@ def tcgen05_mma_contract(
     # mode 0: one elected thread issues the MMA and commits (valid).
     # mode 1: every thread of warp 0 issues the same MMA (race on D).
     # mode 2: the load after the MMA passes a lane-varying taddr.
+    # mode 3: as mode 2, behind a wait of lane 1 for the commit of lane 0.
     # n_field overrides the descriptor's N >> 3 (1 keeps N=8).
     T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=128))
     warp = T.cuda.warp_in_warpgroup()
@@ -124,6 +125,8 @@ def tcgen05_mma_contract(
             0,
             T.ptx.pred(T.uint32(0)),
         )
+    if warp == 0 and lane == 1 and mode == 3:
+        T.cuda.mbarrier_wait(T.address_of(barrier[0]), 0)
     if warp == 0 and lane == 0:
         T.ptx.tcgen05.commit.cta_group__1.mbarrier__arrive__one.shared__cluster.b64(
             T.address_of(barrier[0])
@@ -132,8 +135,8 @@ def tcgen05_mma_contract(
         T.cuda.mbarrier_wait(T.address_of(barrier[0]), 0)
     T.cuda.cta_sync()
 
-    # In mode 2 odd lanes pass the next column.
-    column = T.cast(lane % 2, "uint32") * T.cast(mode == 2, "uint32")
+    # In modes 2 and 3 odd lanes pass the next column.
+    column = T.cast(lane % 2, "uint32") * T.cast(mode >= 2, "uint32")
     T.ptx["tcgen05.ld.sync.aligned.16x256b.x1.b32"](
         registers[0], registers[1], registers[2], registers[3], address[0] + column
     )
@@ -214,8 +217,11 @@ def test_mma_issued_by_every_thread_into_one_accumulator_is_a_finding(tmp_path, 
 
 
 @pytest.mark.parametrize("check", [synccheck, racecheck])
-def test_lane_varying_tcgen05_ld_address_is_a_finding(tmp_path, check):
-    report = check(tcgen05_mma_contract, inputs=_mma_inputs(2), cache_dir=tmp_path)
+@pytest.mark.parametrize("mode", [2, 3])
+def test_lane_varying_tcgen05_ld_address_is_a_finding(tmp_path, check, mode):
+    # In mode 3 a build that runs the warp as one task stops at the wait; the
+    # report still names the address, not a deadlock.
+    report = check(tcgen05_mma_contract, inputs=_mma_inputs(mode), cache_dir=tmp_path)
     assert "tcgen05.ld taddr differs across the warp" in _contract_error(report)
 
 

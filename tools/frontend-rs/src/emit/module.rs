@@ -1355,7 +1355,7 @@ const EXECUTE_TEMPLATE: &str = r#"fn __NUMSIM_EXECUTE_FUNCTION__(
     selection: LaunchSelection,
     max_workers: usize,
     execution_policy: ExecutionPolicy,
-) -> Result<ExecutionStats, String> {
+) -> Result<ExecutionStats, EngineError> {
     let topology = physical.topology();
     let execution_policy = execution_policy
         .with_setmaxnreg_calling_initial_count(__NUMSIM_SETMAXNREG_POLICY__);
@@ -1376,7 +1376,6 @@ const EXECUTE_TEMPLATE: &str = r#"fn __NUMSIM_EXECUTE_FUNCTION__(
             ))
         },
     )
-    .map_err(|error| error.text_with_facts())
 }"#;
 
 const RUN_PHASE_TEMPLATE: &str = r#"    if selected_phase.is_none() || selected_phase >= Some(__NUMSIM_INDEX___usize) {

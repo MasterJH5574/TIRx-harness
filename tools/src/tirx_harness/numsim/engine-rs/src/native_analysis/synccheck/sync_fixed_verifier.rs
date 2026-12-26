@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use crate::{
     explore_sync_states, DynamicOpId, FixedSyncDeadlock, FixedSyncProgram,
-    FixedSyncProgramBuildError, FixedSyncProgramError, FixedSyncTransition, ResolvedTransitionLog,
+    FixedSyncProgramBuildError, FixedSyncProgramError, FixedSyncTransition, LaneGroupSpan,
+    ResolvedTransitionLog,
     SyncStateFailure, SyncStateSearchLimits, SyncStateSearchOptions, SyncStateSearchTermination,
 };
 
@@ -162,6 +163,11 @@ pub enum FixedSyncVerificationIncomplete {
     FirstFailureStop {
         operation: Option<DynamicOpId>,
     },
+    /// The state search takes a warp's operations in one order, but this one
+    /// belongs to a warp that ran as lane groups in turns.
+    LaneGroupOrder {
+        operation: DynamicOpId,
+    },
 }
 
 impl fmt::Display for FixedSyncVerificationIncomplete {
@@ -191,6 +197,10 @@ impl fmt::Display for FixedSyncVerificationIncomplete {
                 formatter,
                 "fixed synchronization program stopped without retaining its first failure",
             ),
+            Self::LaneGroupOrder { operation } => write!(
+                formatter,
+                "only one order of {operation} and the other lanes of its warp was checked",
+            ),
         }
     }
 }
@@ -202,7 +212,8 @@ impl Error for FixedSyncVerificationIncomplete {
             Self::ProgramModel { source, .. } => Some(source),
             Self::StateLimit { .. }
             | Self::TransitionLimit { .. }
-            | Self::FirstFailureStop { .. } => None,
+            | Self::FirstFailureStop { .. }
+            | Self::LaneGroupOrder { .. } => None,
         }
     }
 }
@@ -239,6 +250,7 @@ impl FixedSyncVerificationResult {
 /// protocol state reconstructed from that execution.
 pub fn verify_fixed_sync_programs(
     transitions: &ResolvedTransitionLog,
+    lane_groups: &[LaneGroupSpan],
     limits: SyncStateSearchLimits,
     max_workers: usize,
 ) -> FixedSyncVerificationResult {
@@ -280,7 +292,13 @@ pub fn verify_fixed_sync_programs(
                     };
                 }
             }
-            None => state_search_projections.push(projection),
+            None => {
+                // The causal proof takes the groups' own clocks; the search does not.
+                if let Some(operation) = projection.first_operation_in(lane_groups) {
+                    incomplete.push(FixedSyncVerificationIncomplete::LaneGroupOrder { operation });
+                }
+                state_search_projections.push(projection);
+            }
         }
     }
     let causal_merged = Instant::now();

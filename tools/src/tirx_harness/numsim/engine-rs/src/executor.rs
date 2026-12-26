@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 
 use numsim_fp_env::set_round_to_nearest;
 
+use crate::stuck::StoppedLaunch;
 use crate::scheduling::{current_wake_priority, PriorityReadyQueue, ReadyOrder, WakePriority};
 use crate::worker_affinity::{
     WorkerAffinityGuard, WorkerAffinityPlan, WorkerAffinityPolicy, WorkerAffinityRelease,
@@ -119,7 +120,8 @@ macro_rules! error_types {
     ($($variant:ident => $name:literal,)+) => {
         /// Why an operation has no valid result. A reader that decides what an error
         /// proves about the kernel uses this type (`error_type` in a report), never the
-        /// text. A new variant needs a decision there: pith-rl's `ERROR_TYPES`.
+        /// text. A new variant needs a decision there: `_KERNEL_ERROR_TYPES` in
+        /// errors.py and pith-rl's `ERROR_TYPES`.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum ErrorType {
             $($variant,)+
@@ -732,17 +734,26 @@ impl Executor {
 
         let terminal = match control.stop_reason() {
             Some(RunStop::Error(error)) => Err(error),
-            Some(RunStop::Deadlock { blocked_operations }) => {
+            Some(RunStop::Deadlock {
+                blocked_operations,
+                pending,
+            }) => {
                 let mut blocked_warps = reports
                     .iter()
                     .flat_map(|report| report.pending_warps.iter().copied())
                     .collect::<Vec<_>>();
                 blocked_warps.extend(unclaimed_pending_warps.iter().copied());
                 blocked_warps.sort_unstable();
-                Err(EngineError::deadlock(
+                let launch = StoppedLaunch {
+                    some_warp_ended: blocked_warps.len() < stats.task_count,
+                    some_warp_missing: !unclaimed_pending_warps.is_empty(),
+                    pending,
+                };
+                Err(EngineError::stopped_launch(
                     blocked_warps,
                     blocked_operations,
                     stats.poll_count,
+                    launch,
                 ))
             }
             Some(RunStop::PollLimit { limit }) => {
@@ -831,6 +842,9 @@ pub(crate) enum EngineErrorKind {
         blocked_warps: Vec<usize>,
         blocked_operations: Vec<BlockedOperation>,
         poll_count: usize,
+        /// Why the launch may not be stuck on the GPU, or `None` when it
+        /// provably is; see `stuck`.
+        unproven: Option<String>,
     },
     PollLimitExceeded {
         limit: usize,
@@ -936,11 +950,41 @@ impl EngineError {
         blocked_operations: Vec<BlockedOperation>,
         poll_count: usize,
     ) -> Self {
+        Self::stopped_launch(
+            blocked_warps,
+            blocked_operations,
+            poll_count,
+            StoppedLaunch::default(),
+        )
+    }
+
+    pub(crate) fn stopped_launch(
+        blocked_warps: Vec<usize>,
+        mut blocked_operations: Vec<BlockedOperation>,
+        poll_count: usize,
+        launch: StoppedLaunch,
+    ) -> Self {
+        let unproven = crate::stuck::unproven_reason(&blocked_warps, &blocked_operations, launch);
+        // Lanes that have nothing left to run are not blocked.
+        blocked_operations.retain(|blocked| {
+            blocked.awaited_operation() != crate::AwaitedOperation::LaneGroupKernelEnd
+        });
         Self::from_kind(EngineErrorKind::Deadlock {
             blocked_warps,
             blocked_operations,
             poll_count,
+            unproven,
         })
+    }
+
+    /// Record that warps of the launch were not simulated: they could send what
+    /// the others wait for.
+    pub(crate) fn note_missing_warps(&mut self) {
+        if let EngineErrorKind::Deadlock { unproven, .. } = &mut self.0 {
+            unproven.get_or_insert_with(|| {
+                "not every warp of the launch was simulated".to_owned()
+            });
+        }
     }
 
     pub(crate) fn poll_limit_exceeded(limit: usize, pending_warps: Vec<usize>) -> Self {
@@ -1438,6 +1482,7 @@ impl fmt::Display for EngineError {
                 blocked_warps,
                 blocked_operations,
                 poll_count,
+                ..
             } => {
                 write!(
                     f,
@@ -1755,6 +1800,8 @@ impl Wake for WarpWaker {
 enum RunStop {
     Deadlock {
         blocked_operations: Vec<BlockedOperation>,
+        /// Asynchronous work that had not completed.
+        pending: Option<&'static str>,
     },
     PollLimit {
         limit: usize,
@@ -2035,6 +2082,10 @@ impl RunControl {
         if has_pending_worker && no_active_worker {
             state.stop = Some(RunStop::Deadlock {
                 blocked_operations: blocked_operations(&self.completion_sources),
+                pending: self
+                    .completion_sources
+                    .iter()
+                    .find_map(|source| source.pending_work()),
             });
             return true;
         }

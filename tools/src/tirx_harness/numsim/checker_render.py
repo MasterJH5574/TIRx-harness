@@ -266,12 +266,14 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
             participant = description.split("; ", 1)[1]
         lanes = tuple(item.get("waiting_lanes") or ())
         held_back = tuple(item.get("held_back_lanes") or ())
+        part_of_warp = bool(lanes) and lanes != tuple(item.get("launched_lanes") or ())
         key = (
             awaited,
             phase,
             participant,
             lanes,
             held_back,
+            part_of_warp,
             None if operation is None else _native_operation_identity(operation)[2:],
         )
         group = groups.setdefault(
@@ -283,6 +285,8 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
                 "participant": participant,
                 "lanes": lanes,
                 "held_back": held_back,
+                "part_of_warp": part_of_warp,
+                "lane_group": "engine.lane_group" in str(description),
                 "operation": operation,
             },
         )
@@ -300,12 +304,23 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
         if group["participant"]:
             suffix.append(str(group["participant"]))
         extra = f"; {'; '.join(suffix)}" if suffix else ""
-        lines.append(f"    Blocked warps {warps}: await {awaited}{extra}")
+        waiting = _native_int_ranges(list(group["lanes"]))
+        where = f"{warps}, lanes {waiting}" if group["part_of_warp"] else warps
+        if awaited == "simulation.join":
+            lines.append(
+                f"    Blocked warps {where}: held back by the simulation until the other lanes "
+                "of their warp arrive; on the GPU nothing here makes them wait"
+            )
+        elif group["lane_group"]:
+            lines.append(f"    Blocked warps {where}: await {awaited}, which needs all lanes")
+        else:
+            lines.append(f"    Blocked warps {where}: await {awaited}{extra}")
         if group["held_back"]:
             lines.append(
-                f"      In each warp lanes {_native_int_ranges(list(group['lanes']))} wait here. "
+                f"      In each warp lanes {waiting} wait here. "
                 f"The simulation holds back lanes {_native_int_ranges(list(group['held_back']))} "
-                "until this wait ends; on the GPU they can run on. The GPU can pass this wait "
+                "until this wait ends; on the GPU this wait does not stop them. "
+                "The GPU can pass this wait "
                 "only if every signal it still needs is sent, and none of them is sent only "
                 "after this wait has ended."
             )
@@ -316,6 +331,14 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
                     operation, label="Source", indent="      ", include_warp=False
                 )
             )
+    stuck = details.get("stuck")
+    if isinstance(stuck, dict):
+        lines.append(
+            "    In the order the simulation ran the threads, no thread can run on: each one has "
+            "ended or waits, and nothing is left that could end a wait."
+            if stuck.get("proven")
+            else f"    This does not prove that the GPU gets stuck: {stuck.get('reason')}."
+        )
     return lines
 
 

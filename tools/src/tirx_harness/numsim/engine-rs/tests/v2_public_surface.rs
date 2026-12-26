@@ -211,6 +211,31 @@ async fn execute_smoke(
     assert_eq!(child_quotient[0], 4);
     assert_eq!(child_quotient[4], 0);
 
+    let lanes = [
+        v2::LaneMask::from_bits(0x0f),
+        v2::LaneMask::from_bits(0xffff_fff0),
+    ];
+    let [mut first, mut second] = v2::control::fork_lane_groups(&mut warp, lanes)?;
+    let first_lanes = v2::control::lane_group(async {
+        v2::control::for_enter(&mut first, SiteId::new(12), 0)?;
+        v2::control::for_exit(&mut first, SiteId::new(12), 1, v2::LaneMask::EMPTY).await?;
+        Ok::<_, EngineError>(lanes[0])
+    });
+    let second_lanes = v2::control::lane_group(async {
+        v2::control::for_enter(&mut second, SiteId::new(13), 0)?;
+        v2::control::for_exit(&mut second, SiteId::new(13), 1, v2::LaneMask::EMPTY).await?;
+        Ok(lanes[1])
+    });
+    let ends = v2::control::run_lane_groups(
+        &mut warp,
+        lanes,
+        v2::control::LaneGroupsMeet::Simulation,
+        [first_lanes, second_lanes],
+    )
+    .await?;
+    assert_eq!(ends, v2::LaneMask::FULL);
+    v2::control::join_lane_groups(&mut warp, [first, second], lanes)?;
+
     v2::control::for_enter(&mut warp, SiteId::new(2), 0)?;
     v2::control::for_exit(&mut warp, SiteId::new(2), 1, v2::LaneMask::EMPTY).await?;
     observed.lock().unwrap().push(sum[0]);

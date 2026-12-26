@@ -589,6 +589,15 @@ pub(crate) enum AwaitedOperation {
     /// on any value the word has held that this actor could still be released
     /// by.
     DeclaredWordWait,
+    /// These lanes have run all statements of the kernel; other lanes of their
+    /// warp have not. The simulation ends a warp as a whole.
+    LaneGroupKernelEnd,
+    /// The next statement, named here, is one that all lanes of the warp run
+    /// together, and other lanes have not arrived.
+    LaneGroupAllLanes(&'static str),
+    /// The simulation lets the lanes run on only together with the other lanes of
+    /// their warp; the GPU has no such rule.
+    LaneGroupJoin,
 }
 
 impl fmt::Display for AwaitedOperation {
@@ -608,6 +617,9 @@ impl fmt::Display for AwaitedOperation {
             Self::AtomicLinearization => "atom.linearize",
             Self::SemanticProgress => "engine.semantic_progress",
             Self::DeclaredWordWait => "wait_until",
+            Self::LaneGroupKernelEnd => "simulation.kernel_end",
+            Self::LaneGroupAllLanes(name) => name,
+            Self::LaneGroupJoin => "simulation.join",
         })
     }
 }
@@ -634,16 +646,28 @@ pub struct BlockedOperation {
 pub struct WaitingLanes {
     waiting: WarpMask,
     held_back: WarpMask,
+    launched: WarpMask,
 }
 
 impl WaitingLanes {
     /// `all_waiting` holds every lane the instruction suspends, also those that
-    /// wait for another barrier; `launch` the lanes the warp was launched with.
-    pub(crate) const fn new(waiting: WarpMask, all_waiting: WarpMask, launch: WarpMask) -> Self {
+    /// wait for another barrier; `together` the lanes that run as one here, which
+    /// is a lane group or the whole warp; `launched` the lanes of the warp.
+    pub(crate) const fn new(
+        waiting: WarpMask,
+        all_waiting: WarpMask,
+        together: WarpMask,
+        launched: WarpMask,
+    ) -> Self {
         Self {
             waiting,
-            held_back: launch.difference(all_waiting),
+            held_back: together.difference(all_waiting),
+            launched,
         }
+    }
+
+    pub(crate) const fn launched(self) -> WarpMask {
+        self.launched
     }
 
     pub(crate) const fn waiting(self) -> WarpMask {
@@ -813,6 +837,11 @@ pub trait CompletionSource: Send + Sync {
     fn pump(&self) -> Result<CompletionProgress, SynchronizationError>;
 
     fn blocked_operations(&self) -> Vec<BlockedOperation>;
+
+    /// Asynchronous work of this source that has not completed, in words.
+    fn pending_work(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Reject launch exit while this source still owns deferred or incomplete work.
     fn validate_quiescent(&self) -> Result<(), SynchronizationError>;

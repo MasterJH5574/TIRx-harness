@@ -346,7 +346,7 @@ struct PhysicalBarrierEntry {
     conditional_completed_generation: Option<u64>,
     phase: CountedPhase,
     buffered_transactions: BTreeMap<u64, u64>,
-    waiters: BTreeMap<usize, PhysicalWaiter>,
+    waiters: BTreeMap<PhysicalWaiterKey, PhysicalWaiter>,
 }
 
 impl PhysicalBarrierEntry {
@@ -376,6 +376,30 @@ struct CountedPhase {
     /// ends rather than stored on the entry.
     pending_arrival_increments: u64,
     complete: bool,
+}
+
+/// The warp and the lanes of one wait: two lane groups of a warp may wait for
+/// one barrier at the same time.
+type PhysicalWaiterKey = (usize, WarpMask);
+
+fn waiting_warps(waiters: &BTreeMap<PhysicalWaiterKey, PhysicalWaiter>) -> Vec<usize> {
+    let mut warps = waiters.keys().map(|&(warp_id, _)| warp_id).collect::<Vec<_>>();
+    warps.dedup();
+    warps
+}
+
+/// The warps of the waiters in `before` that are gone in `after`.
+fn woken_warp_ids(
+    before: &BTreeSet<PhysicalWaiterKey>,
+    after: &BTreeMap<PhysicalWaiterKey, PhysicalWaiter>,
+) -> Box<[usize]> {
+    let mut warps = before
+        .iter()
+        .filter(|key| !after.contains_key(key))
+        .map(|&(warp_id, _)| warp_id)
+        .collect::<Vec<_>>();
+    warps.dedup();
+    warps.into_boxed_slice()
 }
 
 #[derive(Clone)]
@@ -921,7 +945,7 @@ impl PhysicalBarrierHub {
                 if !entry.waiters.is_empty() {
                     return Err(SynchronizationError::BarrierReinitializedWhileWaiting {
                         key,
-                        waiting_warps: entry.waiters.keys().copied().collect(),
+                        waiting_warps: waiting_warps(&entry.waiters),
                     });
                 }
                 if queued_completions != 0
@@ -1592,7 +1616,7 @@ impl PhysicalBarrierHub {
         requested_phase: u64,
         warp_id: usize,
     ) -> Result<PhysicalBarrierWait, SynchronizationError> {
-        self.wait_with_operation(id, requested_phase, warp_id, None, None)
+        self.wait_with_operation(id, requested_phase, warp_id, WarpMask::FULL, None, None)
     }
 
     pub(crate) fn wait_with_operation(
@@ -1600,6 +1624,7 @@ impl PhysicalBarrierHub {
         id: PhysicalBarrierId,
         requested_phase: u64,
         warp_id: usize,
+        wait_mask: WarpMask,
         operation: Option<DynamicOpId>,
         lanes: Option<WaitingLanes>,
     ) -> Result<PhysicalBarrierWait, SynchronizationError> {
@@ -1615,6 +1640,7 @@ impl PhysicalBarrierHub {
             id,
             requested_phase,
             warp_id,
+            wait_mask,
             operation,
             lanes,
             registered: false,
@@ -1899,12 +1925,7 @@ impl PhysicalBarrierHub {
                 .entries
                 .get(&action.barrier_id())
                 .expect("applied physical completion retains its barrier entry");
-            let waiting_after = entry.waiters.keys().copied().collect::<BTreeSet<_>>();
-            let woken_warp_ids = waiting_before
-                .difference(&waiting_after)
-                .copied()
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
+            let woken_warp_ids = woken_warp_ids(&waiting_before, &entry.waiters);
             let completed_generation = (entry.phase.complete
                 && (!was_complete || entry.generation != previous_generation))
                 .then_some(entry.generation);
@@ -1991,12 +2012,7 @@ impl PhysicalBarrierHub {
                     .entries
                     .remove(&action.barrier_id())
                     .expect("staged physical completion retains its barrier entry");
-                let waiting_after = entry.waiters.keys().copied().collect::<BTreeSet<_>>();
-                let woken_warp_ids = waiting_before
-                    .difference(&waiting_after)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
+                let woken_warp_ids = woken_warp_ids(&waiting_before, &entry.waiters);
                 let completed_generation = (entry.phase.complete
                     && (!was_complete || entry.generation != previous_generation))
                     .then_some(entry.generation);
@@ -2061,12 +2077,7 @@ impl PhysicalBarrierHub {
                     .entries
                     .get(&action.barrier_id())
                     .expect("applied physical completion retains its barrier entry");
-                let waiting_after = entry.waiters.keys().copied().collect::<BTreeSet<_>>();
-                let woken_warp_ids = waiting_before
-                    .difference(&waiting_after)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
+                let woken_warp_ids = woken_warp_ids(&waiting_before, &entry.waiters);
                 let completed_generation = (entry.phase.complete
                     && (!was_complete || entry.generation != previous_generation))
                     .then_some(entry.generation);
@@ -2354,7 +2365,7 @@ impl CompletionSource for PhysicalBarrierHub {
                 Some(entry.phase.expected_transactions),
                 Some(entry.phase.completed_transactions),
             );
-            for (&warp_id, waiter) in &entry.waiters {
+            for (&(warp_id, _), waiter) in &entry.waiters {
                 blocked.push(
                     BlockedOperation::new(
                         warp_id,
@@ -2412,7 +2423,7 @@ impl CompletionSource for PhysicalBarrierHub {
                             entry.phase.completed_transactions,
                             entry.phase.expected_transactions,
                             entry.buffered_transactions,
-                            entry.waiters.keys().copied().collect::<Vec<_>>()
+                            waiting_warps(&entry.waiters)
                         ),
                     ));
                     return;
@@ -2428,6 +2439,7 @@ pub struct PhysicalBarrierWait {
     id: PhysicalBarrierId,
     requested_phase: u64,
     warp_id: usize,
+    wait_mask: WarpMask,
     operation: Option<DynamicOpId>,
     lanes: Option<WaitingLanes>,
     registered: bool,
@@ -2449,12 +2461,12 @@ impl Future for PhysicalBarrierWait {
             }
         };
         if entry.completed_parity == this.requested_phase {
-            entry.waiters.remove(&this.warp_id);
+            entry.waiters.remove(&(this.warp_id, this.wait_mask));
             this.registered = false;
             this.finished = true;
             return Poll::Ready(Ok(entry.last_completed_generation));
         }
-        match entry.waiters.get_mut(&this.warp_id) {
+        match entry.waiters.get_mut(&(this.warp_id, this.wait_mask)) {
             Some(waiter) if this.registered => {
                 if waiter.requested_phase != this.requested_phase {
                     return Poll::Ready(Err(SynchronizationError::DuplicateWaiter {
@@ -2476,7 +2488,7 @@ impl Future for PhysicalBarrierWait {
             }
             None => {
                 entry.waiters.insert(
-                    this.warp_id,
+                    (this.warp_id, this.wait_mask),
                     PhysicalWaiter {
                         requested_phase: this.requested_phase,
                         operation: this.operation.clone(),
@@ -2498,7 +2510,7 @@ impl Drop for PhysicalBarrierWait {
         }
         let mut shards = self.hub.lock_shards([self.id]);
         if let Some(entry) = shards.entry_mut(self.id) {
-            entry.waiters.remove(&self.warp_id);
+            entry.waiters.remove(&(self.warp_id, self.wait_mask));
         }
     }
 }
@@ -2709,13 +2721,13 @@ fn complete_physical_if_ready(entry: &mut PhysicalBarrierEntry) -> Vec<Waker> {
     let ready = entry
         .waiters
         .iter()
-        .filter_map(|(&warp_id, waiter)| {
-            (waiter.requested_phase == completed_parity).then_some(warp_id)
+        .filter_map(|(&key, waiter)| {
+            (waiter.requested_phase == completed_parity).then_some(key)
         })
         .collect::<Vec<_>>();
     ready
         .into_iter()
-        .filter_map(|warp_id| entry.waiters.remove(&warp_id).map(|waiter| waiter.waker))
+        .filter_map(|key| entry.waiters.remove(&key).map(|waiter| waiter.waker))
         .collect()
 }
 
@@ -3250,6 +3262,7 @@ impl CompletionSource for NamedBarrierHub {
                     .with_lanes(Some(WaitingLanes::new(
                         waiting,
                         waiting,
+                        self.launch_mask(warp_id),
                         self.launch_mask(warp_id),
                     ))),
                 );

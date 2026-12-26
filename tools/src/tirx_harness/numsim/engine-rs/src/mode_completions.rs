@@ -388,6 +388,10 @@ impl<M: EngineMode> CompletionSource for ModeCompletionSource<M> {
         blocked
     }
 
+    fn pending_work(&self) -> Option<&'static str> {
+        self.deferred_payloads.pending_work()
+    }
+
     fn validate_quiescent(&self) -> Result<(), SynchronizationError> {
         self.deferred_payloads.validate_quiescent()?;
         self.async_groups.validate_quiescent()?;
