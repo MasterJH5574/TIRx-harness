@@ -190,6 +190,8 @@ pub fn resolve_legacy_memory_call(
 
 /// The engine function (below `v2::`) the `discard` lowering calls.
 pub const DISCARD: &str = "mem::discard";
+/// The engine function that checks a vector load's address as a whole.
+const CHECK_VECTOR_LOAD: &str = "mem::check_vector_ld";
 
 // ----------------------------------------------------------------------
 // Decoded table instructions.
@@ -1039,6 +1041,24 @@ impl<'a> Emitter<'a> {
                 self.emit_ldu_address_check(&pointer, itemsize * parts.vector_width);
                 space = "global".to_owned();
             }
+            let site = self.v2_site(Some(source_op_id));
+            let check = abi::warp_call(
+                CHECK_VECTOR_LOAD,
+                &site,
+                &[
+                    abi::address(
+                        v2_memory_space_rust(&space)?,
+                        &abi::cloned(&source_base),
+                        logical_buffer.as_deref(),
+                    ),
+                    format!("{}_usize", itemsize * parts.vector_width),
+                ],
+                None,
+                None,
+                false,
+                true,
+            );
+            self.emit_line(&format!("{check};"));
             let engine_rust_type = decoded_memory_register_type(self, &parts.ptx_type)?;
             let mut loaded_values = Vec::new();
             for index in 0..parts.vector_width {

@@ -19,8 +19,9 @@ use crate::runtime::{
     raw_atomic_cas_physical_ptr_warp, raw_atomic_half_vector_physical_ptr_warp,
     raw_atomic_scalar_physical_ptr_warp, raw_ldmatrix_b16_fragments, raw_ldmatrix_b8_fragments,
     raw_load_physical_ptr_warp, raw_load_physical_ptr_warp_atomic, raw_st_bulk_zero, raw_stmatrix,
-    raw_store_physical_ptr_warp, raw_store_vector_physical_ptr_warp, PointerSpace, PtxStateSpace,
-    RawAtomicOperation, StmatrixDescriptor,
+    raw_store_physical_ptr_warp, raw_store_vector_physical_ptr_warp,
+    validate_vector_load_alignment, PointerSpace, PtxStateSpace, RawAtomicOperation,
+    StmatrixDescriptor,
 };
 use crate::{
     EngineError, MemoryAccessClass, MemoryAccessSemantics, MemoryOrder, MemoryProxy, MemoryScope,
@@ -2638,6 +2639,34 @@ macro_rules! st_bulk_zero_variant {
             }
         }
     };
+}
+
+/// The whole-width alignment of a vector load, before the generated code loads
+/// its elements one by one.
+#[allow(private_bounds)]
+pub fn check_vector_ld<S, W>(
+    warp: &mut W,
+    context: ExecCtx,
+    site: SiteId,
+    address: Address<S>,
+    byte_width: usize,
+) -> Result<(), super::EngineError>
+where
+    S: SpaceVariant,
+    W: WarpHandle,
+{
+    let warp = engine(warp);
+    let context = context.into_inner();
+    let (pointer, logical_buffer) = address.into_parts();
+    let Err(error) = validate_vector_load_alignment(&pointer, context.active_mask(), byte_width)
+    else {
+        return Ok(());
+    };
+    let operation =
+        warp.begin_optional_operation(context, site.get(), OperationKind::Load, false)?;
+    Err(warp
+        .physical_access_error_context(error, operation.as_ref(), logical_buffer.as_deref())
+        .into())
 }
 
 /// Discard is a weak write of indeterminate bytes, not a cache-only no-op.

@@ -3042,6 +3042,24 @@ fn validate_physical_access(
     Ok(())
 }
 
+/// A vector load's address is a multiple of the whole width, which the loads
+/// of its elements do not check. An address that does not resolve for the
+/// whole width is left to them: they report it.
+pub(crate) fn validate_vector_load_alignment(
+    pointer: &PhysicalPtr,
+    mask: WarpMask,
+    byte_len: usize,
+) -> Result<(), EngineError> {
+    if pointer.plain_access_offsets(None, mask, byte_len, false).is_some() {
+        return Ok(());
+    }
+    let resolved = mask
+        .into_iter()
+        .filter(|lane| pointer.lane_physical_byte_offset(*lane, byte_len).is_ok())
+        .fold(0_u32, |bits, lane| bits | (1 << lane));
+    validate_physical_access(pointer, WarpMask::from_bits(resolved), byte_len, "load")
+}
+
 pub fn raw_load_physical_ptr_warp<T: RuntimeScalar>(
     physical: &PhysicalMemory,
     context: &WarpContext,
