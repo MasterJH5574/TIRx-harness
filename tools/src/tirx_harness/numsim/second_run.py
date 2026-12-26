@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import time
 
+from .apart import ApartError
+
 # The second run runs the part of the kernel after the deadlock too, so it takes many
 # times the first. Its limit is processor time, which other programs on the machine
 # change little. Measured 2026-12-26 on a kernel of 2,176 warps that stops after 4,128
@@ -15,8 +17,8 @@ _TIMES_FIRST_RUN = 100
 _LEAST_CPU_SECONDS = 1200.0
 
 # "<limit> <end>" in seconds, the end as time.time(): what the programs that call the
-# checkers with a time limit tell them.
-_CALLER_LIMITS = ("TIRX_GATE_LIMIT", "TIRX_COMMAND_LIMIT")
+# checkers with a time limit tell them, the last for a `timeout` in the command itself.
+_CALLER_LIMITS = ("TIRX_GATE_LIMIT", "TIRX_COMMAND_LIMIT", "TIRX_TIMEOUT_LIMIT")
 _SECONDS_KEPT = 60.0
 _SECONDS_WITHOUT_LIMIT = 1800.0
 
@@ -51,5 +53,15 @@ def _seconds_left() -> float:
 def text(outcome: str) -> str:
     """The sentence of a report about a second run that did not settle the deadlock."""
 
-    outcome = outcome.partition("\n")[0][:300].rstrip(". ")
     return f"The simulator ran the kernel again, with the lanes of a warp in turns; {outcome}."
+
+
+def without_result(error: ApartError) -> str:
+    """The same for a second run that gave no result, or that never started."""
+
+    if error.started:
+        return text(f"that run has no result: {error.reason}")
+    return (
+        "The simulator did not run the kernel again with the lanes of a warp in turns: "
+        f"{error.reason}."
+    )

@@ -8,7 +8,6 @@ from typing import Any
 
 from tirx_harness._report import Finding
 
-from . import second_run
 
 _DYNAMIC_SEQUENCE_TEXT = re.compile(r"(?<=/seq:)\d+")
 _NATIVE_PRESENTATION_FIELDS = frozenset(
@@ -342,7 +341,7 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
             else f"    This does not prove that the GPU gets stuck: {stuck.get('reason')}."
         )
     if details.get("second_run"):
-        lines.append(f"    {second_run.text(details['second_run'])}")
+        lines.append(f"    {details['second_run']}")
     return lines
 
 

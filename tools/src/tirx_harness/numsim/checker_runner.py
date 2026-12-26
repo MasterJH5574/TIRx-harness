@@ -1266,8 +1266,9 @@ def _run_lane_groups(
     def keep(reason: str, **changes: Any) -> NativeCheckerRun:
         return replace(first, payload={**first.payload, **changes, "lane_groups": reason})
 
-    def undecided(outcome: str) -> NativeCheckerRun:
-        return keep(outcome, execution_error={**deadlock, "second_run": outcome})
+    def undecided(outcome: str, said: str | None = None) -> NativeCheckerRun:
+        said = said or second_run.text(outcome)
+        return keep(outcome, execution_error={**deadlock, "second_run": said})
 
     from .apart import ApartError, run_apart
     from .transpiler.suspend_scaffold import lane_groups
@@ -1294,7 +1295,9 @@ def _run_lane_groups(
             **second_run.limits(cpu_seconds),
         )
     except ApartError as error:
-        return undecided(f"the second run has no result: {error}")
+        return undecided(
+            f"the second run has no result: {error}", second_run.without_result(error)
+        )
     error = payload["execution_error"]
     if error is not None:
         if error.get("kind") == "deadlock" and not payload["findings"]:

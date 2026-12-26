@@ -498,15 +498,15 @@ class Engine:
                 )
             except ApartError as failure:
                 # The second build only settles a deadlock when it runs to the end.
-                outcome = f"the second run has no result: {failure}"
-                raise _undecided(error, outcome) from error.__cause__
+                said = second_run.without_result(failure)
+                raise _undecided(error, said) from error.__cause__
             if isinstance(payload, NumSimExecutionError):
                 if is_kernel_error(payload.kind, payload.error_type):
                     raise payload from None
                 if payload.kind in _DEADLOCK_KINDS:
                     raise error from error.__cause__
                 outcome = f"the second run ended in {payload.kind or 'an error'}"
-                raise _undecided(error, outcome) from error.__cause__
+                raise _undecided(error, second_run.text(outcome)) from error.__cause__
             return _execution_result(before, payload)
 
     def run_synccheck_phase(
@@ -947,11 +947,11 @@ def _execution_error(
     )
 
 
-def _undecided(error: NumSimExecutionError, outcome: str) -> NumSimExecutionError:
-    """The deadlock ``error``, with what became of the second run, which did not settle it."""
+def _undecided(error: NumSimExecutionError, said: str) -> NumSimExecutionError:
+    """The deadlock ``error``, with the sentence on the second run, which did not settle it."""
 
-    error.args = (f"{error}\n{second_run.text(outcome)}",)
-    error.finding["details"]["second_run"] = outcome
+    error.args = (f"{error}\n{said}",)
+    error.finding["details"]["second_run"] = said
     return error
 
 

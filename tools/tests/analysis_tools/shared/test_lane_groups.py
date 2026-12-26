@@ -393,7 +393,7 @@ def test_a_second_run_without_a_result_leaves_the_first(checker, monkeypatch) ->
     assert "SIGABRT" in report.native_payload["lane_groups"]
     assert (
         "The simulator ran the kernel again, with the lanes of a warp in turns; "
-        "the second run has no result: it was ended by SIGABRT." in report.format()
+        "that run has no result: it was ended by SIGABRT." in report.format()
     )
 
 
@@ -419,31 +419,39 @@ def _no_time_left(monkeypatch) -> None:
 
 NO_RESULT = [
     pytest.param(
-        _endless_second_run, "it used more than 1 seconds of processor time", id="processor_time"
+        _endless_second_run,
+        "The simulator ran the kernel again, with the lanes of a warp in turns; "
+        "that run has no result: it reached its limit of processor time.",
+        id="processor_time",
     ),
-    pytest.param(_no_time_left, "there was no time left for it", id="caller"),
+    pytest.param(
+        _no_time_left,
+        "The simulator did not run the kernel again with the lanes of a warp in turns: "
+        "there was no time left for it.",
+        id="caller",
+    ),
 ]
 
 
-@pytest.mark.parametrize("limit, reason", NO_RESULT)
+@pytest.mark.parametrize("limit, said", NO_RESULT)
 @pytest.mark.parametrize("checker", [synccheck, racecheck])
 def test_a_second_run_at_its_limit_leaves_the_deadlock_and_says_so(
-    checker, limit, reason, monkeypatch
+    checker, limit, said, monkeypatch
 ) -> None:
     limit(monkeypatch)
     report = checker(_kernel(HANDOVER), _inputs())
     assert _kinds(report) == {"deadlock"}
-    assert f"the second run has no result: {reason}." in report.format()
+    assert said in report.format()
 
 
-@pytest.mark.parametrize("limit, reason", NO_RESULT)
-def test_the_simulator_says_why_its_second_run_has_no_result(limit, reason, monkeypatch) -> None:
+@pytest.mark.parametrize("limit, said", NO_RESULT)
+def test_the_simulator_says_why_its_second_run_has_no_result(limit, said, monkeypatch) -> None:
     limit(monkeypatch)
     with pytest.raises(NumSimExecutionError) as raised:
         Engine().run(transpile(_kernel(HANDOVER)), _inputs())
     assert raised.value.kind == "deadlock"
-    assert str(raised.value).endswith(f"the second run has no result: {reason}.")
-    assert raised.value.finding["details"]["second_run"].endswith(reason)
+    assert str(raised.value).endswith(said)
+    assert raised.value.finding["details"]["second_run"] == said
 
 
 def _recorded(monkeypatch, module, transpile_name: str, run_name: str) -> list[str]:

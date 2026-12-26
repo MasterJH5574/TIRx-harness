@@ -26,7 +26,16 @@ _cpu_seconds: float | None = None  # of run_apart, in the process it started
 
 
 class ApartError(Exception):
-    """The process ended without a result; the text says how."""
+    """The process ended without a result; the text says how.
+
+    ``reason`` is for a report: it has no limits and no text of an exception, which can
+    name files. ``started`` is false when ``function`` never ran.
+    """
+
+    def __init__(self, text: str, reason: str, *, started: bool = True) -> None:
+        super().__init__(text)
+        self.reason = reason
+        self.started = started
 
 
 def run_apart(
@@ -40,11 +49,15 @@ def run_apart(
     """
 
     if seconds <= 0:
-        raise ApartError("there was no time left for it")
+        raise ApartError(
+            "there was no time left for it", "there was no time left for it", started=False
+        )
     try:
         request = pickle.dumps((function, arguments, cpu_seconds))
     except Exception as error:
-        raise ApartError(f"the arguments cannot be sent: {_text(error)}") from error
+        raise ApartError(
+            f"the arguments cannot be sent: {_text(error)}", "it could not start", started=False
+        ) from error
     try:
         with tempfile.TemporaryDirectory(
             prefix="numsim-apart-", ignore_cleanup_errors=True
@@ -52,11 +65,13 @@ def run_apart(
             done, value = _run_in(Path(name), request, seconds, cpu_seconds)
     except OSError as error:
         # No temporary folder, a full disk, or no new process.
-        raise ApartError(f"it did not start: {_text(error)}") from error
+        raise ApartError(
+            f"it did not start: {_text(error)}", "it could not start", started=False
+        ) from error
     finally:
         position.ended()  # also when the process was stopped in a simulation
     if not done:
-        raise ApartError(value)
+        raise ApartError(value, "it ended with an error of the simulator")
     return value
 
 
@@ -78,15 +93,23 @@ def _run_in(
                 timeout=seconds,
             ).returncode
         except subprocess.TimeoutExpired:
-            raise ApartError(f"it took longer than {round(seconds, 1):g} seconds") from None
+            raise ApartError(
+                f"it took longer than {round(seconds, 1):g} seconds", "it reached its time limit"
+            ) from None
     if code == -signal.SIGXCPU and cpu_seconds is not None:
-        raise ApartError(f"it used more than {cpu_seconds:.0f} seconds of processor time")
+        raise ApartError(
+            f"it used more than {cpu_seconds:.0f} seconds of processor time",
+            "it reached its limit of processor time",
+        )
     if code < 0:
-        raise ApartError(f"it was ended by {_signal_name(-code)}")
+        reason = f"it was ended by {_signal_name(-code)}"
+        raise ApartError(reason, reason)
     try:
         return pickle.loads((folder / _RESULT).read_bytes())
     except Exception as error:
-        raise ApartError(f"it ended with code {code} and no result") from error
+        raise ApartError(
+            f"it ended with code {code} and no result", "it ended without a result"
+        ) from error
 
 
 def _signal_name(number: int) -> str:

@@ -7,6 +7,7 @@ import time
 import pytest
 
 from tirx_harness.numsim import second_run
+from tirx_harness.numsim.apart import ApartError
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +41,7 @@ def test_a_limit_nobody_can_read_is_none(told, monkeypatch) -> None:
     assert second_run.limits(1.0)["seconds"] == second_run._SECONDS_WITHOUT_LIMIT
 
 
-def test_a_long_reason_is_one_short_sentence() -> None:
-    text = second_run.text("the second run has no result: " + "x" * 1000 + "\nmore")
-    assert len(text) < 400 and "\n" not in text
+def test_a_run_that_never_started_is_not_said_to_have_run() -> None:
+    error = ApartError("it did not start: OSError: /tmp/x", "it could not start", started=False)
+    said = second_run.without_result(error)
+    assert said.startswith("The simulator did not run the kernel again") and "/tmp" not in said
