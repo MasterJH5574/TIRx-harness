@@ -1326,7 +1326,7 @@ fn read_runtime_bytes_into_impl(
     }
 }
 
-pub fn read_runtime_bytes_zero_filled_into(
+pub fn read_runtime_bytes_filled_into(
     physical: &PhysicalMemory,
     context: &WarpContext,
     buffer: &RuntimeBuffer,
@@ -1334,10 +1334,10 @@ pub fn read_runtime_bytes_zero_filled_into(
     byte_offset: usize,
     target: &mut [u8],
 ) -> Result<(), EngineError> {
-    read_runtime_bytes_zero_filled_into_impl(physical, context, buffer, lane, byte_offset, target)
+    read_runtime_bytes_filled_into_impl(physical, context, buffer, lane, byte_offset, target)
 }
 
-fn read_runtime_bytes_zero_filled_into_impl(
+fn read_runtime_bytes_filled_into_impl(
     physical: &PhysicalMemory,
     context: &WarpContext,
     buffer: &RuntimeBuffer,
@@ -1356,7 +1356,7 @@ fn read_runtime_bytes_zero_filled_into_impl(
                 "read through a non-readable DeclBuffer view on lane {lane}"
             )));
         }
-        return read_runtime_bytes_zero_filled_into_impl(
+        return read_runtime_bytes_filled_into_impl(
             physical,
             context,
             buffer,
@@ -1373,14 +1373,14 @@ fn read_runtime_bytes_zero_filled_into_impl(
     } = buffer
     else {
         return Err(EngineError::message(
-            "zero-filled padding reads require local shared memory",
+            "padding reads require local shared memory",
         ));
     };
     let allocation = allocations
         .get(context.global_cta_id())
         .ok_or_else(|| EngineError::message("shared-memory CTA allocation is missing"))?;
     let owner = CtaId::from_context(*context);
-    physical.shared().read_cta_bytes_zero_filled_into(
+    physical.shared().read_cta_bytes_filled_into(
         owner,
         allocation,
         *view_offset,
@@ -2692,7 +2692,7 @@ fn load_scalar_lane_impl<T: RuntimeScalar>(
     buffer: &RuntimeBuffer,
     index: i64,
     lane: usize,
-    zero_filled: bool,
+    filled: bool,
 ) -> Result<T, EngineError> {
     let index = usize::try_from(index).map_err(|_| {
         EngineError::out_of_bounds(
@@ -2703,8 +2703,8 @@ fn load_scalar_lane_impl<T: RuntimeScalar>(
     })?;
     let byte_offset = element_byte_offset(buffer, index, T::BYTE_LEN, lane)?;
     let mut bytes = [0_u8; MAX_RUNTIME_SCALAR_BYTES];
-    if zero_filled {
-        read_runtime_bytes_zero_filled_into(
+    if filled {
+        read_runtime_bytes_filled_into(
             physical,
             context,
             buffer,

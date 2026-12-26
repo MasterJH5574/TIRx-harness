@@ -1206,7 +1206,7 @@ def test_raw_fp4_align16_tma_padding_read_is_zero_filled_and_requires_review(tmp
         module, {"input_map": input_map, "output": np.full(1, 0xFF, dtype=np.uint8)}
     )
 
-    np.testing.assert_array_equal(result.outputs["output"], np.zeros(1, dtype=np.uint8))
+    np.testing.assert_array_equal(result.outputs["output"], np.full(1, 0x41, dtype=np.uint8))
     assert result.verdict == "review"
     assert {item["kind"] for item in result.diagnostics} == {"uninitialized_read"}
 

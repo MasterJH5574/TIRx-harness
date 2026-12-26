@@ -379,6 +379,11 @@ impl RuntimeBuffer {
     }
 }
 
+/// A virtual address of a GPU or its host has at most this many bits, so a
+/// wider one (a pointer nothing has written, for one) needs no binding to be
+/// known as invalid.
+const VIRTUAL_ADDRESS_BITS: u32 = 57;
+
 impl PhysicalPtr {
     pub fn buffer(&self) -> &RuntimeBuffer {
         &self.state.buffer
@@ -457,8 +462,15 @@ impl PhysicalPtr {
     }
 
     fn unresolved_address_error(&self, lane: usize) -> EngineError {
-        if self.state.byte_offsets[lane] == 0 {
+        let address = self.state.byte_offsets[lane] as u64;
+        if address == 0 {
             EngineError::out_of_bounds(ErrorType::NullAddress, "null pointer access").on_lane(lane)
+        } else if address >> VIRTUAL_ADDRESS_BITS != 0 {
+            EngineError::out_of_bounds(
+                ErrorType::OutsideMemory,
+                format!("no memory has the address {address:#x}"),
+            )
+            .on_lane(lane)
         } else {
             EngineError::analysis_incomplete("integer_address_without_binding")
         }

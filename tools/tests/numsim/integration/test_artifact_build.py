@@ -704,13 +704,15 @@ def test_shared_allocations_alias_and_are_isolated_per_cta(tmp_path):
     assert "runtime_buffer_shared(" in module.rust_source
 
 
-def test_shared_uninitialized_read_is_zero_filled_and_requires_review(tmp_path):
+def test_shared_uninitialized_read_is_filled_and_requires_review(tmp_path):
     module = numsim.transpile(shared_uninitialized_read, cache_dir=tmp_path)
     output = np.full(32, np.float32(7), dtype=np.float32)
 
     result = numsim.Engine().run(module, {"output": output})
 
-    np.testing.assert_array_equal(result.outputs["output"], np.zeros(32, dtype=np.float32))
+    np.testing.assert_array_equal(
+        result.outputs["output"].view(np.uint32), np.full(32, 0x41414141, dtype=np.uint32)
+    )
     assert result.verdict == "review"
     assert result.diagnostics
     assert {item["status"] for item in result.diagnostics} == {"review"}

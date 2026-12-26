@@ -1411,10 +1411,14 @@ fn uninitialized_read_review_to_py<'py>(
     }
     item.set_item("status", "review")?;
     item.set_item("kind", "uninitialized_read")?;
+    let used = match review.used() {
+        0 => "0".to_owned(),
+        byte => format!("{byte:#04x} for each such byte"),
+    };
     item.set_item(
         "message",
         format!(
-            "{} memory {}, which nothing has written; the simulator used 0",
+            "{} memory {}, which nothing has written; the simulator used {used}",
             physical.space(),
             review,
         ),

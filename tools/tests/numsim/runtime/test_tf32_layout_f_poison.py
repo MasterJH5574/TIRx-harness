@@ -201,7 +201,7 @@ def test_tf32_layout_f_unwritten_holes_are_zero_filled_and_require_review(tmp_pa
         },
     )
 
-    expected_holes = np.zeros_like(holes)
+    expected_holes = np.full_like(holes, 0x41414141)  # the unwritten column
     expected_holes[:, :8] = np.uint32(0x3F400000)
     np.testing.assert_array_equal(result.outputs["holes"], expected_holes)
     assert result.verdict == "review"

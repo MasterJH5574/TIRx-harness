@@ -614,7 +614,7 @@ impl SharedMemory {
             .peek_initialized_bytes_into(&allocation.raw, byte_offset, target)?)
     }
 
-    pub fn read_cta_bytes_zero_filled_into(
+    pub fn read_cta_bytes_filled_into(
         &self,
         requester: CtaId,
         allocation: &SharedAllocation,
@@ -638,7 +638,7 @@ impl SharedMemory {
             target.len(),
         )?;
         self.bytes
-            .read_bytes_zero_filled_into(&allocation.raw, absolute, target)?;
+            .read_bytes_filled_into(&allocation.raw, absolute, target)?;
         Ok(())
     }
 
@@ -1030,7 +1030,7 @@ impl WarpPrivateMemory {
     pub fn new(topology: LaunchTopology) -> Self {
         Self {
             topology,
-            bytes: GlobalMemory::new_owner_private(),
+            bytes: GlobalMemory::new_registers(),
             semantic_progress: Arc::new(WarpPrivateSemanticProgress::new(topology.warp_count())),
             owned: (0..topology.warp_count())
                 .map(|_| Mutex::new(Vec::new()))
@@ -2373,8 +2373,7 @@ impl TmemMemory {
     ) -> Result<([u8; TMEM_CELL_BYTES], [bool; TMEM_CELL_BYTES]), AddressSpaceError> {
         let cell = self.cell_view(view, lane, column)?;
         let mut bytes = [0_u8; TMEM_CELL_BYTES];
-        self.bytes
-            .read_bytes_zero_filled_into(&cell, 0, &mut bytes)?;
+        self.bytes.read_bytes_filled_into(&cell, 0, &mut bytes)?;
         let validity: [bool; TMEM_CELL_BYTES] = self
             .bytes
             .byte_validity(&cell, 0, TMEM_CELL_BYTES)?
@@ -2523,7 +2522,7 @@ macro_rules! impl_byte_view_io {
                 Ok(())
             }
 
-            pub fn read_bytes_zero_filled(
+            pub fn read_bytes_filled(
                 &self,
                 view: &$view,
                 byte_offset: usize,
@@ -2531,17 +2530,17 @@ macro_rules! impl_byte_view_io {
             ) -> Result<Vec<u8>, AddressSpaceError> {
                 Ok(self
                     .bytes
-                    .read_bytes_zero_filled(&view.raw, byte_offset, byte_len)?)
+                    .read_bytes_filled(&view.raw, byte_offset, byte_len)?)
             }
 
-            pub fn read_bytes_zero_filled_into(
+            pub fn read_bytes_filled_into(
                 &self,
                 view: &$view,
                 byte_offset: usize,
                 target: &mut [u8],
             ) -> Result<(), AddressSpaceError> {
                 self.bytes
-                    .read_bytes_zero_filled_into(&view.raw, byte_offset, target)?;
+                    .read_bytes_filled_into(&view.raw, byte_offset, target)?;
                 Ok(())
             }
 
@@ -3498,7 +3497,7 @@ mod tests {
     fn tmem_session_cells_match_the_single_cell_accesses() {
         for policy in [
             UninitializedReadPolicy::Error,
-            UninitializedReadPolicy::ReviewAndZero,
+            UninitializedReadPolicy::ReviewAndFill,
         ] {
             let owner = cta(0, 0);
             let written = |in_session: bool| {

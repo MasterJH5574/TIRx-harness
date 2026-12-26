@@ -153,10 +153,12 @@ def test_tmem_live_allocation_at_kernel_exit_is_rejected(tmp_path):
         numsim.Engine().run(module, {"output": np.zeros(1, dtype=np.uint32)})
 
 
-def test_tmem_uninitialized_reads_are_zero_filled_and_require_review(tmp_path):
+def test_tmem_uninitialized_reads_are_filled_and_require_review(tmp_path):
     module = numsim.transpile(tmem_uninitialized_read, cache_dir=tmp_path)
     result = numsim.Engine().run(module, {"output": np.full(32, np.uint32(0xFFFFFFFF))})
 
-    np.testing.assert_array_equal(result.outputs["output"], np.zeros(32, dtype=np.uint32))
+    np.testing.assert_array_equal(
+        result.outputs["output"], np.full(32, 0x41414141, dtype=np.uint32)
+    )
     assert result.verdict == "review"
     assert {item["kind"] for item in result.diagnostics} == {"uninitialized_read"}

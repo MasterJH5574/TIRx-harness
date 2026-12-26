@@ -3,7 +3,7 @@
 use crate::engine_mode::EngineMode;
 use crate::kernel_engine::WarpEngine;
 use crate::runtime::{
-    element_byte_offset, read_runtime_bytes, read_runtime_bytes_zero_filled_into,
+    element_byte_offset, read_runtime_bytes, read_runtime_bytes_filled_into,
     resolve_runtime_physical_access, resolve_shared_runtime_physical_access_to_cta,
     write_runtime_bytes, write_shared_runtime_bytes_to_cta, RuntimeBuffer,
 };
@@ -165,7 +165,7 @@ impl<M: EngineMode> WarpEngine<M> {
                     let offset = element_byte_offset(source, index, itemsize, lane)?;
                     if zero_fill {
                         let mut bytes = vec![0_u8; itemsize];
-                        read_runtime_bytes_zero_filled_into(
+                        read_runtime_bytes_filled_into(
                             physical, context, source, lane, offset, &mut bytes,
                         )?;
                         Ok(bytes)
