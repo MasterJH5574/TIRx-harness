@@ -250,11 +250,11 @@ DEADLOCKS = {
 def test_a_real_deadlock_stays_a_finding(checker, body, count) -> None:
     report = checker(_kernel(body, count), _inputs())
     assert _kinds(report) == {"deadlock"}
-    assert _stuck(report) == {"proven": True, "reason": None}
-    assert PROVEN_TEXT in report.format()
+    assert _stuck(report) == {"in_this_order": True, "reason": None}
+    assert IN_THIS_ORDER_TEXT in report.format()
 
 
-PROVEN_TEXT = (
+IN_THIS_ORDER_TEXT = (
     "In the order the simulation ran the threads, no thread can run on: each one has "
     "ended or waits, and nothing is left that could end a wait."
 )
@@ -280,14 +280,14 @@ NOT_MODELED = {
 
 @pytest.mark.parametrize("body", [pytest.param(v, id=k) for k, v in NOT_MODELED.items()])
 @pytest.mark.parametrize("checker", [synccheck, racecheck])
-def test_what_the_simulation_cannot_run_apart_is_not_proven_stuck(checker, body) -> None:
+def test_what_the_simulation_cannot_run_apart_is_not_called_stuck(checker, body) -> None:
     report = checker(_kernel(body), _inputs())
     assert _kinds(report) == {"deadlock"}
-    assert _stuck(report)["proven"] is False
+    assert _stuck(report)["in_this_order"] is False
     assert _stuck(report)["reason"]
     text = report.format()
     assert "This does not prove that the GPU gets stuck" in text
-    assert PROVEN_TEXT not in text
+    assert IN_THIS_ORDER_TEXT not in text
 
 
 @pytest.mark.parametrize("checker", [synccheck, racecheck])
@@ -299,7 +299,7 @@ def test_what_the_simulation_cannot_run_apart_is_not_proven_stuck(checker, body)
         pytest.param(1, 0, "inc.sync.aligned.u32(248)", id="inc"),
     ],
 )
-def test_a_warp_at_setmaxnreg_is_never_proven_stuck(
+def test_a_warp_at_setmaxnreg_is_never_called_stuck(
     checker, waiting_warp, signalling_thread, count
 ) -> None:
     """PTX: a thread waits there for its own warp only. The simulation waits for the
@@ -311,9 +311,9 @@ def test_a_warp_at_setmaxnreg_is_never_proven_stuck(
         + _branch(f"tid == {signalling_thread}", _arrive("a"))
     )
     report = checker(_kernel(body, block=128), _inputs())
-    assert _stuck(report)["proven"] is False
+    assert _stuck(report)["in_this_order"] is False
     assert "is in setmaxnreg" in _stuck(report)["reason"]
-    assert PROVEN_TEXT not in report.format()
+    assert IN_THIS_ORDER_TEXT not in report.format()
 
 
 def test_lanes_that_wait_for_another_barrier_are_not_called_free() -> None:
@@ -371,7 +371,7 @@ def test_any_number_of_waiting_branches_leaves_a_result(branches) -> None:
     report = racecheck(_kernel(_many(branches) + SIGNALLER), _inputs())
     if _kinds(report):
         assert _kinds(report) == {"deadlock"}
-        assert _stuck(report)["proven"] is False
+        assert _stuck(report)["in_this_order"] is False
     else:
         assert report.verdict == "clean"
 
@@ -387,7 +387,7 @@ def test_a_second_run_without_a_result_leaves_the_first(checker, monkeypatch) ->
     monkeypatch.setattr(apart, "run_apart", crash)
     report = checker(_kernel(HANDOVER), _inputs())
     assert _kinds(report) == {"deadlock"}
-    assert _stuck(report)["proven"] is False
+    assert _stuck(report)["in_this_order"] is False
     assert "SIGABRT" in report.native_payload["lane_groups"]
 
 

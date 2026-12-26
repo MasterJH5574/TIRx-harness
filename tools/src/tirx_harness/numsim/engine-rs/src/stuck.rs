@@ -1,18 +1,18 @@
-//! Whether a launch that stopped making progress is provably stuck.
+//! Whether a launch that stopped is stuck in the order in which the simulation ran it.
 //!
 //! The simulation can stop although the GPU would run on: it keeps lanes together
 //! that PTX lets run apart (PTX ISA, 3.2 Independent Thread Scheduling), and it
-//! does not model every way in which a wait can end. So "stuck" is proven only if
-//! nothing is left that could act. Every lane of every warp that has not ended
-//! either is in one of the few waits listed in [`unproven_reason`], whose end the
+//! does not model every way in which a wait can end. So a launch counts as stuck only
+//! if nothing is left that could act. Every lane of every warp that has not ended
+//! either is in one of the few waits listed in [`unsettled_reason`], whose end the
 //! simulation models exactly, or stands before an instruction that all lanes of its
 //! warp run together while one of them waits like that; no asynchronous work is
 //! pending, and the whole launch ran.
 //!
-//! The proof holds in the order in which the simulation ran the threads, not in
-//! every order. An mbarrier wait names only the parity of its phase, so a thread
-//! that comes late, after the phase has passed twice, waits in one order and passes
-//! in another. "Proven" therefore does not say that the GPU cannot finish.
+//! This holds only in the order in which the simulation ran the threads. An mbarrier
+//! wait names only the parity of its phase, so a thread that comes late, after the
+//! phase has passed twice, waits in one order and passes in another. The GPU may
+//! therefore finish a launch that is stuck here.
 
 use crate::{AwaitedOperation, BlockedOperation, WarpMask};
 
@@ -27,8 +27,8 @@ pub(crate) struct StoppedLaunch {
     pub(crate) pending: Option<&'static str>,
 }
 
-/// Why the launch is not provably stuck, or `None` if it is.
-pub(crate) fn unproven_reason(
+/// Why the launch may not be stuck in this order, or `None` if it is.
+pub(crate) fn unsettled_reason(
     blocked_warps: &[usize],
     blocked: &[BlockedOperation],
     launch: StoppedLaunch,
@@ -41,7 +41,7 @@ pub(crate) fn unproven_reason(
         let (mut accounted, mut launched) = (WarpMask::EMPTY, None);
         for wait in blocked.iter().filter(|wait| wait.warp_id == warp_id) {
             let awaited = wait.awaited_operation();
-            // Only waits listed here count as a proof; every other one is the last arm.
+            // Only waits listed here count as stuck; every other one is the last arm.
             let counts_threads = match awaited {
                 AwaitedOperation::PhysicalMbarrierTryWait | AwaitedOperation::LaneGroupKernelEnd => {
                     false
@@ -127,7 +127,7 @@ mod tests {
     fn reason(blocked: &[BlockedOperation], launch: StoppedLaunch) -> Option<String> {
         let mut warps = blocked.iter().map(|wait| wait.warp_id).collect::<Vec<_>>();
         warps.dedup();
-        unproven_reason(&warps, blocked, launch)
+        unsettled_reason(&warps, blocked, launch)
     }
 
     #[test]
@@ -156,39 +156,39 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_is_not_proven_stuck_while_something_could_act() {
+    fn a_launch_is_not_stuck_while_something_could_act() {
         use AwaitedOperation::*;
         let stuck = || wait(0, PhysicalMbarrierTryWait, Some(u32::MAX));
-        let proven = StoppedLaunch::default();
+        let whole = StoppedLaunch::default();
         let cases = [
-            (vec![], proven, ""),
-            (vec![wait(0, PhysicalMbarrierTryWait, Some(1))], proven, "a wait that is not theirs"),
+            (vec![], whole, ""),
+            (vec![wait(0, PhysicalMbarrierTryWait, Some(1))], whole, "a wait that is not theirs"),
             (
                 vec![
                     wait(0, PhysicalMbarrierTryWait, Some(1)),
                     wait(0, LaneGroupJoin, Some(!1)),
                 ],
-                proven,
+                whole,
                 "runs all lanes together",
             ),
-            (vec![wait(0, SemanticProgress, None)], proven, "engine.semantic_progress"),
-            (vec![wait(0, BulkWaitGroup, None)], proven, "wait_group"),
+            (vec![wait(0, SemanticProgress, None)], whole, "engine.semantic_progress"),
+            (vec![wait(0, BulkWaitGroup, None)], whole, "wait_group"),
             // PTX: a thread waits there only for its own warp, the simulation for four.
-            (vec![stuck(), wait(1, Setmaxnreg, None)], proven, "is in setmaxnreg, and"),
-            (vec![stuck(), wait(0, CollectivePublish, None)], proven, "collective.publish"),
+            (vec![stuck(), wait(1, Setmaxnreg, None)], whole, "is in setmaxnreg, and"),
+            (vec![stuck(), wait(0, CollectivePublish, None)], whole, "collective.publish"),
             (
                 vec![
                     wait(0, NamedBarrierSync, Some(1)),
                     wait(0, LaneGroupKernelEnd, Some(!1)),
                 ],
-                proven,
+                whole,
                 "ended threads",
             ),
             (
                 vec![wait(0, ClusterBarrierWait, None)],
                 StoppedLaunch {
                     some_warp_ended: true,
-                    ..proven
+                    ..whole
                 },
                 "ended threads",
             ),
@@ -196,7 +196,7 @@ mod tests {
                 vec![stuck()],
                 StoppedLaunch {
                     some_warp_missing: true,
-                    ..proven
+                    ..whole
                 },
                 "not every warp",
             ),
@@ -204,18 +204,18 @@ mod tests {
                 vec![stuck()],
                 StoppedLaunch {
                     pending: Some("a copy"),
-                    ..proven
+                    ..whole
                 },
                 "a copy has not completed",
             ),
         ];
         for (blocked, launch, expected) in cases {
             let reason = if blocked.is_empty() {
-                unproven_reason(&[0], &blocked, launch)
+                unsettled_reason(&[0], &blocked, launch)
             } else {
                 reason(&blocked, launch)
             };
-            let reason = reason.expect("not proven");
+            let reason = reason.expect("not stuck");
             assert!(reason.contains(expected), "{reason}");
         }
     }

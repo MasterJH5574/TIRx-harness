@@ -336,7 +336,7 @@ def _native_blocked_operation_lines(details: dict[str, Any]) -> list[str]:
         lines.append(
             "    In the order the simulation ran the threads, no thread can run on: each one has "
             "ended or waits, and nothing is left that could end a wait."
-            if stuck.get("proven")
+            if stuck.get("in_this_order")
             else f"    This does not prove that the GPU gets stuck: {stuck.get('reason')}."
         )
     return lines

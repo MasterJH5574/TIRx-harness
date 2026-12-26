@@ -842,9 +842,9 @@ pub(crate) enum EngineErrorKind {
         blocked_warps: Vec<usize>,
         blocked_operations: Vec<BlockedOperation>,
         poll_count: usize,
-        /// Why the launch may not be stuck on the GPU, or `None` when it
-        /// provably is; see `stuck`.
-        unproven: Option<String>,
+        /// Why the launch may not be stuck in the order in which the simulation
+        /// ran it, or `None` when it is; see `stuck`.
+        unsettled: Option<String>,
     },
     PollLimitExceeded {
         limit: usize,
@@ -964,7 +964,7 @@ impl EngineError {
         poll_count: usize,
         launch: StoppedLaunch,
     ) -> Self {
-        let unproven = crate::stuck::unproven_reason(&blocked_warps, &blocked_operations, launch);
+        let unsettled = crate::stuck::unsettled_reason(&blocked_warps, &blocked_operations, launch);
         // Lanes that have nothing left to run are not blocked.
         blocked_operations.retain(|blocked| {
             blocked.awaited_operation() != crate::AwaitedOperation::LaneGroupKernelEnd
@@ -973,15 +973,15 @@ impl EngineError {
             blocked_warps,
             blocked_operations,
             poll_count,
-            unproven,
+            unsettled,
         })
     }
 
     /// Record that warps of the launch were not simulated: they could send what
     /// the others wait for.
     pub(crate) fn note_missing_warps(&mut self) {
-        if let EngineErrorKind::Deadlock { unproven, .. } = &mut self.0 {
-            unproven.get_or_insert_with(|| {
+        if let EngineErrorKind::Deadlock { unsettled, .. } = &mut self.0 {
+            unsettled.get_or_insert_with(|| {
                 "not every warp of the launch was simulated".to_owned()
             });
         }

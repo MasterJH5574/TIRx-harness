@@ -1261,7 +1261,7 @@ def _run_lane_groups(
     deadlock = _stuck(first.payload)
     if first.module is None or deadlock is None:
         return first
-    if (deadlock.get("stuck") or {}).get("proven"):
+    if (deadlock.get("stuck") or {}).get("in_this_order"):
         # In the order the simulator took, no lanes were held back that the split could
         # let run. This saves a run; it does not say that the GPU cannot finish.
         return first
