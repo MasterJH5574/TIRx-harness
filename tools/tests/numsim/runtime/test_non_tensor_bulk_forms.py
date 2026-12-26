@@ -685,14 +685,14 @@ def test_ignore_oob_copies_only_the_valid_middle(tmp_path, left: int, right: int
     np.testing.assert_array_equal(result.outputs["output"], expected)
 
 
-def test_ignore_oob_dead_bytes_are_zero_filled_and_require_review_if_read(tmp_path):
+def test_ignore_oob_dead_bytes_are_filled_and_require_review_if_read(tmp_path):
     module = numsim.transpile(bulk_g2s_ignore_oob_live_read, cache_dir=tmp_path)
     result = numsim.Engine().run(
         module,
         {"source": np.arange(16, dtype=np.uint8), "output": np.full(1, 0xFF, dtype=np.uint8)},
     )
 
-    np.testing.assert_array_equal(result.outputs["output"], np.zeros(1, dtype=np.uint8))
+    np.testing.assert_array_equal(result.outputs["output"], np.full(1, 0x41, dtype=np.uint8))
     assert result.verdict == "review"
     assert {item["kind"] for item in result.diagnostics} == {"uninitialized_read"}
 

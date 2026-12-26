@@ -138,8 +138,8 @@ pub(crate) struct ReadSource {
 
 /// One in-bounds read that observed at least one uninitialized byte.
 ///
-/// Numerical execution may materialize such bytes as zero and report this as
-/// a non-fatal review finding.  Direct memory users retain the fail-closed
+/// Numerical execution may fill such bytes (`UNWRITTEN_BYTE`) and report this
+/// as a non-fatal review finding.  Direct memory users retain the fail-closed
 /// behavior unless they explicitly select the reviewing policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct UninitializedReadReview {
@@ -148,6 +148,8 @@ pub struct UninitializedReadReview {
     byte_offset: usize,
     byte_len: usize,
     first_uninitialized_byte: usize,
+    /// What the read returned for that byte.
+    used: u8,
 }
 
 impl UninitializedReadReview {
@@ -170,6 +172,10 @@ impl UninitializedReadReview {
     pub const fn first_uninitialized_byte(self) -> usize {
         self.first_uninitialized_byte
     }
+
+    pub(crate) const fn used(self) -> u8 {
+        self.used
+    }
 }
 
 impl fmt::Display for UninitializedReadReview {
@@ -190,7 +196,7 @@ impl fmt::Display for UninitializedReadReview {
 pub(crate) enum UninitializedReadPolicy {
     #[default]
     Error,
-    ReviewAndZero,
+    ReviewAndFill,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -976,10 +982,10 @@ impl GlobalMemory {
         Self::default()
     }
 
-    /// Create numerical-execution memory that zero-fills in-bounds
-    /// uninitialized reads and records them for review.
+    /// Create numerical-execution memory that fills in-bounds uninitialized
+    /// reads and records them for review.
     pub fn new_reviewing_uninitialized_reads() -> Self {
-        Self::new().with_uninitialized_read_policy(UninitializedReadPolicy::ReviewAndZero)
+        Self::new().with_uninitialized_read_policy(UninitializedReadPolicy::ReviewAndFill)
     }
 
     /// Called at kernel boundaries, before any warp starts. Host input binding
@@ -1054,6 +1060,16 @@ impl GlobalMemory {
         }
     }
 
+    /// The thread-private variables of a kernel (`MemoryMode::Registers`).
+    pub(crate) fn new_registers() -> Self {
+        Self {
+            inner: Arc::new(MemoryState {
+                mode: MemoryMode::Registers,
+                ..MemoryState::default()
+            }),
+        }
+    }
+
     pub(crate) fn new_queued_owner_private() -> Self {
         Self {
             inner: Arc::new(MemoryState {
@@ -1099,10 +1115,15 @@ impl GlobalMemory {
         self.inner.uninitialized_read_policy
     }
 
+    /// What an unwritten byte of this memory reads as; `None`: as it is stored.
+    fn unwritten_byte(&self) -> Option<u8> {
+        self.inner.mode.unwritten_byte()
+    }
+
     fn records_uninitialized_read_reviews(&self) -> bool {
         matches!(
             self.inner.uninitialized_read_policy,
-            UninitializedReadPolicy::ReviewAndZero
+            UninitializedReadPolicy::ReviewAndFill
         )
     }
 
@@ -1456,10 +1477,11 @@ impl GlobalMemory {
                 .with_private(view.allocation, |data| {
                     if reviewing {
                         let mut bytes = vec![0_u8; byte_len];
-                        let review = copy_private_bytes_zero_filled(
+                        let review = copy_private_bytes_filled(
                             view.allocation,
                             data,
                             absolute,
+                            self.unwritten_byte(),
                             &mut bytes,
                         );
                         Ok((bytes, review))
@@ -1503,6 +1525,7 @@ impl GlobalMemory {
                     byte_offset: absolute,
                     byte_len,
                     first_uninitialized_byte: invalid_byte,
+                    used: self.unwritten_byte().unwrap_or(0),
                 };
                 if reviewing {
                     drop(_state);
@@ -1554,10 +1577,11 @@ impl GlobalMemory {
             let review = allocation
                 .with_private(view.allocation, |data| {
                     if reviewing {
-                        Ok(copy_private_bytes_zero_filled(
+                        Ok(copy_private_bytes_filled(
                             view.allocation,
                             data,
                             absolute,
+                            self.unwritten_byte(),
                             target,
                         ))
                     } else {
@@ -1600,6 +1624,7 @@ impl GlobalMemory {
                     byte_offset: absolute,
                     byte_len,
                     first_uninitialized_byte: invalid_byte,
+                    used: self.unwritten_byte().unwrap_or(0),
                 };
                 if reviewing {
                     drop(_state);
@@ -1653,10 +1678,11 @@ impl GlobalMemory {
                     let target_start = lane * target_stride;
                     let destination = &mut target[target_start..target_start + byte_len];
                     if reviewing {
-                        if let Some(review) = copy_private_bytes_zero_filled(
+                        if let Some(review) = copy_private_bytes_filled(
                             view.allocation,
                             data,
                             absolute,
+                            self.unwritten_byte(),
                             destination,
                         ) {
                             reviews.push(review);
@@ -1680,7 +1706,7 @@ impl GlobalMemory {
     /// resolved every start against this full allocation view.
     ///
     /// Initialized bytes are lent from the allocation. Uninitialized ones are an
-    /// error, or read as zero and recorded as a review, by the read policy; no
+    /// error, or filled and recorded as a review, by the read policy; no
     /// review is recorded when `sink` stops the read.
     #[inline]
     pub(crate) fn visit_owner_private_lanes(
@@ -1709,10 +1735,11 @@ impl GlobalMemory {
                         validate_private_initialized(view.allocation, data, absolute, byte_len)?;
                     }
                     let mut bytes = [0_u8; MAX_LANE_ACCESS_BYTES];
-                    reviews.extend(copy_private_bytes_zero_filled(
+                    reviews.extend(copy_private_bytes_filled(
                         view.allocation,
                         data,
                         absolute,
+                        self.unwritten_byte(),
                         &mut bytes[..byte_len],
                     ));
                     sink(lane, &bytes[..byte_len])
@@ -1957,12 +1984,12 @@ impl GlobalMemory {
         Ok(())
     }
 
-    /// Read a bounded region while materializing invalid bytes as zero.
+    /// Read a bounded region while filling its unwritten bytes.
     ///
     /// This is intentionally separate from `read_bytes`: generated code uses
     /// it only for operations whose hardware data movement traverses padded
     /// storage that is outside the live logical region.
-    pub fn read_bytes_zero_filled(
+    pub fn read_bytes_filled(
         &self,
         view: &BufferView,
         byte_offset: usize,
@@ -1975,22 +2002,12 @@ impl GlobalMemory {
         } else {
             ProfileKind::GmemRead
         });
+        let fill = self.unwritten_byte();
         if allocation.is_owner_private() {
             return allocation.with_private(view.allocation, |data| {
-                if private_range_fully_valid(data, absolute, byte_len) {
-                    return data.bytes[absolute..absolute + byte_len].to_vec();
-                }
-                data.bytes[absolute..absolute + byte_len]
-                    .iter()
-                    .enumerate()
-                    .map(|(relative, byte)| {
-                        if data.valid.get(absolute + relative) {
-                            *byte
-                        } else {
-                            0
-                        }
-                    })
-                    .collect()
+                let mut bytes = vec![0_u8; byte_len];
+                copy_private_bytes_filled(view.allocation, data, absolute, fill, &mut bytes);
+                bytes
             });
         }
         Ok(stable_snapshot(
@@ -2034,9 +2051,9 @@ impl GlobalMemory {
         .is_none())
     }
 
-    /// Read a bounded region into caller-owned storage, replacing invalid
-    /// bytes with zero without changing their initialization state.
-    pub fn read_bytes_zero_filled_into(
+    /// Read a bounded region into caller-owned storage, filling its unwritten
+    /// bytes without changing their initialization state.
+    pub fn read_bytes_filled_into(
         &self,
         view: &BufferView,
         byte_offset: usize,
@@ -2050,23 +2067,10 @@ impl GlobalMemory {
         } else {
             ProfileKind::GmemRead
         });
+        let fill = self.unwritten_byte();
         if allocation.is_owner_private() {
             return allocation.with_private(view.allocation, |data| {
-                if private_range_fully_valid(data, absolute, byte_len) {
-                    target.copy_from_slice(&data.bytes[absolute..absolute + byte_len]);
-                    return;
-                }
-                for (relative, (target, byte)) in target
-                    .iter_mut()
-                    .zip(&data.bytes[absolute..absolute + byte_len])
-                    .enumerate()
-                {
-                    *target = if data.valid.get(absolute + relative) {
-                        *byte
-                    } else {
-                        0
-                    };
-                }
+                copy_private_bytes_filled(view.allocation, data, absolute, fill, target);
             });
         }
         stable_snapshot_into(
@@ -2259,6 +2263,7 @@ impl GlobalMemory {
                 view_byte_offset: view.byte_offset,
                 view_byte_len: view.byte_len,
                 data,
+                unwritten_byte: self.unwritten_byte(),
                 reviewing,
                 reviews: Vec::new(),
             };
@@ -3162,6 +3167,36 @@ enum MemoryMode {
     Shared,
     OwnerPrivate,
     QueuedOwnerPrivate,
+    /// Owner-private, for variables that a kernel keeps in registers.
+    Registers,
+}
+
+/// What a byte that nothing has written reads as in shared and tensor memory.
+/// The hardware promises no value there: memory keeps what an earlier launch
+/// left, as measured on a B200. A fixed non-zero value keeps results repeatable
+/// and lets a kernel that counts on zero fail here (as FP32 or BF16 it is about
+/// 12, as an integer large).
+///
+/// Registers have no such value. A register that nothing sets has no contents
+/// of its own: the compiler chooses, zero in some kernels and something else in
+/// others, so no value would be right, and a non-zero one calls correct kernels
+/// wrong. It reads as zero, a predicate as false. All thread-private variables
+/// count as registers, arrays too: whether the compiler keeps an array in
+/// registers or in local memory is not known here.
+pub(crate) const UNWRITTEN_BYTE: u8 = 0x41;
+
+impl MemoryMode {
+    /// The fill of a read of unwritten bytes. `None` for registers: the bytes as
+    /// they are stored, which are zero or, if a load took them from unwritten
+    /// memory, that memory's (`mark_private_invalid`). Global memory is the
+    /// caller's, who fills it before the launch.
+    const fn unwritten_byte(self) -> Option<u8> {
+        match self {
+            Self::Shared => Some(0),
+            Self::OwnerPrivate | Self::QueuedOwnerPrivate => Some(UNWRITTEN_BYTE),
+            Self::Registers => None,
+        }
+    }
 }
 
 struct Allocation {
@@ -3177,7 +3212,8 @@ struct Allocation {
     /// `Arc` the stripes start from, so keeping it costs one pointer.
     ///
     /// `None` where the launch bytes are a host region rather than an owned
-    /// buffer; a caller that needs them must treat that as "unknown".
+    /// buffer, or nothing had written them; a caller that needs them must treat
+    /// that as "unknown".
     launch_bytes: Option<LaunchBytes>,
 }
 
@@ -3444,7 +3480,8 @@ impl OwnerPrivateSlot {
 /// thread at first access.
 enum InitialPrivateData {
     Data(OwnerPrivateData),
-    /// Zero bytes, all valid or all invalid. Materialized only when the owner
+    /// Zero bytes, all valid or all invalid (memory fills an invalid one when
+    /// it is read, so nothing is stored here). Materialized only when the owner
     /// first touches the allocation, so warps and CTAs that have not started
     /// (or never touch it) hold no backing.
     Filled { byte_len: usize, valid: bool },
@@ -3474,6 +3511,7 @@ pub(crate) struct OwnerPrivateReadSession<'a> {
     view_byte_offset: usize,
     view_byte_len: usize,
     data: &'a OwnerPrivateData,
+    unwritten_byte: Option<u8>,
     reviewing: bool,
     reviews: Vec<UninitializedReadReview>,
 }
@@ -3510,7 +3548,7 @@ impl OwnerPrivateReadSession<'_> {
     }
 
     /// Copy a range whose bounds are known; an uninitialized byte is an error,
-    /// or reads as zero with a review, by the read policy.
+    /// or is filled with a review, by the read policy.
     #[inline(always)]
     pub(crate) fn read_bytes_into_prevalidated(
         &mut self,
@@ -3521,10 +3559,11 @@ impl OwnerPrivateReadSession<'_> {
             self.validate_initialized_bytes_prevalidated(byte_offset, target.len())?;
         }
         let absolute = self.absolute_prevalidated(byte_offset, target.len());
-        self.reviews.extend(copy_private_bytes_zero_filled(
+        self.reviews.extend(copy_private_bytes_filled(
             self.allocation,
             self.data,
             absolute,
+            self.unwritten_byte,
             target,
         ));
         Ok(())
@@ -3560,7 +3599,7 @@ impl OwnerPrivateReadSession<'_> {
     }
 
     /// Copy one range under the review policy while retaining the scalar
-    /// zero-fill diagnostic contract.
+    /// fill and its diagnostic.
     #[inline(always)]
     pub(crate) fn read_reviewed_bytes_into_prevalidated(
         &mut self,
@@ -3569,11 +3608,13 @@ impl OwnerPrivateReadSession<'_> {
     ) {
         debug_assert!(self.reviewing);
         let absolute = self.absolute_prevalidated(byte_offset, target.len());
-        if let Some(review) =
-            copy_private_bytes_zero_filled(self.allocation, self.data, absolute, target)
-        {
-            self.reviews.push(review);
-        }
+        self.reviews.extend(copy_private_bytes_filled(
+            self.allocation,
+            self.data,
+            absolute,
+            self.unwritten_byte,
+            target,
+        ));
     }
 
     /// Decode one contiguous binary32 row whose byte range was validated by
@@ -3605,7 +3646,7 @@ impl OwnerPrivateReadSession<'_> {
     }
 
     /// Decode one contiguous binary32 row under the review policy while
-    /// retaining byte-precise zero filling and diagnostics.
+    /// retaining byte-precise filling and diagnostics.
     #[inline(always)]
     pub(crate) fn read_reviewed_f32s_into_prevalidated(
         &mut self,
@@ -4000,7 +4041,7 @@ impl Allocation {
                     read_only,
                 )))
             }
-            MemoryMode::OwnerPrivate | MemoryMode::QueuedOwnerPrivate => {
+            MemoryMode::OwnerPrivate | MemoryMode::QueuedOwnerPrivate | MemoryMode::Registers => {
                 debug_assert!(!read_only);
                 let invalid_byte_count = valid.iter().filter(|valid| !**valid).count();
                 AllocationBacking::OwnerPrivate(OwnerPrivateAllocationBacking::new(
@@ -4032,7 +4073,7 @@ impl Allocation {
                     bytes, read_only,
                 )))
             }
-            MemoryMode::OwnerPrivate | MemoryMode::QueuedOwnerPrivate => {
+            MemoryMode::OwnerPrivate | MemoryMode::QueuedOwnerPrivate | MemoryMode::Registers => {
                 debug_assert!(!read_only);
                 AllocationBacking::OwnerPrivate(OwnerPrivateAllocationBacking::new(
                     mode,
@@ -4054,8 +4095,8 @@ impl Allocation {
         }
     }
 
-    /// A zero-filled owner-private allocation whose backing is materialized
-    /// by its owner at first access (`InitialPrivateData::Filled`).
+    /// An all zero or all unwritten owner-private allocation whose backing is
+    /// materialized by its owner at first access (`InitialPrivateData::Filled`).
     fn new_owner_private_filled(mode: MemoryMode, byte_len: usize, valid: bool) -> Self {
         debug_assert_ne!(mode, MemoryMode::Shared);
         Self {
@@ -4066,7 +4107,7 @@ impl Allocation {
             )),
             write_through: false,
             observed_address: OnceLock::new(),
-            launch_bytes: Some(LaunchBytes::Zeroed),
+            launch_bytes: valid.then_some(LaunchBytes::Zeroed),
         }
     }
 
@@ -4209,7 +4250,7 @@ impl Allocation {
         Ok(operation(data))
     }
 
-    /// Run `operation` on a discarded zero-filled copy of a released backing.
+    /// Run `operation` on a discarded unwritten copy of a released backing.
     ///
     /// A backing is released only when its owning warp has finished, and
     /// nothing else can address a warp's LOCAL or REG bytes, so no later
@@ -4439,11 +4480,9 @@ impl SharedAllocationBacking {
                 if *valid == 0 {
                     first_invalid.get_or_insert(relative);
                 }
-                *target = if *valid != 0 || matches!(validity, SnapshotValidity::RequireInitialized)
-                {
-                    *source
-                } else {
-                    0
+                *target = match validity {
+                    SnapshotValidity::ZeroFill if *valid == 0 => 0,
+                    _ => *source,
                 };
             }
             return first_invalid;
@@ -4478,12 +4517,9 @@ impl SharedAllocationBacking {
                         if *valid == 0 {
                             first_invalid.get_or_insert(target_start + relative);
                         }
-                        *destination = if *valid != 0
-                            || matches!(validity, SnapshotValidity::RequireInitialized)
-                        {
-                            *source
-                        } else {
-                            0
+                        *destination = match validity {
+                            SnapshotValidity::ZeroFill if *valid == 0 => 0,
+                            _ => *source,
                         };
                     }
                 }
@@ -5144,10 +5180,11 @@ fn validate_private_initialized(
     })
 }
 
-fn copy_private_bytes_zero_filled(
+fn copy_private_bytes_filled(
     allocation_id: AllocationId,
     allocation: &OwnerPrivateData,
     absolute: usize,
+    fill: Option<u8>,
     target: &mut [u8],
 ) -> Option<UninitializedReadReview> {
     let source = &allocation.bytes[absolute..absolute + target.len()];
@@ -5161,7 +5198,10 @@ fn copy_private_bytes_zero_filled(
         if !valid {
             first_invalid.get_or_insert(relative);
         }
-        *destination = if valid { *source } else { 0 };
+        *destination = match fill {
+            Some(fill) if !valid => fill,
+            _ => *source,
+        };
     }
     first_invalid.map(|relative| UninitializedReadReview {
         source: None,
@@ -5169,6 +5209,7 @@ fn copy_private_bytes_zero_filled(
         byte_offset: absolute,
         byte_len: target.len(),
         first_uninitialized_byte: absolute + relative,
+        used: target[relative],
     })
 }
 
@@ -5201,6 +5242,9 @@ fn mark_private_invalid(allocation: &mut OwnerPrivateData, absolute: usize, byte
     allocation
         .valid
         .set_range(absolute, absolute + byte_len, false);
+    // The bytes come from unwritten memory: a register that loads them holds
+    // what the memory reads as.
+    allocation.bytes[absolute..absolute + byte_len].fill(UNWRITTEN_BYTE);
     allocation.invalid_byte_count = allocation
         .invalid_byte_count
         .checked_add(newly_invalid)
@@ -5545,6 +5589,7 @@ fn write_single_stripe_bytes(
 enum SnapshotValidity {
     Ignore,
     RequireInitialized,
+    /// Unwritten global memory: the caller, who owns it, wrote nothing there.
     ZeroFill,
 }
 
@@ -6139,6 +6184,24 @@ mod tests {
     }
 
     #[test]
+    fn registers_read_as_zero_or_as_the_unwritten_memory_they_were_loaded_from() {
+        let memory = GlobalMemory::new_registers()
+            .with_uninitialized_read_policy(UninitializedReadPolicy::ReviewAndFill);
+        let allocation = memory.allocate_uninitialized(8).unwrap();
+        let view = memory.full_view(allocation).unwrap();
+        assert_eq!(memory.read_bytes(&view, 0, 4).unwrap(), [0; 4]);
+        memory.write_bytes(&view, 4, &[7; 4]).unwrap();
+        memory.invalidate(&view, 5, 2).unwrap();
+        assert_eq!(memory.read_bytes(&view, 4, 4).unwrap(), [7, 0x41, 0x41, 7]);
+        let used: Vec<u8> = memory
+            .take_uninitialized_read_reviews()
+            .into_iter()
+            .map(UninitializedReadReview::used)
+            .collect();
+        assert_eq!(used, [0, 0x41]);
+    }
+
+    #[test]
     fn owner_private_write_session_keeps_invalid_byte_count_exact() {
         let memory = GlobalMemory::new_owner_private();
         let allocation = memory.allocate_uninitialized(4).unwrap();
@@ -6223,24 +6286,22 @@ mod tests {
 
         assert_eq!(memory.read_bytes(&view, 2, 4).unwrap(), [7, 8, 9, 10]);
         assert_eq!(
-            memory.read_bytes_zero_filled(&view, 2, 4).unwrap(),
+            memory.read_bytes_filled(&view, 2, 4).unwrap(),
             [7, 8, 9, 10]
         );
         let mut exact = [99_u8; 4];
-        memory
-            .read_bytes_zero_filled_into(&view, 2, &mut exact)
-            .unwrap();
+        memory.read_bytes_filled_into(&view, 2, &mut exact).unwrap();
         assert_eq!(exact, [7, 8, 9, 10]);
 
         assert_eq!(
-            memory.read_bytes_zero_filled(&view, 0, 8).unwrap(),
-            [0, 0, 7, 8, 9, 10, 0, 0]
+            memory.read_bytes_filled(&view, 0, 8).unwrap(),
+            [0x41, 0x41, 7, 8, 9, 10, 0x41, 0x41]
         );
-        let mut zero_filled = [99_u8; 8];
+        let mut filled = [99_u8; 8];
         memory
-            .read_bytes_zero_filled_into(&view, 0, &mut zero_filled)
+            .read_bytes_filled_into(&view, 0, &mut filled)
             .unwrap();
-        assert_eq!(zero_filled, [0, 0, 7, 8, 9, 10, 0, 0]);
+        assert_eq!(filled, [0x41, 0x41, 7, 8, 9, 10, 0x41, 0x41]);
         assert!(matches!(
             memory.read_bytes(&view, 1, 3),
             Err(MemoryError::InvalidRead {
@@ -6251,21 +6312,18 @@ mod tests {
     }
 
     #[test]
-    fn explicit_zero_filled_read_preserves_valid_bytes_and_does_not_initialize_padding() {
+    fn filled_read_of_global_memory_keeps_valid_bytes_and_does_not_initialize_padding() {
         let memory = GlobalMemory::new();
         let allocation = memory.allocate_uninitialized(4).unwrap();
         let view = memory.full_view(allocation).unwrap();
 
         memory.write_bytes(&view, 1, &[7, 8]).unwrap();
-        assert_eq!(
-            memory.read_bytes_zero_filled(&view, 0, 4).unwrap(),
-            [0, 7, 8, 0]
-        );
-        let mut zero_filled = [99_u8; 4];
+        assert_eq!(memory.read_bytes_filled(&view, 0, 4).unwrap(), [0, 7, 8, 0]);
+        let mut filled = [99_u8; 4];
         memory
-            .read_bytes_zero_filled_into(&view, 0, &mut zero_filled)
+            .read_bytes_filled_into(&view, 0, &mut filled)
             .unwrap();
-        assert_eq!(zero_filled, [0, 7, 8, 0]);
+        assert_eq!(filled, [0, 7, 8, 0]);
         let mut initialized = [0_u8; 2];
         memory.read_bytes_into(&view, 1, &mut initialized).unwrap();
         assert_eq!(initialized, [7, 8]);
@@ -6755,6 +6813,7 @@ mod tests {
             assert_eq!(memory.launch_word(zeroed, 4, 4), Some(0));
             assert_eq!(memory.launch_word(zeroed, 0, 8), Some(0));
             assert_eq!(memory.launch_word(zeroed, 4, 8), None);
+            assert_eq!(memory.launch_word(uninitialized, 0, 4), None);
 
             let view = memory.full_view(zeroed).unwrap();
             assert_eq!(memory.read_bytes(&view, 0, 8).unwrap(), [0; 8]);

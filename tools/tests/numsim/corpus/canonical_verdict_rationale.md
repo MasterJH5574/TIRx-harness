@@ -149,7 +149,7 @@ half of the resulting accumulator is never read.
 
 NumSim and both native checkers therefore observe 8,192 BF16 reads from the
 unwritten box. The independent one-token recurrence checks the complete final
-state, so the materialized zeros are not being used as the numerical oracle.
+state, so the fill values are not being used as the numerical oracle.
 `review` preserves the source-visible dead reads without misclassifying the
 intentional inherited MMA shape as a synchronization or memory-safety error.
 
@@ -188,7 +188,7 @@ warp partial sums at lines 836-843 of
 scratch at lines 844-853 before the scale/pack stores. NumSim reports 480
 `uninitialized_read` diagnostics from that shared reduction workspace while
 the independent FP32 RMSNorm and bit-level FP4 oracle matches both output
-buffers exactly. These are source-visible scratch reads whose zero materialized
+buffers exactly. These are source-visible scratch reads whose fill
 value is not accepted as numerical evidence, so the manifest records
 `review`, not `clean` or `error`.
 

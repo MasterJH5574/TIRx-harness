@@ -148,6 +148,8 @@ impl RuntimeScalar for bool {
         match bytes {
             [0] => Ok(false),
             [1] => Ok(true),
+            // Read from memory that nothing has written: not zero, so true.
+            [crate::memory::UNWRITTEN_BYTE] => Ok(true),
             [value] => Err(EngineError::message(format!(
                 "invalid physical bool byte {value}"
             ))),

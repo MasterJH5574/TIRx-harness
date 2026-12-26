@@ -573,7 +573,7 @@ def test_volatile_b128_load_preserves_uninitialized_review(tmp_path):
     module = numsim.transpile(raw_volatile_b128_uninitialized, cache_dir=tmp_path)
     assert "v2::mem::variant::Volatile" in module.rust_source
     result = numsim.Engine().run(module, {"output": np.full(4, 0xDEADBEEF, np.uint32)})
-    np.testing.assert_array_equal(result.outputs["output"], np.zeros(4, np.uint32))
+    np.testing.assert_array_equal(result.outputs["output"], np.full(4, 0x41414141, np.uint32))
     assert result.verdict == "review"
     assert {item["kind"] for item in result.diagnostics} == {"uninitialized_read"}
 
@@ -876,20 +876,20 @@ def test_raw_shared_load_behavior_does_not_depend_on_buffer_name(tmp_path):
     result = numsim.Engine().run(module, {"output": output})
 
     np.testing.assert_array_equal(
-        result.outputs["output"], np.array([17, *([0] * 31)], dtype=np.uint32)
+        result.outputs["output"], np.array([17, *([0x41414141] * 31)], dtype=np.uint32)
     )
     assert result.verdict == "review"
     assert {item["kind"] for item in result.diagnostics} == {"uninitialized_read"}
 
 
-def test_ordinary_raw_shared_load_zero_fills_uninitialized_bytes_for_review(tmp_path):
+def test_ordinary_raw_shared_load_fills_uninitialized_bytes_for_review(tmp_path):
     output = np.full(32, np.uint32(0xDEADBEEF), dtype=np.uint32)
 
     module = numsim.transpile(raw_shared_uninitialized_load, cache_dir=tmp_path)
     result = numsim.Engine().run(module, {"output": output})
 
     np.testing.assert_array_equal(
-        result.outputs["output"], np.array([17, *([0] * 31)], dtype=np.uint32)
+        result.outputs["output"], np.array([17, *([0x41414141] * 31)], dtype=np.uint32)
     )
     assert result.verdict == "review"
     assert {item["kind"] for item in result.diagnostics} == {"uninitialized_read"}
