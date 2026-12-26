@@ -15,6 +15,7 @@ from typing import Any, Literal
 import numpy as np
 from threadpoolctl import threadpool_limits
 
+from . import position
 from .abi import abi_metadata
 from .bindings import PreparedBindings, prepare_bindings
 from .cases import (
@@ -341,6 +342,7 @@ class CompiledModule:
         return self.artifact.library_path
 
     def load(self):
+        position.describe(self.spec)
         return self.artifact.load()
 
 
@@ -1077,6 +1079,7 @@ def transpile(
 
     if _analysis_checker not in {None, "synccheck", "racecheck"}:
         raise ValueError(f"unknown native analysis checker: {_analysis_checker!r}")
+    position.building()
     analysis_capable = _analysis_capable or _analysis_checker is not None
     frozen_source = normalize_transpile_source(
         tuple(func) if isinstance(func, (list, tuple)) else func

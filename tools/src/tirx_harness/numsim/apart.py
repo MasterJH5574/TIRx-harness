@@ -16,6 +16,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from . import position
+
 _REQUEST, _RESULT, _LOG = "request", "result", "log"
 
 
@@ -41,6 +43,8 @@ def run_apart(function: str, *arguments: Any, seconds: float) -> Any:
     except OSError as error:
         # No temporary folder, a full disk, or no new process.
         raise ApartError(f"it did not start: {_text(error)}") from error
+    finally:
+        position.ended()  # also when the process was stopped in a simulation
     if not done:
         raise ApartError(value)
     return value
