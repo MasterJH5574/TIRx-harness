@@ -1270,6 +1270,17 @@ impl GlobalMemory {
         .bytes)
     }
 
+    /// Positions, in allocation order, of the allocations no write has reached.
+    #[cfg(feature = "python")]
+    pub(crate) fn never_written_allocations(&self) -> Vec<usize> {
+        read_rwlock(&self.inner.allocations)
+            .values()
+            .enumerate()
+            .filter(|(_, allocation)| allocation.holds_launch_bytes_only())
+            .map(|(position, _)| position)
+            .collect()
+    }
+
     /// Read a word out of the bytes an allocation was launched with.
     ///
     /// This is deliberately not a view of current memory: it answers what the
@@ -4098,6 +4109,21 @@ impl Allocation {
             AllocationBacking::Shared(backing) => Some(&**backing),
             AllocationBacking::OwnerPrivate(_) => None,
         }
+    }
+
+    /// Whether every stripe still has its view of the launch bytes, which it
+    /// drops on its first write, also on one of equal bytes. False where that
+    /// says nothing: an empty, read-only, private or host-mapped allocation.
+    #[cfg(feature = "python")]
+    fn holds_launch_bytes_only(&self) -> bool {
+        self.shared().is_some_and(|shared| {
+            !shared.stripes.is_empty()
+                && shared.stripes.iter().all(|stripe| {
+                    stripe.data.as_ref().is_some_and(|data| {
+                        matches!(read_rwlock(data).bytes, StripeBytes::Initial { .. })
+                    })
+                })
+        })
     }
 
     fn is_owner_private(&self) -> bool {
