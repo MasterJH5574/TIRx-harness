@@ -1616,7 +1616,7 @@ impl<M: EngineMode> WarpEngine<M> {
         self.finish_optional_operation(&operation)
     }
 
-    fn physical_access_error_context(
+    pub(crate) fn physical_access_error_context(
         &self,
         error: EngineError,
         operation: Option<&OperationContext>,
