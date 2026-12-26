@@ -182,10 +182,12 @@ def reference(arguments):
     sb = (
         arguments["scale_b"]
         .view(ml_dtypes.float8_e8m0fnu)
-        .reshape(2, 2, 128, 4)[0, :, :16, 0]
-        .reshape(32)
+        .reshape(2, 2, 128, 4)[:, :, :16, 0]
+        .reshape(2, 32)
         .astype(np.float32)
     )
-    logical = (a * sa[:, :, None]) @ (b.reshape(32, 32) * sb[:, None]).T
+    # Each CTA scales the joint B with the copy that it holds itself.
+    scaled_b = b.reshape(1, 32, 32) * sb[:, :, None]
+    logical = (a * sa[:, :, None]) @ scaled_b.transpose(0, 2, 1)
     physical = np.concatenate((logical[:, :, :16], logical[:, :, 16:]), axis=1)
     return physical.reshape(2, 4, 32, 16)

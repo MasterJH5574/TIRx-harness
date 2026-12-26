@@ -2215,8 +2215,8 @@ fn named_barrier_error_kind(error: &StrictNamedBarrierError) -> &'static str {
     }
 }
 
-/// The operand and memory cells of an error, with the keys that
-/// `EngineError::text_with_facts` gives them.
+/// The operand of an error, with the key that
+/// `EngineError::text_with_facts` gives it.
 fn error_subject_to_py<'py>(
     py: Python<'py>,
     subject: &crate::executor::ErrorSubject,
@@ -2225,23 +2225,6 @@ fn error_subject_to_py<'py>(
     if let Some(operand) = &subject.operand {
         value.set_item("operand", operand.as_ref())?;
     }
-    if let Some(index) = subject.index {
-        value.set_item("index", index)?;
-    }
-    if subject.cells.is_empty() {
-        return Ok(value);
-    }
-    let cells = PyList::empty(py);
-    for cell in &subject.cells {
-        let item = PyDict::new(py);
-        item.set_item("cta_in_cluster", cell.cta_in_cluster)?;
-        item.set_item("lane", cell.lane)?;
-        item.set_item("column", cell.column)?;
-        item.set_item("byte", cell.byte)?;
-        item.set_item("value", cell.value)?;
-        cells.append(item)?;
-    }
-    value.set_item("cells", cells)?;
     Ok(value)
 }
 
