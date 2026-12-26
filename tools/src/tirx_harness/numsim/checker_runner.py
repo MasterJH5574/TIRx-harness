@@ -416,6 +416,21 @@ def _deferred_native_binding_identity(
     return future
 
 
+def _name_never_written_owned(payload: dict[str, Any], bindings: NativeBindingPreparation) -> None:
+    """Replace the engine's allocation indices by ``never_written_buffers``, the buffers no
+    thread wrote to. Only a run of the whole launch that reached its end can name any."""
+
+    indices = set(payload.pop("never_written_allocations", ()))
+    scope = payload.get("analysis_scope") or {}
+    whole = scope.get("selected_warp_count") == scope.get("total_warp_count")
+    prepared = bindings.prepared_bindings
+    if prepared is None or not whole or payload.get("execution_error") or payload.get("incomplete"):
+        return
+    names = [name for name, buffer in prepared.buffers.items() if buffer.allocation in indices]
+    if names:
+        payload["never_written_buffers"] = names
+
+
 def _attach_native_metadata_owned(
     payload: dict[str, Any], module: Any, bindings: NativeBindingPreparation
 ) -> dict[str, Any]:
@@ -1147,6 +1162,7 @@ def _run_native_checker(
         payload = getattr(result, "payload", None)
         if not isinstance(payload, dict):
             payload = result.to_dict()
+        _name_never_written_owned(payload, bindings)
         bindings = bindings.resolve_identity()
         return NativeCheckerRun(
             module=module,
@@ -1173,6 +1189,7 @@ def _run_native_checker(
     payload = getattr(result, "payload", None)
     if not isinstance(payload, dict):
         payload = result.to_dict()
+    _name_never_written_owned(payload, bindings)
     return NativeCheckerRun(
         module=module,
         bindings=replace(bindings, prepared_bindings=None),

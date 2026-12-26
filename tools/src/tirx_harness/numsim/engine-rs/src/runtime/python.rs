@@ -1430,6 +1430,20 @@ fn uninitialized_read_review_to_py<'py>(
     Ok(item)
 }
 
+/// Name the invocation's allocations that no write reached, by their index in
+/// its `allocations`: `extract_allocations` makes them first, in that order.
+/// Later positions are allocations of the generated module itself.
+pub(crate) fn annotate_analysis_never_written(
+    py: Python<'_>,
+    result: &Py<PyAny>,
+    memory: &GlobalMemory,
+) -> PyResult<()> {
+    result
+        .bind(py)
+        .cast::<PyDict>()?
+        .set_item("never_written_allocations", memory.never_written_allocations())
+}
+
 /// How many uninitialized-read reviews an analysis payload carries as
 /// advisories. Reviews are recorded per distinct access, so a kernel that
 /// reads an uninitialized register array in every thread made one advisory

@@ -516,6 +516,7 @@ where
             make_warp(warp, callback_physical.clone(), services)
         },
     )?;
+    crate::runtime::python::annotate_analysis_never_written(py, &result, review_physical.global())?;
     crate::runtime::python::annotate_analysis_uninitialized_read_reviews(
         py,
         result,
@@ -571,6 +572,7 @@ where
             make_warp(warp, callback_physical.clone(), services)
         },
     )?;
+    crate::runtime::python::annotate_analysis_never_written(py, &result, review_physical.global())?;
     crate::runtime::python::annotate_analysis_uninitialized_read_reviews(
         py,
         result,
