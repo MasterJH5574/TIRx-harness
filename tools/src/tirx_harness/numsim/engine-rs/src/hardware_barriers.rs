@@ -358,6 +358,12 @@ impl PhysicalBarrierEntry {
         self.expected_arrivals
             .saturating_add(self.phase.pending_arrival_increments)
     }
+
+    /// Phases completed since initialization. A completed phase stays the
+    /// current generation until something begins the next one.
+    fn completed_phases(&self) -> u64 {
+        self.generation + u64::from(self.phase.complete)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -2375,7 +2381,8 @@ impl CompletionSource for PhysicalBarrierHub {
                         participant_state.clone(),
                     )
                     .with_operation(waiter.operation.clone())
-                    .with_lanes(waiter.lanes),
+                    .with_lanes(waiter.lanes)
+                    .with_completed_phases(entry.completed_phases()),
                 );
             }
             }

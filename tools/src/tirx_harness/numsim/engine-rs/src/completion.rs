@@ -643,6 +643,7 @@ pub struct BlockedOperation {
     pub participant_state: ParticipantState,
     operation: Option<DynamicOpId>,
     lanes: Option<WaitingLanes>,
+    completed_phases: Option<u64>,
 }
 
 /// Which lanes of a warp one wait suspends.
@@ -706,6 +707,7 @@ impl BlockedOperation {
             participant_state,
             operation: None,
             lanes: None,
+            completed_phases: None,
         }
     }
 
@@ -744,6 +746,13 @@ impl BlockedOperation {
     pub(crate) const fn lanes(&self) -> Option<WaitingLanes> {
         self.lanes
     }
+
+    /// How many phases of the awaited `mbarrier` have completed since its
+    /// initialization. The arrival counts are those of one phase only.
+    pub(crate) const fn with_completed_phases(mut self, completed_phases: u64) -> Self {
+        self.completed_phases = Some(completed_phases);
+        self
+    }
 }
 
 impl fmt::Display for BlockedOperation {
@@ -757,7 +766,11 @@ impl fmt::Display for BlockedOperation {
         if let Some(phase) = self.phase {
             write!(f, " phase {phase}")?;
         }
-        write!(f, "; {}", self.participant_state)
+        write!(f, "; {}", self.participant_state)?;
+        if let Some(completed_phases) = self.completed_phases {
+            write!(f, ", completed_phases={completed_phases}")?;
+        }
+        Ok(())
     }
 }
 
