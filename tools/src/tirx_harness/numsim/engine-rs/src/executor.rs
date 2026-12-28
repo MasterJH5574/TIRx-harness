@@ -112,6 +112,10 @@ impl<T> NameOperand for Result<T, EngineError> {
     }
 }
 
+/// The operations that the report of one error lists at most, as in the checkers'
+/// reports (`sync_check_python.rs`).
+const MAX_RETAINED_ERROR_OPERATIONS: usize = 64;
+
 /// Stable display prefix retained when a compatibility caller has only the
 /// rendered error.
 pub const OUT_OF_BOUNDS_ERROR_PREFIX: &str = "out-of-bounds access: ";
@@ -1164,6 +1168,16 @@ impl EngineError {
         .filter(|error| error.kind() == crate::TmemAccessErrorKind::OutsideLiveAllocation)
     }
 
+    fn earlier_arrivals(&self) -> &[crate::ArrivalSite] {
+        match self.kind() {
+            EngineErrorKind::Synchronization(error)
+            | EngineErrorKind::CompletionFailed { source: error, .. } => error.earlier_arrivals(),
+            EngineErrorKind::Context { source, .. }
+            | EngineErrorKind::WarpFailed { source, .. } => source.earlier_arrivals(),
+            _ => &[],
+        }
+    }
+
     /// The lane of the innermost typed error.
     pub(crate) fn lane(&self) -> Option<u8> {
         match self.kind() {
@@ -1301,7 +1315,7 @@ impl EngineError {
         }
     }
 
-    /// The error's text and, on a last line of its own, its kind, operation and
+    /// The error's text and, on a last line of its own, its kind, operations and
     /// subject as JSON. An ordinary run ends in one Python exception, whose
     /// text would otherwise drop them; `api._execution_error` takes the line off.
     pub fn text_with_facts(&self) -> String {
@@ -1336,6 +1350,22 @@ impl EngineError {
                 id.per_warp_sequence(),
                 id.source_op_id().get(),
             ));
+        }
+        let arrivals = self.earlier_arrivals();
+        if !arrivals.is_empty() {
+            let kernel = operation.map_or(0, crate::DynamicOpId::kernel_index);
+            let related = arrivals
+                .iter()
+                .filter_map(|arrival| Some((arrival.warp_id, arrival.source_op_id?.get())))
+                .take(MAX_RETAINED_ERROR_OPERATIONS)
+                .map(|(warp, site)| {
+                    format!(
+                        "{{\"kernel_index\":{kernel},\"global_warp_id\":{warp},\"source_op_id\":{site}}}"
+                    )
+                })
+                .collect::<Vec<_>>();
+            facts.push(format!("\"related_operations\":[{}]", related.join(",")));
+            facts.push(format!("\"related_operation_count\":{}", arrivals.len()));
         }
         if let Some(subject) = self.subject() {
             let mut fields = Vec::new();

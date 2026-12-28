@@ -9,9 +9,9 @@ use std::task::{Context, Poll, Waker};
 
 use crate::completion_action_id::CompletionActionNamespace;
 use crate::{
-    BlockedOperation, CompletionProgress, CompletionSource, DynamicOpId, EngineError,
-    OccurrenceKey, ParticipantState, ScopeInstance, SynchronizationError, WaitingLanes, WarpMask,
-    WARP_SIZE,
+    ArrivalSite, BlockedOperation, CompletionProgress, CompletionSource, DynamicOpId, EngineError,
+    OccurrenceKey, ParticipantState, ScopeInstance, StaticOpId, SynchronizationError, WaitingLanes,
+    WarpMask, WARP_SIZE,
 };
 
 pub const MAX_MBARRIER_EXPECTED_ARRIVALS: u64 = (1 << 20) - 1;
@@ -371,6 +371,8 @@ struct CountedPhase {
     report: bool,
     arrival_count: u64,
     arrived_warps: BTreeSet<usize>,
+    /// Every arrival at an mbarrier, for the error about one too many.
+    arrivals: Vec<ArrivalSite>,
     expected_transactions: u64,
     completed_transactions: u64,
     /// Extra arrivals this generation must receive on top of
@@ -1115,7 +1117,7 @@ impl PhysicalBarrierHub {
         &self,
         arrivals: &[(PhysicalBarrierId, usize, u64, u64)],
     ) -> Result<Box<[PhysicalMbarrierArrivalOutcome]>, SynchronizationError> {
-        self.arrive_many_with_outcomes(arrivals, |_| Ok(()))
+        self.arrive_many_with_outcomes(arrivals, None, |_| Ok(()))
             .map_err(|error| match error {
                 PhysicalArrivalCommitError::Barrier(error) => error,
                 PhysicalArrivalCommitError::Publication(error) => {
@@ -1129,6 +1131,7 @@ impl PhysicalBarrierHub {
     pub(crate) fn arrive_many_with_outcomes(
         &self,
         arrivals: &[(PhysicalBarrierId, usize, u64, u64)],
+        source_op_id: Option<StaticOpId>,
         publish_before_wake: impl FnOnce(&[PhysicalMbarrierArrivalOutcome]) -> Result<(), EngineError>,
     ) -> Result<Box<[PhysicalMbarrierArrivalOutcome]>, PhysicalArrivalCommitError> {
         let _publication = self.lock_publication(arrivals.iter().map(|&(id, _, _, _)| id));
@@ -1168,7 +1171,10 @@ impl PhysicalBarrierHub {
                     candidates
                         .get_mut(&id)
                         .expect("batch candidate inserted above"),
-                    warp_id,
+                    ArrivalSite {
+                        warp_id,
+                        source_op_id,
+                    },
                     arrival_count,
                     expected_transactions,
                 )
@@ -1259,7 +1265,10 @@ impl PhysicalBarrierHub {
     ) -> Result<PhysicalMbarrierArrivalOutcome, SynchronizationError> {
         self.arrive_impl_with_outcome(
             id,
-            warp_id,
+            ArrivalSite {
+                warp_id,
+                source_op_id: None,
+            },
             arrival_count,
             expected_transactions,
             |_| Ok(()),
@@ -1275,24 +1284,24 @@ impl PhysicalBarrierHub {
     pub(crate) fn arrive_with_outcome(
         &self,
         id: PhysicalBarrierId,
-        warp_id: usize,
+        site: ArrivalSite,
         arrival_count: u64,
         publish_before_wake: impl FnOnce(&PhysicalMbarrierArrivalOutcome) -> Result<(), EngineError>,
     ) -> Result<PhysicalMbarrierArrivalOutcome, PhysicalArrivalCommitError> {
-        self.arrive_impl_with_outcome(id, warp_id, arrival_count, 0, publish_before_wake)
+        self.arrive_impl_with_outcome(id, site, arrival_count, 0, publish_before_wake)
     }
 
     pub(crate) fn arrive_expect_tx_with_outcome(
         &self,
         id: PhysicalBarrierId,
-        warp_id: usize,
+        site: ArrivalSite,
         arrival_count: u64,
         expected_transactions: u64,
         publish_before_wake: impl FnOnce(&PhysicalMbarrierArrivalOutcome) -> Result<(), EngineError>,
     ) -> Result<PhysicalMbarrierArrivalOutcome, PhysicalArrivalCommitError> {
         self.arrive_impl_with_outcome(
             id,
-            warp_id,
+            site,
             arrival_count,
             expected_transactions,
             publish_before_wake,
@@ -1302,7 +1311,7 @@ impl PhysicalBarrierHub {
     fn arrive_impl_with_outcome(
         &self,
         id: PhysicalBarrierId,
-        warp_id: usize,
+        site: ArrivalSite,
         arrival_count: u64,
         expected_transactions: u64,
         publish_before_wake: impl FnOnce(&PhysicalMbarrierArrivalOutcome) -> Result<(), EngineError>,
@@ -1313,7 +1322,7 @@ impl PhysicalBarrierHub {
             apply_physical_arrival(
                 shards.shard_mut(id),
                 id,
-                warp_id,
+                site,
                 arrival_count,
                 expected_transactions,
             )?
@@ -2117,7 +2126,7 @@ impl PhysicalBarrierHub {
 fn apply_physical_arrival(
     state: &mut PhysicalBarrierState,
     id: PhysicalBarrierId,
-    warp_id: usize,
+    site: ArrivalSite,
     arrival_count: u64,
     expected_transactions: u64,
 ) -> Result<(PhysicalMbarrierArrivalOutcome, Vec<Waker>), SynchronizationError> {
@@ -2130,7 +2139,7 @@ fn apply_physical_arrival(
     let (outcome, wakers) = apply_physical_arrival_entry(
         id,
         &mut candidate,
-        warp_id,
+        site,
         arrival_count,
         expected_transactions,
     )?;
@@ -2141,7 +2150,7 @@ fn apply_physical_arrival(
 fn apply_physical_arrival_entry(
     id: PhysicalBarrierId,
     candidate: &mut PhysicalBarrierEntry,
-    warp_id: usize,
+    site: ArrivalSite,
     arrival_count: u64,
     expected_transactions: u64,
 ) -> Result<(PhysicalMbarrierArrivalOutcome, Vec<Waker>), SynchronizationError> {
@@ -2166,6 +2175,7 @@ fn apply_physical_arrival_entry(
             phase,
             expected: required_arrivals,
             completed: u64::MAX,
+            earlier: candidate.phase.arrivals.as_slice().into(),
         })?;
     if completed > required_arrivals {
         return Err(SynchronizationError::BarrierArrivalOverflow {
@@ -2173,6 +2183,7 @@ fn apply_physical_arrival_entry(
             phase,
             expected: required_arrivals,
             completed,
+            earlier: candidate.phase.arrivals.as_slice().into(),
         });
     }
     let transactions = candidate
@@ -2186,7 +2197,8 @@ fn apply_physical_arrival_entry(
             completed: u64::MAX,
         })?;
     candidate.phase.arrival_count = completed;
-    candidate.phase.arrived_warps.insert(warp_id);
+    candidate.phase.arrived_warps.insert(site.warp_id);
+    candidate.phase.arrivals.push(site);
     candidate.phase.expected_transactions = transactions;
     if candidate.phase.arrival_count == required_arrivals
         && candidate.phase.completed_transactions > candidate.phase.expected_transactions
@@ -2232,6 +2244,7 @@ fn apply_physical_pending_arrival_increase_entry(
             phase,
             expected: mbarrier_arrival_limit(candidate.layout_v1),
             completed: candidate.required_arrivals().saturating_add(increase),
+            earlier: candidate.phase.arrivals.as_slice().into(),
         })?;
     candidate.phase.pending_arrival_increments = required - candidate.expected_arrivals;
     Ok(())
@@ -2284,6 +2297,16 @@ pub enum PhysicalArrivalCommitError {
 impl From<SynchronizationError> for PhysicalArrivalCommitError {
     fn from(error: SynchronizationError) -> Self {
         Self::Barrier(error)
+    }
+}
+
+impl PhysicalArrivalCommitError {
+    /// The same message as an engine error that keeps the barrier's error.
+    pub(crate) fn into_engine_error(self) -> EngineError {
+        match self {
+            Self::Barrier(error) => error.into(),
+            Self::Publication(_) => EngineError::message(self.to_string()),
+        }
     }
 }
 
@@ -2582,6 +2605,7 @@ fn apply_physical_completion(
                         phase: entry.generation & 1,
                         expected: required_arrivals,
                         completed: u64::MAX,
+                        earlier: entry.phase.arrivals.as_slice().into(),
                     },
                 })?;
             if completed > required_arrivals {
@@ -2592,11 +2616,16 @@ fn apply_physical_completion(
                         phase: entry.generation & 1,
                         expected: required_arrivals,
                         completed,
+                        earlier: entry.phase.arrivals.as_slice().into(),
                     },
                 });
             }
             entry.phase.arrival_count = completed;
             entry.phase.arrived_warps.insert(warp_id);
+            entry.phase.arrivals.push(ArrivalSite {
+                warp_id,
+                source_op_id: None,
+            });
             if completed == required_arrivals
                 && entry.phase.completed_transactions > entry.phase.expected_transactions
             {
@@ -3155,6 +3184,7 @@ impl NamedBarrierHub {
                     phase: generation,
                     expected: entry.expected_arrivals,
                     completed: u64::MAX,
+                    earlier: Box::default(),
                 })?;
             if completed > entry.expected_arrivals {
                 return Err(SynchronizationError::BarrierArrivalOverflow {
@@ -3162,6 +3192,7 @@ impl NamedBarrierHub {
                     phase: generation,
                     expected: entry.expected_arrivals,
                     completed,
+                    earlier: Box::default(),
                 });
             }
 

@@ -4104,6 +4104,7 @@ impl<M: EngineMode> WarpEngine<M> {
         arrival_counts: Option<&WarpValue<i64>>,
         expected_transactions: Option<&WarpValue<i64>>,
         release: bool,
+        source_op_id: StaticOpId,
     ) -> Result<WarpValue<u64>, EngineError> {
         if NO_COMPLETE && !release {
             return Err(EngineError::message(
@@ -4118,7 +4119,7 @@ impl<M: EngineMode> WarpEngine<M> {
             arrival_counts,
             expected_transactions,
         )?
-        .with_semantics(DROP, release);
+        .with_semantics(DROP, release, source_op_id);
         let mut states = WarpValue::splat(0_u64);
         if plan.is_empty() {
             return Ok(states);

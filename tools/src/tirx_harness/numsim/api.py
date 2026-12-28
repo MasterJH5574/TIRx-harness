@@ -935,7 +935,8 @@ def _execution_error(
         for kernel in spec.kernels:
             if name in kernel.tensor_map_sources:
                 facts["operation"] = {"source": kernel.tensor_map_sources[name]}
-    for operation in (facts.get("operation"), facts.get("released_by")):
+    related = facts.get("related_operations", ())
+    for operation in (facts.get("operation"), facts.get("released_by"), *related):
         if operation is None or "source" in operation:
             continue
         kernel = spec.kernels[operation["kernel_index"]]

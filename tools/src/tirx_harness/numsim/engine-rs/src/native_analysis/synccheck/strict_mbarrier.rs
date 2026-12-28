@@ -328,6 +328,8 @@ pub enum StrictMbarrierError {
         generation: u64,
         expected: u64,
         completed: u64,
+        /// The arrivals that the phase had received before, in their order.
+        earlier: Box<[Arc<DynamicOpId>]>,
         witness: SharedWitness,
     },
     CounterOverflow {
@@ -492,6 +494,7 @@ impl fmt::Display for StrictMbarrierError {
                 expected,
                 completed,
                 witness,
+                ..
             } => write!(
                 f,
                 "mbarrier {barrier_id:?} generation {generation} received {completed} arrivals, expected {expected}{}",
@@ -736,6 +739,7 @@ struct StrictSlot {
 struct StrictPhase {
     arrival_count: u64,
     arrived_warps: BTreeSet<usize>,
+    arrivals: Vec<Arc<DynamicOpId>>,
     expected_transactions: u64,
     completed_transactions: u64,
     /// Extra arrivals raised on this generation by `cp.async.mbarrier.arrive`
@@ -1166,6 +1170,7 @@ impl StrictMbarrierProtocol {
                     generation,
                     expected: candidate.expected_arrivals,
                     completed: arrival_count,
+                    earlier: candidate.phase.arrivals.as_slice().into(),
                     witness: witness.clone(),
                 })?;
             candidate.phase.pending_arrival_increments += arrival_count;
@@ -1186,6 +1191,7 @@ impl StrictMbarrierProtocol {
                 generation,
                 expected: candidate.required_arrivals(),
                 completed: completed_arrivals,
+                earlier: candidate.phase.arrivals.into(),
                 witness,
             });
         }
@@ -1213,6 +1219,7 @@ impl StrictMbarrierProtocol {
 
         candidate.phase.arrival_count = completed_arrivals;
         candidate.phase.arrived_warps.insert(warp_id);
+        candidate.phase.arrivals.extend(witness.clone());
         candidate.phase.expected_transactions = total_expected_transactions;
         let effect = candidate.maybe_complete(witness);
         Arc::make_mut(&mut state.slots).insert(barrier_id, Arc::new(candidate));

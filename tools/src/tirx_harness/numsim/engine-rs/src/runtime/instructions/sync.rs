@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use super::instruction::{async_instruction, instruction_variant, sync_instruction};
 use super::transport::engine;
 use super::{Address, EngineError, ExecCtx, Shared, SiteId, WarpHandle, R};
-use crate::{MemoryOrder, MemoryProxy, MemoryScope, OperationKind};
+use crate::{MemoryOrder, MemoryProxy, MemoryScope, OperationKind, StaticOpId};
 
 sync_instruction!(
     barrier_cluster_arrive_spec,
@@ -678,6 +678,7 @@ macro_rules! mbarrier_arrive_variant {
                     count.as_ref().map(R::inner),
                     None,
                     RELEASE,
+                    StaticOpId::new(site.get()),
                 )?;
                 finish(warp, &operation)
             }
@@ -715,6 +716,7 @@ instruction_variant! {
             Some(count.inner()),
             None,
             RELEASE,
+            StaticOpId::new(site.get()),
         )?;
         finish(warp, &operation)?;
         Ok(R::from_inner(states))
@@ -814,6 +816,7 @@ macro_rules! mbarrier_arrive_expect_tx_variant {
                     None,
                     Some(transactions.inner()),
                     RELEASE,
+                    StaticOpId::new(site.get()),
                 )?;
                 finish(warp, &operation)?;
                 Ok(($result)(states))

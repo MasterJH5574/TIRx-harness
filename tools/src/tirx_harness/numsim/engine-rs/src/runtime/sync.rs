@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::hardware_barriers::PhysicalArrivalCommitError;
 use crate::{
-    ClusterBarrierArrivalOutcome, ClusterBarrierHub, ClusterBarrierId, DiagnosticLabel,
+    ArrivalSite, ClusterBarrierArrivalOutcome, ClusterBarrierHub, ClusterBarrierId, DiagnosticLabel,
     DynamicOpId, EngineError, LaunchTopology, NamedBarrierArrivalOutcome, NamedBarrierHub,
     NamedBarrierId, PhysicalBarrierHub, PhysicalBarrierId, PhysicalCompletionAction,
     MemoryAccessSemantics, PhysicalByteSpan, PhysicalCompletionActionId,
     PhysicalMbarrierArrivalOutcome,
-    SynchronizationError, WaitingLanes, WarpContext,
+    StaticOpId, SynchronizationError, WaitingLanes, WarpContext,
     WarpMask, WarpValue, WARP_SIZE,
 };
 
@@ -430,6 +431,7 @@ pub struct PhysicalMbarrierArrivePlan {
     expected_transactions: Option<u64>,
     drop: bool,
     release: bool,
+    source_op_id: Option<StaticOpId>,
 }
 
 /// One target in a lane-varying warp-level mbarrier arrival.
@@ -518,10 +520,16 @@ impl PhysicalMbarrierExpectTxPlan {
 }
 
 impl PhysicalMbarrierArriveBatchPlan {
-    pub(crate) fn with_semantics(mut self, drop: bool, release: bool) -> Self {
+    pub(crate) fn with_semantics(
+        mut self,
+        drop: bool,
+        release: bool,
+        source_op_id: StaticOpId,
+    ) -> Self {
         for entry in &mut self.entries {
             entry.plan.drop = drop;
             entry.plan.release = release;
+            entry.plan.source_op_id = Some(source_op_id);
         }
         self
     }
@@ -569,11 +577,15 @@ impl PhysicalMbarrierArriveBatchPlan {
                 )
             })
             .collect::<Vec<_>>();
+        let source_op_id = self
+            .entries
+            .first()
+            .and_then(|entry| entry.plan.source_op_id);
         let outcomes = mbarriers
-            .arrive_many_with_outcomes(&arrivals, |outcomes| {
+            .arrive_many_with_outcomes(&arrivals, source_op_id, |outcomes| {
                 publish_before_wake(&PhysicalMbarrierArrivalBatchOutcome::new(outcomes.to_vec()))
             })
-            .map_err(|error| EngineError::message(error.to_string()))?;
+            .map_err(PhysicalArrivalCommitError::into_engine_error)?;
         Ok(PhysicalMbarrierArrivalBatchOutcome { outcomes })
     }
 }
@@ -638,24 +650,28 @@ impl PhysicalMbarrierArrivePlan {
         if self.drop {
             mbarriers.drop_expected_arrivals([(self.barrier_id, self.arrival_count)])?;
         }
+        let site = ArrivalSite {
+            warp_id: self.warp_id,
+            source_op_id: self.source_op_id,
+        };
         Ok(match self.expected_transactions {
             Some(transactions) => mbarriers
                 .arrive_expect_tx_with_outcome(
                     self.barrier_id,
-                    self.warp_id,
+                    site,
                     self.arrival_count,
                     transactions,
                     publish_before_wake,
                 )
-                .map_err(|error| EngineError::message(error.to_string()))?,
+                .map_err(PhysicalArrivalCommitError::into_engine_error)?,
             None => mbarriers
                 .arrive_with_outcome(
                     self.barrier_id,
-                    self.warp_id,
+                    site,
                     self.arrival_count,
                     publish_before_wake,
                 )
-                .map_err(|error| EngineError::message(error.to_string()))?,
+                .map_err(PhysicalArrivalCommitError::into_engine_error)?,
         })
     }
 }
@@ -1565,6 +1581,7 @@ pub fn plan_physical_mbarrier_arrive(
         expected_transactions,
         drop: false,
         release: true,
+        source_op_id: None,
     }))
 }
 
@@ -1626,6 +1643,7 @@ pub fn plan_physical_mbarrier_arrive_lanes(
                                 .then_some(expected_transactions),
                             drop: false,
                             release: true,
+                            source_op_id: None,
                         },
                         arrival_mask,
                     }
@@ -2270,7 +2288,7 @@ mod tests {
                     Some(&WarpValue::splat(32)),
                 )
                 .unwrap()
-                .with_semantics(drop, release);
+                .with_semantics(drop, release, crate::StaticOpId::new(0));
                 let target = batch.entries()[0].plan();
                 assert_eq!(target.is_release(), release);
                 assert_eq!(target.is_drop(), drop);

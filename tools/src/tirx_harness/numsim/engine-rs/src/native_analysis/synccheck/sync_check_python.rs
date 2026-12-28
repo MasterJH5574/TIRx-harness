@@ -1322,10 +1322,12 @@ fn findings_to_py<'py>(py: Python<'py>, result: &SyncCheckResult) -> PyResult<Bo
             value.set_item(
                 "related_operations",
                 related_operations
-                    .into_iter()
+                    .iter()
+                    .take(MAX_RETAINED_ERROR_OPERATIONS)
                     .map(|operation| dynamic_op_to_py(py, operation))
                     .collect::<PyResult<Vec<_>>>()?,
             )?;
+            value.set_item("related_operation_count", related_operations.len())?;
         }
         findings.append(value)?;
     }
@@ -2064,6 +2066,9 @@ fn strict_error_related_operations(error: &SyncCheckProtocolError) -> Vec<&Dynam
                 ..
             },
         ) => vec![operation],
+        SyncCheckProtocolError::Mbarrier(StrictMbarrierError::ArrivalOverflow {
+            earlier, ..
+        }) => earlier.iter().map(|operation| &**operation).collect(),
         _ => Vec::new(),
     }
 }

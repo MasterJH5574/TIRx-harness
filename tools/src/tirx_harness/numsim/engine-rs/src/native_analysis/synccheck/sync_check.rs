@@ -6846,6 +6846,7 @@ mod tests {
                             None,
                             None,
                             true,
+                            arrive_op.id().source_op_id(),
                         )?;
                         warp.finish_operation(&arrive_op)?;
                     }
@@ -6993,6 +6994,7 @@ mod tests {
                         None,
                         None,
                         true,
+                        complete_op.id().source_op_id(),
                     )?;
                     warp.finish_operation(&complete_op)?;
 
@@ -7011,6 +7013,7 @@ mod tests {
                             None,
                             None,
                             true,
+                            rejected_op.id().source_op_id(),
                         )
                         .unwrap_err();
                     assert!(error

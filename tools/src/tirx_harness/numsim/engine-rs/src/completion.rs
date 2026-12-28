@@ -6,7 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    AsyncGroupCompletionActionId, DynamicOpId, PhysicalCompletionActionId, WarpContext, WarpMask,
+    AsyncGroupCompletionActionId, DynamicOpId, PhysicalCompletionActionId, StaticOpId, WarpContext,
+    WarpMask,
 };
 
 /// Opaque operation text retained only for diagnostics.
@@ -1103,6 +1104,8 @@ pub enum SynchronizationError {
         phase: u64,
         expected: u64,
         completed: u64,
+        /// The arrivals that the phase had received before, in their order.
+        earlier: Box<[ArrivalSite]>,
     },
     PartialWarpSynchronization {
         operation: ClusterBarrierOperation,
@@ -1152,6 +1155,13 @@ pub enum SynchronizationError {
     },
 }
 
+/// The warp and, if the engine was told it, the statement of one arrival.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrivalSite {
+    pub(crate) warp_id: usize,
+    pub(crate) source_op_id: Option<StaticOpId>,
+}
+
 impl SynchronizationError {
     pub(crate) fn at_operations(self, operations: impl IntoIterator<Item = DynamicOpId>) -> Self {
         let operations = operations.into_iter().collect::<Box<[_]>>();
@@ -1169,6 +1179,15 @@ impl SynchronizationError {
             Self::CollectivePublication { access, .. } => access.as_deref(),
             Self::AtOperations { source, .. } => source.tmem_access(),
             _ => None,
+        }
+    }
+
+    /// The arrivals before the one too many, see [`Self::BarrierArrivalOverflow`].
+    pub(crate) fn earlier_arrivals(&self) -> &[ArrivalSite] {
+        match self {
+            Self::BarrierArrivalOverflow { earlier, .. } => earlier,
+            Self::AtOperations { source, .. } => source.earlier_arrivals(),
+            _ => &[],
         }
     }
 
@@ -1344,6 +1363,7 @@ impl fmt::Display for SynchronizationError {
                 phase,
                 expected,
                 completed,
+                ..
             } => {
                 f.write_str("barrier ")?;
                 write_occurrence(f, key)?;

@@ -102,7 +102,7 @@ pub(crate) use collectives::{
 };
 pub(crate) use completion::AwaitedOperation;
 pub(crate) use completion::{
-    BlockedOperation, ClusterBarrierOperation, CompletionProgress, CompletionRegistry,
+    ArrivalSite, BlockedOperation, ClusterBarrierOperation, CompletionProgress, CompletionRegistry,
     CompletionRegistryError, CompletionSource, DiagnosticLabel, OccurrenceKey, ParticipantContract,
     ParticipantSet, ParticipantState, ScopeInstance, SynchronizationError, WaitingLanes,
 };
