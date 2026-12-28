@@ -1276,16 +1276,18 @@ def _run_lane_groups(
     outside the branch. A second build runs both sides in turns, in a process of
     its own. Its result replaces ``first`` when it ran to the end or shows an error
     of the kernel. When it got stuck too, the finding names its waits. However else
-    it ends, ``first`` stands, and ``lane_groups`` in the payload says why; the
-    deadlock has it as ``second_run``. ``cpu_seconds``: what ``first`` took to run.
+    it ends, ``first`` stands, and ``lane_groups`` in the payload and in the details of
+    the finding says why. The text of the report does not show it: there a run that was
+    made and settled nothing is ``second_run``. ``cpu_seconds``: what ``first`` took.
     """
 
-    def keep(reason: str, **changes: Any) -> NativeCheckerRun:
-        return replace(first, payload={**first.payload, **changes, "lane_groups": reason})
+    def keep(reason: str, error: dict[str, Any] | None = None) -> NativeCheckerRun:
+        error = {**(error or deadlock), "lane_groups": reason}
+        payload = {**first.payload, "execution_error": error, "lane_groups": reason}
+        return replace(first, payload=payload)
 
     def undecided(outcome: str, said: str | None = None) -> NativeCheckerRun:
-        said = said or second_run.text(outcome)
-        return keep(outcome, execution_error={**deadlock, "second_run": said})
+        return keep(outcome, {**deadlock, "second_run": said or second_run.text(outcome)})
 
     from .apart import ApartError, run_apart
     from .transpiler.suspend_scaffold import lane_groups
@@ -1318,7 +1320,7 @@ def _run_lane_groups(
     error = payload["execution_error"]
     if error is not None:
         if error.get("kind") == "deadlock" and not payload["findings"]:
-            return keep("the second run ended in deadlock", execution_error=error)
+            return keep("the second run ended in deadlock", error)
         if _is_kernel_error(payload):
             return replace(first, payload=payload)
         return undecided(f"the second run ended in {error.get('kind')}")

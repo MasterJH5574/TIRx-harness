@@ -295,6 +295,8 @@ pub struct Emitter<'a> {
     pub split_arm_depth: usize,
     /// Lane groups around the current statement, and what follows its block.
     pub lane_group_depth: usize,
+    /// The deepest lane group emitted so far.
+    pub lane_group_levels: usize,
     pub after_block: lane_groups::Next,
     pub loop_live_masks: Vec<String>,
     pub loop_depth: usize,
@@ -607,6 +609,7 @@ impl<'a> Emitter<'a> {
             control_depth: 0,
             split_arm_depth: 0,
             lane_group_depth: 0,
+            lane_group_levels: 0,
             after_block: lane_groups::Next::KernelEnd,
             loop_live_masks: Vec::new(),
             loop_depth: 0,

@@ -975,7 +975,7 @@ impl<'a> Emitter<'a> {
             if self.splits_lane_groups() && !self.contains_current_loop_transfer(stmt)? {
                 let snapshot = self.scope_snapshot();
                 self.control_depth += 1;
-                let result = self.emit_lane_group_sequence(&statements, previous_sequence_stmt);
+                let result = self.emit_lane_group_sequence(&statements, previous_sequence_stmt, None);
                 self.control_depth -= 1;
                 self.restore_scope(snapshot);
                 return result;
@@ -1062,11 +1062,15 @@ impl<'a> Emitter<'a> {
         }
         if let Some(branch) = stmt.downcast_ref::<IfObj>() {
             if self.splits_lane_groups()
-                && self.emit_lane_group_stmt(
-                    std::slice::from_ref(stmt),
-                    0,
-                    previous_sequence_stmt,
-                )? > 0
+                && self
+                    .emit_lane_group_stmt(
+                        std::slice::from_ref(stmt),
+                        0,
+                        previous_sequence_stmt,
+                        None,
+                    )?
+                    .0
+                    > 0
             {
                 return Ok(());
             }

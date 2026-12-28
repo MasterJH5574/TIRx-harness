@@ -18,6 +18,7 @@ import tvm_tirx
 from tirx_harness import racecheck, synccheck
 from tirx_harness.numsim import Engine, transpile
 from tirx_harness.numsim.errors import NumSimExecutionError
+from tirx_harness.numsim.transpiler.suspend_scaffold import lane_groups
 from tvm_tirx.script import tirx as T
 
 WRITE = "slot[0] = 7"
@@ -38,11 +39,11 @@ def _branch(condition: str, *lines: str, indent: int = 4) -> str:
     return f"{pad}if {condition}:\n" + "".join(f"{pad}    {line}\n" for line in lines)
 
 
-def _kernel(body: str, count: int = 1, block: int = 64):
+def _kernel(body: str, count: int = 1, block: int = 64, size: int = 4):
     """Barriers ``a`` (``count`` arrivals) and ``b`` (one), shared memory, ``block`` threads."""
     return tvm_tirx.script.from_source(
         f"""@T.function
-def kernel(output: T.Tensor((4,), "int32")):
+def kernel(output: T.Tensor(({size},), "int32")):
     T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block={block}))
     tid = T.cuda.warp_id() * 32 + T.cuda.lane_id()
     slot = T.alloc_shared((1,), "int32")
@@ -97,6 +98,37 @@ def _many(branches: int) -> str:
     return "".join(_branch(f"tid == {lanes[at % 31]}", _wait("a")) for at in range(branches))
 
 
+def _in(outer: str, *blocks: str) -> str:
+    """``blocks`` inside the ``if``, ``with`` or ``for`` of the line ``outer``."""
+    inner = "".join(blocks).splitlines()
+    return f"    {outer}:\n" + "".join(f"    {line}\n" for line in inner)
+
+
+WARP_0 = "if T.cuda.warp_id() == 0"
+WARP_1 = "if T.cuda.warp_id() == 1"
+# A condition of the warp for which the lanes have to be compared.
+FIRST_LANES = "if tid < 40"
+BOTH = "if output[3] == 0"
+BUMP = "output[1] = 5"
+
+
+UNUSED = (
+    "    value = output[3] + tid\n"
+    + _branch("tid == 2", "output[2] = value")
+    + SIGNALLER
+    + "    unused = value * 2\n"
+    + SYNC
+)
+
+
+def _deep(levels: int) -> str:
+    """One waiting branch that ends ``levels`` blocks, each with statements behind it."""
+    body = WAITER
+    for level in range(levels):
+        body = _in(WARP_0 if level % 2 else BOTH, body, _branch("tid == 2", BUMP))
+    return body
+
+
 def _copy_in_else(waiter: tuple[str, ...], copier: tuple[str, ...]) -> str:
     return (
         _branch("tid == 0", *waiter)
@@ -135,6 +167,48 @@ FINISHES = {
     "signal_after_a_sleep": WAITER + SLEEP + SIGNALLER,
     "seven_branches_wait": _many(7) + WAITER + SIGNALLER,
     "sixteen_branches_wait": _many(16) + WAITER + SIGNALLER,
+    "past_a_uniform_block": _in(WARP_0, WAITER) + SIGNALLER,
+    "past_a_varying_block": _in(FIRST_LANES, WAITER) + SIGNALLER,
+    "past_three_blocks": _in(BOTH, _in(FIRST_LANES, _in(WARP_0, WAITER))) + SIGNALLER,
+    "past_blocks_that_go_on": _in(BOTH, _in(WARP_0, WAITER), _branch("tid == 3", BUMP))
+    + SIGNALLER,
+    "past_a_block_with_an_else": _in(WARP_0, WAITER)
+    + _in("else", _branch("tid == 33", BUMP))
+    + SIGNALLER,
+    "past_an_else": _in(WARP_1, _branch("tid == 33", BUMP)) + _in("else", WAITER) + SIGNALLER,
+    "past_an_else_of_lanes": _in("if tid == 5", _branch("tid == 5", BUMP))
+    + _in("else", WAITER)
+    + SIGNALLER,
+    "past_a_block_that_starts_with_all_lanes": _in(
+        WARP_0, "    T.cuda.warp_sync()\n", _branch("tid == 4", BUMP), WAITER
+    )
+    + SIGNALLER,
+    "past_a_block_with_definitions": _in(
+        WARP_0,
+        "    first = output[3] + tid\n",
+        "    second = first * 2\n",
+        _branch("first == 0", _wait("a"), "output[0] = slot[0] + second"),
+    )
+    + SIGNALLER,
+    "past_a_block_before_a_definition": _in(WARP_0, WAITER)
+    + "    one = tid - 0\n"
+    + _branch("one == 1", WRITE, _arrive("a"))
+    + SYNC
+    + _branch("one == 2", BUMP),
+    # Nothing uses the last definition, and it reads one that the lanes need before the sync.
+    "before_an_unused_definition": WAITER + UNUSED,
+    "past_a_block_before_an_unused_definition": _in(WARP_0, WAITER) + UNUSED,
+    "past_a_block_in_a_loop": _in(
+        "for i in range(2)",
+        _in(WARP_0, _branch("tid == 0", "T.cuda.mbarrier_wait(a.ptr_to([0]), i)", READ)),
+        _branch("tid == 1", WRITE, _arrive("a")),
+        SYNC,
+    ),
+    "past_a_block_in_both_directions": _in(
+        WARP_0, _branch("tid == 0", _wait("a"), READ, _arrive("b"))
+    )
+    + _in(BOTH, _branch("tid == 1", WRITE, _arrive("a"), _wait("b"), "slot[0] = 8")),
+    "past_ten_blocks": _deep(10) + SIGNALLER,
 }
 
 
@@ -168,6 +242,15 @@ RACES = {
         "tid == 0", _wait("a"), "T.ptx.cp.async_.bulk.commit_group()", WAIT_GROUP, "big[0] = 9"
     )
     + _branch("tid == 1", *STORE, _arrive("a")),
+    "past_a_block_signal_before_the_write": _in(WARP_0, WAITER)
+    + _branch("tid == 1", _arrive("a"), WRITE),
+    "past_a_block_another_lane_did_not_wait": _in(WARP_0, WAITER)
+    + SIGNALLER
+    + _branch("tid == 2", "output[1] = slot[0]"),
+    "past_three_blocks_read_before_the_wait": _in(
+        BOTH, _in(FIRST_LANES, _in(WARP_0, _branch("tid == 0", READ, _wait("a"))))
+    )
+    + SIGNALLER,
 }
 
 
@@ -242,6 +325,13 @@ DEADLOCKS = {
     ),
     "wrong_barrier": (_branch("tid == 0", _wait("b"), READ) + SIGNALLER, 1),
     "signal_behind_a_sync": (WAITER + SYNC + SIGNALLER, 1),
+    "past_a_block_both_wait": (
+        _in(WARP_0, _branch("tid == 0", _wait("a"), _arrive("b")))
+        + _in(BOTH, _branch("tid == 1", _wait("b"), _arrive("a"))),
+        1,
+    ),
+    "past_a_block_wrong_count": (_in(BOTH, _in(WARP_0, WAITER)) + SIGNALLER, 2),
+    "past_a_block_signal_behind_a_sync": (_in(BOTH, _in(WARP_0, WAITER)) + SYNC + SIGNALLER, 1),
 }
 
 
@@ -275,6 +365,14 @@ NOT_MODELED = {
     + _branch("tid == 0", _wait("a"), "break", indent=8)
     + _branch("tid == 1 and i == 0", _arrive("a"), indent=8),
     "copy": _copy_in_else((_wait("a"),), ()),
+    # A thread that goes on after the loop body would be in the next iteration.
+    "signal_after_the_loop": _in("for i in range(2)", _branch("tid == 0 and i == 1", _wait("a")))
+    + SIGNALLER,
+    # The branch around the wait is one of lanes and has an instruction of all of them.
+    "past_a_block_of_lanes_with_a_sync": _in(
+        "if (tid >> 5) == 0", "    T.cuda.warp_sync()\n", WAITER
+    )
+    + SIGNALLER,
     # Whether a barrier still counts threads that have ended is not modeled.
     "sync_after_other_threads_ended": WAITER + _branch("T.cuda.warp_id() == 1", SYNC.strip()),
 }
@@ -355,6 +453,68 @@ def test_a_deadlock_of_the_simulator_stays_when_the_second_run_gets_stuck() -> N
     with pytest.raises(NumSimExecutionError, match="executor deadlock after") as raised:
         Engine().run(transpile(_kernel(_branch("tid == 0", _wait("b")))), _inputs())
     assert raised.value.kind == "deadlock"
+
+
+def test_every_lane_runs_the_same_statements_as_without_the_split() -> None:
+    """A history per lane, which changes with a statement that is left out, repeated or moved."""
+
+    steps = iter(range(1, 100))
+
+    def step(value: str = "1") -> str:
+        return f"output[tid] = (output[tid] * 5 + {value} * 3 + {next(steps)}) & 1048575"
+
+    def line(value: str = "1") -> str:
+        return f"    {step(value)}\n"
+
+    def waiter(condition: str) -> str:
+        return _branch(condition, step(), _wait("a"), step())
+
+    body = (
+        _branch("tid == 0", _arrive("a"))
+        + SYNC
+        + _in(
+            WARP_0,
+            line(),
+            _in("if tid < 9", waiter("tid & 1 == 0"), "    kept = output[tid] + tid\n", line("kept"))
+            + _in("else", line(), waiter("tid == 20")),
+            line("tid"),
+        )
+        + _in("else", _in("for i in range(2)", waiter("tid == 33 + i"), line("i")), line())
+        + "    total = output[tid] * 2\n"
+        + line("total")
+        + waiter("tid & 3 == 1")
+        + "    unused = total + 1\n"
+        + SYNC
+        + line("total")
+    )
+    kernel = _kernel(body, size=64)
+
+    def history(module) -> np.ndarray:
+        return Engine().run(module, {"output": np.arange(64, dtype=np.int32)}).outputs["output"]
+
+    whole = transpile(kernel)
+    with lane_groups():
+        split = transpile(kernel)
+    assert "run_lane_groups" not in whole.rust_source
+    assert split.rust_source.count("control::run_lane_groups(") >= 4
+    np.testing.assert_array_equal(history(split), history(whole))
+
+
+def test_the_finding_records_why_the_second_run_did_not_settle_it() -> None:
+    """For who reads the record; the text of the report does not change."""
+
+    whole = _branch("T.cuda.warp_id() == 0", _wait("a")) + SYNC + _branch("tid == 32", _arrive("a"))
+    stuck = _branch("tid == 0", _wait("a")) + _in(BOTH, _branch("tid == 1", _wait("b")))
+    for body, reason in (
+        (NOT_MODELED["break_after_the_wait"], "no branch to split"),
+        (stuck, "the second run ended in deadlock"),
+    ):
+        report = racecheck(_kernel(body), _inputs())
+        (finding,) = report.findings
+        assert finding.details["lane_groups"] == reason
+        assert reason not in report.format()
+    (finding,) = racecheck(_kernel(whole), _inputs()).findings
+    assert "lane_groups" not in finding.details
 
 
 def test_the_text_names_every_group_of_lanes_and_its_wait() -> None:
