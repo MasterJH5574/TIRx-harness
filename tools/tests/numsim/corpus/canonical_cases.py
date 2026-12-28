@@ -571,8 +571,8 @@ CANONICAL_KERNEL_CASES = (
         prepare_gdn_decode_fp32_mtp_warp_case,
         expected_verdict="review",
         racecheck_review_kinds=frozenset({"uninitialized_read"}),
-        # 17,408 physical locations are each consumed by three source statements.
-        racecheck_review_counts=(("uninitialized_read", 52224),),
+        # 24 operations read bytes that nothing wrote; a report keeps 64 reviews of each.
+        racecheck_review_counts=(("uninitialized_read", 1536),),
         engine_max_workers=1,
     ),
     CanonicalKernelCase(
@@ -596,7 +596,8 @@ CANONICAL_KERNEL_CASES = (
         prepare_selective_state_update_mtp_vertical_case,
         expected_verdict="review",
         racecheck_review_kinds=frozenset({"uninitialized_read"}),
-        racecheck_review_counts=(("uninitialized_read", 2048),),
+        # 64 reviews of the one operation that reads bytes that nothing wrote.
+        racecheck_review_counts=(("uninitialized_read", 64),),
     ),
     CanonicalKernelCase(
         "selective_state_update_mtp_horizontal",

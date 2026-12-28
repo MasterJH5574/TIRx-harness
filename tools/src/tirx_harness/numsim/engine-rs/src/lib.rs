@@ -203,9 +203,9 @@ pub(crate) use setmaxnreg::{
 };
 pub(crate) use spaces::{
     AddressSpaceError, CtaId, CtaSharedAllocations, LocalMemory, PhysicalMemory, PhysicalOwner,
-    PhysicalUninitializedReadReview, RegisterMemory, SharedAllocation, SharedMemory, SharedView,
-    TmemAllocation, TmemMemory, TmemRegion, TmemView, WarpId, WarpPrivateAllocation,
-    WarpPrivateFamily, WarpPrivateMemory, WarpPrivateView, TMEM_CELL_BYTES,
+    PhysicalUninitializedReadReview, PhysicalUninitializedReads, RegisterMemory, SharedAllocation,
+    SharedMemory, SharedView, TmemAllocation, TmemMemory, TmemRegion, TmemView, WarpId,
+    WarpPrivateAllocation, WarpPrivateFamily, WarpPrivateMemory, WarpPrivateView, TMEM_CELL_BYTES,
 };
 pub(crate) use strict_cluster_barrier::{
     StrictClusterBarrierError, StrictClusterBarrierOutcome, StrictClusterBarrierProtocol,

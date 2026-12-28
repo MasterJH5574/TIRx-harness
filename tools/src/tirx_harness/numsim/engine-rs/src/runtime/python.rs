@@ -8,8 +8,8 @@ use super::tensor_map_registry::RuntimeTensorMapRegistry;
 use crate::{
     bf16_bits_to_f32, f32_to_bf16_bits, f32_to_fp16_bits, fp16_bits_to_f32, profile_reset,
     profile_snapshot, AllocationId, BufferView, EngineError, ExecutionStats, GlobalMemory,
-    LaunchTopology, PhysicalAllocationId, PhysicalUninitializedReadReview, WarpValue,
-    NUMSIM_ABI_VERSION,
+    LaunchTopology, PhysicalAllocationId, PhysicalUninitializedReadReview,
+    PhysicalUninitializedReads, WarpValue, NUMSIM_ABI_VERSION,
 };
 use numsim_host_buffer::{HostByteBuffer, HostByteSource};
 use pyo3::buffer::PyBuffer;
@@ -41,6 +41,7 @@ pub struct RunResultBuilder {
     aggregate: ExecutionStats,
     phases: Vec<PhaseRunStats>,
     uninitialized_read_reviews: Vec<PhaseUninitializedReadReview>,
+    unlisted_uninitialized_reads: u64,
 }
 
 impl RunResultBuilder {
@@ -81,11 +82,13 @@ impl RunResultBuilder {
         &mut self,
         kernel_index: usize,
         kernel_name: &str,
-        reviews: Vec<PhysicalUninitializedReadReview>,
+        reads: PhysicalUninitializedReads,
     ) {
+        self.unlisted_uninitialized_reads += reads.unlisted;
         self.uninitialized_read_reviews
             .extend(
-                reviews
+                reads
+                    .reviews
                     .into_iter()
                     .map(|review| PhaseUninitializedReadReview {
                         kernel_index,
@@ -1380,6 +1383,11 @@ fn aggregate_stats_to_py<'py>(
         phases.append(phase_stats_to_py(py, phase)?)?;
     }
     result.set_item("kernels", phases)?;
+    set_unlisted_uninitialized_reads(
+        &result,
+        builder.uninitialized_read_reviews.len(),
+        builder.unlisted_uninitialized_reads,
+    )?;
     Ok(result)
 }
 
@@ -1448,23 +1456,26 @@ pub(crate) fn annotate_analysis_never_written(
         .set_item("never_written_allocations", memory.never_written_allocations())
 }
 
-/// How many uninitialized-read reviews an analysis payload carries as
-/// advisories. Reviews are recorded per distinct access, so a kernel that
-/// reads an uninitialized register array in every thread made one advisory
-/// per lane and access: 14.9 M for a 1536 x 256 launch, whose conversion to
-/// Python (27 GB) and report outlasted any CPU budget. The first reviews in
-/// their recorded order are kept and the total is reported beside them; the
-/// verdict needs only that one review exists. The bound stays above every
-/// canonical kernel's review count (at most 52,224, gdn_decode_fp32_mtp_warp),
-/// so their reports are unchanged.
-const MAX_UNINITIALIZED_READ_ADVISORIES: usize = 1 << 16;
+/// Say how many reads of never-written bytes `result` does not list, if any:
+/// `_dropped` of them, beside those of the listed reviews, `_total` together.
+fn set_unlisted_uninitialized_reads(
+    result: &Bound<'_, PyDict>,
+    listed: usize,
+    unlisted: u64,
+) -> PyResult<()> {
+    if unlisted > 0 {
+        result.set_item("uninitialized_read_reviews_total", listed as u64 + unlisted)?;
+        result.set_item("uninitialized_read_reviews_dropped", unlisted)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn annotate_analysis_uninitialized_read_reviews(
     py: Python<'_>,
     result: Py<PyAny>,
-    reviews: Vec<PhysicalUninitializedReadReview>,
+    reads: PhysicalUninitializedReads,
 ) -> PyResult<Py<PyAny>> {
-    if reviews.is_empty() {
+    if reads.reviews.is_empty() {
         return Ok(result);
     }
     let payload = result.bind(py).cast::<PyDict>()?;
@@ -1475,15 +1486,8 @@ pub(crate) fn annotate_analysis_uninitialized_read_reviews(
         payload.set_item("advisories", &value)?;
         value
     };
-    let total = reviews.len();
-    if total > MAX_UNINITIALIZED_READ_ADVISORIES {
-        payload.set_item("uninitialized_read_reviews_total", total)?;
-        payload.set_item(
-            "uninitialized_read_reviews_dropped",
-            total - MAX_UNINITIALIZED_READ_ADVISORIES,
-        )?;
-    }
-    for review in reviews.into_iter().take(MAX_UNINITIALIZED_READ_ADVISORIES) {
+    set_unlisted_uninitialized_reads(payload, reads.reviews.len(), reads.unlisted)?;
+    for review in reads.reviews {
         advisories.append(uninitialized_read_review_to_py(py, review)?)?;
     }
     let verdict = payload

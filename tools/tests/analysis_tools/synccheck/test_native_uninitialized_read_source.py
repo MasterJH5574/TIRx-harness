@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from tirx_harness import numsim
 from tirx_harness.numsim.checkers import _run_racecheck, _run_synccheck
 from tvm_tirx.script import tirx as T
 
@@ -24,25 +26,44 @@ def repeated_uninitialized_operand(output: T.Tensor((128,), "uint32")):
 
 
 @T.function
-def many_uninitialized_operands(output: T.Tensor((73728,), "uint32")):
+def many_uninitialized_operands(output: T.Tensor((147456,), "uint32")):
     T.device_entry(launch=T.cuda.LaunchConfig(grid=288, block=256))
     value = T.alloc_local((1,), "uint32")
     thread = T.cuda.block_idx("x") * 256 + T.cuda.thread_idx("x")
     T.ptx.st.global_.u32(output.ptr_to([thread]), value[0])
+    T.ptx.st.global_.u32(output.ptr_to([73728 + thread]), value[0])
+
+
+def _many_reads():
+    return {"output": np.zeros(147456, np.uint32)}
+
+
+def _assert_a_few_of_each_statement(reviews, counts):
+    # Each statement reads in 73,728 threads. The first alone would fill any
+    # bound on all reviews together and hide the second.
+    statements = Counter((item["kernel_index"], item["source_op_id"]) for item in reviews)
+    assert list(statements.values()) == [64, 64]
+    assert {item["global_warp_id"] for item in reviews} == {0, 1}
+    assert counts["uninitialized_read_reviews_total"] == 2 * 73728
+    assert counts["uninitialized_read_reviews_dropped"] == 2 * (73728 - 64)
 
 
 @pytest.mark.parametrize(
     "checker", [_run_synccheck, _run_racecheck], ids=["synccheck", "racecheck"]
 )
 def test_uninitialized_read_advisories_are_bounded_and_counted(checker):
-    # 73,728 reviews (one per thread) exceed the 65,536 an analysis payload
-    # keeps; the verdict and the total survive the bound.
-    report = checker(many_uninitialized_operands, inputs={"output": np.zeros(73728, np.uint32)})
+    report = checker(many_uninitialized_operands, inputs=_many_reads())
     native = report.native_payload
     assert report.verdict == "review"
-    assert len(native["advisories"]) == 65536
-    assert native["uninitialized_read_reviews_total"] == 73728
-    assert native["uninitialized_read_reviews_dropped"] == 8192
+    _assert_a_few_of_each_statement(native["advisories"], native)
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_uninitialized_read_diagnostics_are_bounded_and_counted(workers, tmp_path):
+    module = numsim.transpile(many_uninitialized_operands, cache_dir=tmp_path)
+    result = numsim.Engine(max_workers=workers).run(module, _many_reads())
+    assert result.verdict == "review"
+    _assert_a_few_of_each_statement(result.diagnostics, result.stats)
 
 
 @pytest.mark.parametrize(

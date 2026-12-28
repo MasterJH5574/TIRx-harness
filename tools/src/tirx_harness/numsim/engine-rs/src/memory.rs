@@ -192,6 +192,126 @@ impl fmt::Display for UninitializedReadReview {
     }
 }
 
+/// How many reviews one group of `UninitializedReads` keeps.
+const REVIEWS_PER_GROUP: usize = 64;
+/// How many reviews all groups of one memory keep together.
+const REVIEWS_PER_MEMORY: usize = 1 << 16;
+
+/// What the reviews of a group have in common. A read that names its statement
+/// belongs to that statement. For any other read both the allocation and the
+/// place within it count: the CTAs of a launch read the same places, each in an
+/// allocation of its own, and a global buffer is an allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReviewGroup {
+    Statement {
+        kernel_index: usize,
+        source_op_id: u64,
+    },
+    Allocation(AllocationId),
+    Place {
+        byte_offset: usize,
+        byte_len: usize,
+    },
+}
+
+/// The reads of never-written bytes in one memory: a few examples of each
+/// group, and how many reads there were.
+///
+/// A kernel that reads an unset register in every lane and iteration makes a
+/// different review per access, 154 million in one kernel, so they are bounded
+/// here, where they are recorded. A group keeps its smallest reviews. Past
+/// `REVIEWS_PER_MEMORY` every group keeps half as many, and at one review per
+/// group the largest groups go. There is a review whenever there was a read.
+///
+/// The order in which the workers record the reviews does not matter. With `k`
+/// per group, the groups hold the sum of `min(k, reviews of the group so far)`.
+/// That sum only grows, so a `k` that is too large at some moment is too large
+/// for the whole set, and the last `k` is the largest one that is not. A review
+/// dropped earlier had `k` smaller ones in its group, and still has them.
+#[derive(Debug)]
+struct UninitializedReads {
+    /// The reviews of each group in order, each with how often it was recorded.
+    /// A review that a full group turned away never enters it again, so the
+    /// count of one that is still here is exact.
+    groups: BTreeMap<ReviewGroup, Vec<(UninitializedReadReview, u64)>>,
+    per_group: usize,
+    held: usize,
+    reads: u64,
+}
+
+impl Default for UninitializedReads {
+    fn default() -> Self {
+        Self {
+            groups: BTreeMap::new(),
+            per_group: REVIEWS_PER_GROUP,
+            held: 0,
+            reads: 0,
+        }
+    }
+}
+
+impl UninitializedReads {
+    fn record(&mut self, review: UninitializedReadReview) {
+        self.reads += 1;
+        if let Some(source) = review.source {
+            self.keep(
+                ReviewGroup::Statement {
+                    kernel_index: source.kernel_index,
+                    source_op_id: source.source_op_id,
+                },
+                review,
+            );
+        } else {
+            self.keep(ReviewGroup::Allocation(review.allocation), review);
+            self.keep(
+                ReviewGroup::Place {
+                    byte_offset: review.byte_offset,
+                    byte_len: review.byte_len,
+                },
+                review,
+            );
+        }
+    }
+
+    fn keep(&mut self, group: ReviewGroup, review: UninitializedReadReview) {
+        let kept = self.groups.entry(group).or_default();
+        if kept.len() == self.per_group && kept.last().is_some_and(|(last, _)| review > *last) {
+            return;
+        }
+        match kept.binary_search_by_key(&review, |&(kept, _)| kept) {
+            Ok(index) => {
+                kept[index].1 += 1;
+                return;
+            }
+            Err(index) => kept.insert(index, (review, 1)),
+        }
+        if kept.len() > self.per_group {
+            kept.pop();
+            return;
+        }
+        self.held += 1;
+        while self.held > REVIEWS_PER_MEMORY {
+            if self.per_group > 1 {
+                self.per_group /= 2;
+                for kept in self.groups.values_mut() {
+                    kept.truncate(self.per_group);
+                }
+                self.held = self.groups.values().map(Vec::len).sum();
+            } else {
+                self.groups.pop_last();
+                self.held -= 1;
+            }
+        }
+    }
+
+    /// The kept reviews in order, and how many reads none of them stands for.
+    fn into_reviews(self) -> (Vec<UninitializedReadReview>, u64) {
+        let kept: BTreeMap<_, _> = self.groups.into_values().flatten().collect();
+        let unlisted = self.reads - kept.values().sum::<u64>();
+        (kept.into_keys().collect(), unlisted)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum UninitializedReadPolicy {
     #[default]
@@ -1127,15 +1247,23 @@ impl GlobalMemory {
         )
     }
 
-    fn record_uninitialized_read_review(&self, review: UninitializedReadReview) {
+    fn record_uninitialized_read_reviews(
+        &self,
+        reviews: impl IntoIterator<Item = UninitializedReadReview>,
+    ) {
+        let mut reviews = reviews.into_iter().peekable();
+        if reviews.peek().is_none() {
+            return;
+        }
         debug_assert!(self.records_uninitialized_read_reviews());
-        lock_mutex(&self.inner.uninitialized_read_reviews).insert(review);
+        let mut reads = lock_mutex(&self.inner.uninitialized_reads);
+        reviews.for_each(|review| reads.record(review));
     }
 
-    pub(crate) fn take_uninitialized_read_reviews(&self) -> Vec<UninitializedReadReview> {
-        std::mem::take(&mut *lock_mutex(&self.inner.uninitialized_read_reviews))
-            .into_iter()
-            .collect()
+    /// The reviews kept of the reads so far, in order, and how many reads none
+    /// of them stands for (`UninitializedReads`).
+    pub(crate) fn take_uninitialized_read_reviews(&self) -> (Vec<UninitializedReadReview>, u64) {
+        std::mem::take(&mut *lock_mutex(&self.inner.uninitialized_reads)).into_reviews()
     }
 
     pub(crate) fn semantic_progress(&self) -> SemanticProgress {
@@ -1491,9 +1619,7 @@ impl GlobalMemory {
                     }
                 })
                 .and_then(|result| result)?;
-            if let Some(review) = review {
-                self.record_uninitialized_read_review(review);
-            }
+            self.record_uninitialized_read_reviews(review);
             return Ok(bytes);
         }
         let shared = allocation
@@ -1529,7 +1655,7 @@ impl GlobalMemory {
                 };
                 if reviewing {
                     drop(_state);
-                    self.record_uninitialized_read_review(review);
+                    self.record_uninitialized_read_reviews([review]);
                     return Ok(snapshot.bytes);
                 }
                 return Err(MemoryError::InvalidRead {
@@ -1591,9 +1717,7 @@ impl GlobalMemory {
                     }
                 })
                 .and_then(|result| result)?;
-            if let Some(review) = review {
-                self.record_uninitialized_read_review(review);
-            }
+            self.record_uninitialized_read_reviews(review);
             return Ok(());
         }
         let shared = allocation
@@ -1628,7 +1752,7 @@ impl GlobalMemory {
                 };
                 if reviewing {
                     drop(_state);
-                    self.record_uninitialized_read_review(review);
+                    self.record_uninitialized_read_reviews([review]);
                     return Ok(());
                 }
                 return Err(MemoryError::InvalidRead {
@@ -1695,9 +1819,7 @@ impl GlobalMemory {
                 Ok(reviews)
             })
             .and_then(|result| result)?;
-        for review in reviews {
-            self.record_uninitialized_read_review(review);
-        }
+        self.record_uninitialized_read_reviews(reviews);
         Ok(())
     }
 
@@ -1750,10 +1872,11 @@ impl GlobalMemory {
             }
             Ok(reviews)
         })??;
-        for mut review in reviews {
-            review.source = source;
-            self.record_uninitialized_read_review(review);
-        }
+        self.record_uninitialized_read_reviews(
+            reviews
+                .into_iter()
+                .map(|review| UninitializedReadReview { source, ..review }),
+        );
         Ok(())
     }
 
@@ -2270,9 +2393,7 @@ impl GlobalMemory {
             let result = operation(&mut session);
             (result, session.reviews)
         })?;
-        for review in reviews {
-            self.record_uninitialized_read_review(review);
-        }
+        self.record_uninitialized_read_reviews(reviews);
         Ok(result)
     }
 
@@ -3135,7 +3256,7 @@ struct MemoryState {
     mode: MemoryMode,
     semantic_progress: SemanticProgress,
     uninitialized_read_policy: UninitializedReadPolicy,
-    uninitialized_read_reviews: Mutex<BTreeSet<UninitializedReadReview>>,
+    uninitialized_reads: Mutex<UninitializedReads>,
     readonly_proxy_tracking: AtomicBool,
 }
 
@@ -3156,7 +3277,7 @@ impl Default for MemoryState {
             mode: MemoryMode::Shared,
             semantic_progress: SemanticProgress::default(),
             uninitialized_read_policy: UninitializedReadPolicy::Error,
-            uninitialized_read_reviews: Mutex::new(BTreeSet::new()),
+            uninitialized_reads: Mutex::default(),
             readonly_proxy_tracking: AtomicBool::new(false),
         }
     }
@@ -6195,10 +6316,98 @@ mod tests {
         assert_eq!(memory.read_bytes(&view, 4, 4).unwrap(), [7, 0x41, 0x41, 7]);
         let used: Vec<u8> = memory
             .take_uninitialized_read_reviews()
+            .0
             .into_iter()
             .map(UninitializedReadReview::used)
             .collect();
         assert_eq!(used, [0, 0x41]);
+    }
+
+    #[test]
+    fn uninitialized_reads_keep_every_statement_buffer_and_place_in_any_order() {
+        let review = |statement: Option<u64>, warp, allocation, byte_offset| {
+            let source = statement.map(|source_op_id| ReadSource {
+                kernel_index: 0,
+                source_op_id,
+                global_warp_id: warp,
+            });
+            UninitializedReadReview {
+                source,
+                allocation: AllocationId(allocation),
+                byte_offset,
+                byte_len: 4,
+                first_uninitialized_byte: byte_offset,
+                used: 0,
+            }
+        };
+        let mut reads = Vec::new();
+        // One statement reads an unset register in every lane and iteration, another once.
+        reads.extend((0..200_000).map(|n| review(Some(7), n / 32, n as u64, n % 32 * 4)));
+        reads.push(review(Some(9), 5_000, 0, 0));
+        // Without a statement: 32 CTAs read one array, one of them another
+        // place too, and many places of one buffer do not hide the next buffer.
+        reads.extend((0..32 * 1024).map(|n| review(None, 0, n as u64 / 1024, n % 1024 * 4)));
+        reads.push(review(None, 0, 31, 8_192));
+        reads.extend((0..100_000).map(|n| review(None, 0, 40, 16_384 + n * 4)));
+        reads.push(review(None, 0, 41, 1 << 30));
+        let record_in = |reads: &mut dyn Iterator<Item = &UninitializedReadReview>| {
+            let memory = GlobalMemory::new_registers()
+                .with_uninitialized_read_policy(UninitializedReadPolicy::ReviewAndFill);
+            memory.record_uninitialized_read_reviews(reads.copied());
+            let taken = memory.take_uninitialized_read_reviews();
+            assert_eq!(memory.take_uninitialized_read_reviews(), (Vec::new(), 0));
+            taken
+        };
+        let record = |reads: &[UninitializedReadReview]| {
+            let taken = record_in(&mut reads.iter());
+            assert_eq!(record_in(&mut reads.iter().rev()), taken);
+            // 7 does not divide the count, so this is a permutation.
+            assert_ne!(reads.len() % 7, 0);
+            let mut shuffled = (0..reads.len()).map(|n| &reads[n * 7 % reads.len()]);
+            assert_eq!(record_in(&mut shuffled), taken);
+            taken
+        };
+        let (kept, unlisted) = record(&reads);
+        assert!(kept.len() <= REVIEWS_PER_MEMORY);
+        assert_eq!(kept.len() as u64 + unlisted, reads.len() as u64);
+        assert!(kept.is_sorted());
+        for statement in [7, 9] {
+            let of = |r: &&UninitializedReadReview| {
+                r.source
+                    .is_some_and(|source| source.source_op_id == statement)
+            };
+            let first = reads.iter().filter(of).min();
+            assert_eq!(kept.iter().find(of), first);
+            assert!(kept.iter().filter(of).count() <= REVIEWS_PER_GROUP);
+        }
+        let unnamed = || kept.iter().filter(|r| r.source.is_none());
+        let allocations: BTreeSet<_> = unnamed().map(|r| r.allocation.0).collect();
+        assert_eq!(allocations, (0..32).chain([40, 41]).collect());
+        let places: BTreeSet<_> = unnamed().map(|r| r.byte_offset).collect();
+        assert!((0..1024).all(|n| places.contains(&(n * 4))) && places.contains(&8_192));
+
+        // 1,500 CTAs read the same 100 places: 64 reviews of each CTA and place
+        // are too many together, 32 are not. The first CTAs stand for the places.
+        let reads: Vec<_> = (0..150_000)
+            .map(|n| review(None, 0, n as u64 / 100, n % 100 * 4))
+            .collect();
+        let (kept, unlisted) = record(&reads);
+        let of_cta = |cta| kept.iter().filter(|r| r.allocation.0 == cta).count();
+        assert_eq!((of_cta(0), of_cta(1_499)), (100, 32));
+        assert_eq!(kept.len() as u64 + unlisted, 150_000);
+    }
+
+    #[test]
+    fn a_repeated_uninitialized_read_is_one_review() {
+        let memory = GlobalMemory::new_registers()
+            .with_uninitialized_read_policy(UninitializedReadPolicy::ReviewAndFill);
+        let allocation = memory.allocate_uninitialized(4).unwrap();
+        let view = memory.full_view(allocation).unwrap();
+        for _ in 0..1_000 {
+            memory.read_bytes(&view, 0, 4).unwrap();
+        }
+        let (kept, unlisted) = memory.take_uninitialized_read_reviews();
+        assert_eq!((kept.len(), unlisted), (1, 0));
     }
 
     #[test]

@@ -2619,6 +2619,14 @@ impl PhysicalUninitializedReadReview {
     }
 }
 
+/// The reads of never-written bytes in one launch.
+pub struct PhysicalUninitializedReads {
+    /// Examples of each statement, buffer and place, in order.
+    pub reviews: Vec<PhysicalUninitializedReadReview>,
+    /// How many more reads there were, which no review stands for.
+    pub unlisted: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PhysicalSemanticProgressSnapshot {
     shared: SemanticProgressSnapshot,
@@ -2849,13 +2857,14 @@ impl PhysicalMemory {
         self.ordering.clone()
     }
 
-    pub fn take_uninitialized_read_reviews(&self) -> Vec<PhysicalUninitializedReadReview> {
+    pub fn take_uninitialized_read_reviews(&self) -> PhysicalUninitializedReads {
         let mut reviews = Vec::new();
+        let mut unlisted = 0;
         let mut append = |space: &'static str, memory: &GlobalMemory| {
+            let (kept, others) = memory.take_uninitialized_read_reviews();
+            unlisted += others;
             reviews.extend(
-                memory
-                    .take_uninitialized_read_reviews()
-                    .into_iter()
+                kept.into_iter()
                     .map(|review| PhysicalUninitializedReadReview { space, review }),
             );
         };
@@ -2865,7 +2874,7 @@ impl PhysicalMemory {
         append("register", &self.registers.bytes);
         append("tmem", &self.tmem.bytes);
         reviews.sort_unstable();
-        reviews
+        PhysicalUninitializedReads { reviews, unlisted }
     }
 }
 
