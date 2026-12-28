@@ -286,7 +286,7 @@ def test_synccheck_does_not_call_an_unproven_order_clean() -> None:
 
 TWICE = _branch("tid == 0", _wait("a")) + _branch("tid == 1", _arrive("a"), _arrive("a"))
 INIT_AGAIN = _branch("tid == 0", _wait("b"), _arrive("a")) + _branch(
-    "tid == 1", "T.ptx.mbarrier.init.shared.b64(a.ptr_to([0]), 1)", _arrive("b")
+    "tid == 1", "T.ptx.mbarrier.init.shared.b64(a.ptr_to([0]), 2)", _arrive("b")
 )
 
 

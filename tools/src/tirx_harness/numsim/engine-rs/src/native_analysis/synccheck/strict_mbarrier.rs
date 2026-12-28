@@ -717,6 +717,9 @@ enum ArrivalSource {
 #[derive(Clone)]
 struct StrictSlot {
     expected_arrivals: u64,
+    /// Whether any operation other than `mbarrier.init` has named this slot
+    /// since its first initialization, a test that answered false included.
+    used: bool,
     generation: u64,
     current_phase: u64,
     init_fenced: bool,
@@ -769,6 +772,7 @@ pub(crate) struct StrictMbarrierSemanticState {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct StrictMbarrierSlotSemanticState {
     expected_arrivals: u64,
+    used: bool,
     pending_arrival_increments: u64,
     buffered_arrival_increments: u64,
     generation: u64,
@@ -792,7 +796,8 @@ impl StrictMbarrierProtocol {
 
     /// Record that a thread waits on or tests this barrier, whatever phase it
     /// asks for and whatever the answer is. Raises the phase skipped earlier.
-    /// Returns whether this is the first wait on the barrier.
+    /// Returns whether this changed the state: the first wait on the barrier,
+    /// or the first use since its init.
     pub(crate) fn observe_wait(
         &self,
         barrier_id: PhysicalBarrierId,
@@ -827,6 +832,7 @@ impl StrictMbarrierProtocol {
                     barrier_id,
                     StrictMbarrierSlotSemanticState {
                         expected_arrivals: slot.expected_arrivals,
+                        used: slot.used,
                         pending_arrival_increments: slot.phase.pending_arrival_increments,
                         buffered_arrival_increments: slot.buffered_arrival_increments,
                         generation: slot.generation,
@@ -1052,6 +1058,7 @@ impl StrictMbarrierProtocol {
         let witness = shared_witness(witness);
         let operation = StrictMbarrierOperation::ExpectTx;
         let mut state = self.state.lock().expect("strict mbarrier mutex poisoned");
+        state.mark_used(barrier_id);
         let slot =
             state
                 .slots
@@ -1130,10 +1137,11 @@ impl StrictMbarrierProtocol {
         witness: SharedWitness,
         source: ArrivalSource,
     ) -> Result<StrictMbarrierEffect, StrictMbarrierError> {
+        let mut state = self.state.lock().expect("strict mbarrier mutex poisoned");
+        state.mark_used(barrier_id);
         if arrival_count == 0 {
             return Ok(StrictMbarrierEffect::default());
         }
-        let mut state = self.state.lock().expect("strict mbarrier mutex poisoned");
         let slot =
             state
                 .slots
@@ -1245,6 +1253,7 @@ impl StrictMbarrierProtocol {
         let witness = shared_witness(witness);
         let operation = StrictMbarrierOperation::IncreasePendingArrivals;
         let mut state = self.state.lock().expect("strict mbarrier mutex poisoned");
+        state.mark_used(barrier_id);
         let slot =
             state
                 .slots
@@ -1287,6 +1296,7 @@ impl StrictMbarrierProtocol {
     ) -> Result<StrictMbarrierCompletionToken, StrictMbarrierError> {
         let issue_witness = shared_witness(issue_witness);
         let mut state = self.state.lock().expect("strict mbarrier mutex poisoned");
+        state.mark_used(barrier_id);
         let slot =
             state
                 .slots
@@ -1649,9 +1659,23 @@ impl StrictMbarrierProtocol {
 }
 
 impl ProtocolState {
+    /// Note an operation other than `mbarrier.init` on a slot that exists.
+    /// Returns whether it is the first one.
+    fn mark_used(&mut self, barrier_id: PhysicalBarrierId) -> bool {
+        let first = self.slots.get(&barrier_id).is_some_and(|slot| !slot.used);
+        if first {
+            let slot = Arc::make_mut(&mut self.slots)
+                .get_mut(&barrier_id)
+                .expect("the slot was just found");
+            Arc::make_mut(slot).used = true;
+        }
+        first
+    }
+
     fn observe_wait(&mut self, barrier_id: PhysicalBarrierId) -> Result<bool, StrictMbarrierError> {
+        let first_use = self.mark_used(barrier_id);
         match self.observations.get(&barrier_id) {
-            Some(BarrierObservation::Waited) => Ok(false),
+            Some(BarrierObservation::Waited) => Ok(first_use),
             Some(BarrierObservation::Skipped(skipped)) => Err(skipped.error.clone()),
             None => {
                 Arc::make_mut(&mut self.observations)
@@ -1743,6 +1767,16 @@ impl ProtocolState {
                 witness,
             });
         }
+        // Several threads may set up a barrier with the same value as long as
+        // nothing has used it. This sees only what ran before; that every init
+        // is also ordered before the first use is checked with the clocks.
+        if !existing.used && existing.expected_arrivals == expected_arrivals {
+            let slot = Arc::make_mut(&mut self.slots)
+                .get_mut(&barrier_id)
+                .expect("the slot was just found");
+            Arc::make_mut(slot).init_witness = witness;
+            return Ok(());
+        }
         Err(StrictMbarrierError::ReinitializeWithoutInvalidation {
             barrier_id,
             generation: existing.generation,
@@ -1767,6 +1801,7 @@ impl StrictSlot {
     fn reinitialized(generation: u64, expected_arrivals: u64, witness: SharedWitness) -> Self {
         Self {
             expected_arrivals,
+            used: false,
             generation,
             current_phase: 0,
             init_fenced: false,
@@ -2376,6 +2411,47 @@ mod tests {
         assert_eq!(snapshot.generation(), Some(0));
         assert_eq!(snapshot.expected_arrivals(), Some(1));
         assert_eq!(snapshot.lifecycle(), StrictMbarrierLifecycle::Consumed);
+    }
+
+    #[test]
+    fn the_same_init_again_is_accepted_until_the_first_use() {
+        let initialized = || {
+            let protocol = StrictMbarrierProtocol::new();
+            init(&protocol, 2);
+            protocol.init(barrier_id(), 2, Some(witness(1, 0))).unwrap();
+            protocol
+        };
+        let uses: [fn(&StrictMbarrierProtocol); 5] = [
+            |protocol| {
+                protocol.observe_wait(barrier_id()).unwrap();
+            },
+            |protocol| {
+                protocol.wait(barrier_id(), 1, 1, None).unwrap();
+            },
+            |protocol| protocol.expect_tx(barrier_id(), 0, None).unwrap(),
+            |protocol| {
+                protocol.arrive(barrier_id(), 0, 0, None).unwrap();
+            },
+            |protocol| {
+                protocol
+                    .acquire_completed(barrier_id(), None, None)
+                    .unwrap();
+            },
+        ];
+        for first_use in uses {
+            let protocol = initialized();
+            let unused = protocol.semantic_state();
+            first_use(&protocol);
+            assert_ne!(protocol.semantic_state(), unused);
+            assert!(matches!(
+                protocol.init(barrier_id(), 2, Some(witness(1, 1))),
+                Err(StrictMbarrierError::ReinitializeWithoutInvalidation { .. })
+            ));
+        }
+        assert!(matches!(
+            initialized().init(barrier_id(), 3, Some(witness(1, 1))),
+            Err(StrictMbarrierError::ReinitializeWithoutInvalidation { .. })
+        ));
     }
 
     #[test]

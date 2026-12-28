@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::warp_value::LaneOffsets;
 use crate::{
     BufferView, CtaSharedAllocations, EngineError, PhysicalAccessSpace, PhysicalBarrierId,
-    PhysicalMemory, TmemAllocation, WarpContext, WarpMask, WarpPrivateAllocation,
+    PhysicalMemory, SharedAllocation, TmemAllocation, WarpContext, WarpMask, WarpPrivateAllocation,
     WarpPrivateFamily, WarpValue,
 };
 
@@ -1970,6 +1970,23 @@ impl PhysicalPtr {
             true,
             false,
         )
+    }
+
+    /// The allocation that holds `barrier_id`, which this pointer resolved to.
+    pub(crate) fn shared_barrier_allocation(
+        &self,
+        barrier_id: PhysicalBarrierId,
+    ) -> Result<&SharedAllocation, EngineError> {
+        let (RuntimeBuffer::Shared { allocations, .. }
+        | RuntimeBuffer::RemoteShared { allocations, .. }) = &self.state.buffer
+        else {
+            return Err(EngineError::message(
+                "mbarrier pointer must address physical shared memory",
+            ));
+        };
+        allocations
+            .get(barrier_id.target_global_cta_id())
+            .ok_or_else(|| EngineError::message("target shared-memory CTA allocation is missing"))
     }
 
     pub fn resolve_shared_barrier_write(

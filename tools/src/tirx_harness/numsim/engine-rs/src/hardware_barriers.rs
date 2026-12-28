@@ -54,7 +54,7 @@ impl PhysicalBarrierId {
         self.target_global_cta_id
     }
 
-    fn occurrence_key(self) -> OccurrenceKey {
+    pub(crate) fn occurrence_key(self) -> OccurrenceKey {
         let offset = i64::try_from(self.byte_offset).unwrap_or(i64::MAX);
         OccurrenceKey::new(
             self.allocation_id,
@@ -363,6 +363,17 @@ impl PhysicalBarrierEntry {
     /// current generation until something begins the next one.
     fn completed_phases(&self) -> u64 {
         self.generation + u64::from(self.phase.complete)
+    }
+
+    /// Whether an init with these operands leaves the entry as it is: the
+    /// values are the same and no phase has begun. The caller has rejected
+    /// waiters, queued completions and a phase in progress. A test leaves no
+    /// trace here; Synccheck, also inside Racecheck, rejects an init after one.
+    fn is_same_unused_init(&self, expected_arrivals: u64, layout_v1: bool) -> bool {
+        self.expected_arrivals == expected_arrivals
+            && self.layout_v1 == layout_v1
+            && self.completed_phases() == 0
+            && !self.phase.report
     }
 }
 
@@ -827,6 +838,10 @@ impl PhysicalBarrierHub {
         Ok(())
     }
 
+    pub(crate) fn is_initialized(&self, id: PhysicalBarrierId) -> bool {
+        self.lock_shards([id]).entry(id).is_some()
+    }
+
     pub(crate) fn check_layout(
         &self,
         id: PhysicalBarrierId,
@@ -974,7 +989,8 @@ impl PhysicalBarrierHub {
                         ),
                     });
                 }
-                if require_invalidation {
+                if require_invalidation && !entry.is_same_unused_init(expected_arrivals, layout_v1)
+                {
                     return Err(
                         SynchronizationError::BarrierReinitializedWithoutInvalidation { key },
                     );

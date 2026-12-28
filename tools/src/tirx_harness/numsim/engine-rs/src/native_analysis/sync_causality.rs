@@ -158,7 +158,10 @@ pub struct MbarrierCausalState {
     epoch: u64,
     init_warp_id: usize,
     init_lane_id: usize,
+    /// The join of the clocks of every accepted init: it happens before a use
+    /// exactly when each of them does.
     init_clock: SyncVectorClock,
+    init_repeated: bool,
     init_fence_clock: Option<SyncVectorClock>,
     generations: BTreeMap<u64, MbarrierGenerationCausalState>,
     /// Derived from the physical barrier's completion outcome. This one
@@ -713,6 +716,7 @@ impl SyncCausalityTracker {
                 init_warp_id: warp_id,
                 init_lane_id: lane_id,
                 init_clock: init_clock.clone(),
+                init_repeated: false,
                 init_fence_clock: None,
                 generations: BTreeMap::new(),
                 conditional_completed_generation: None,
@@ -723,6 +727,58 @@ impl SyncCausalityTracker {
         let slot = self.warp_slot(warp_id)?;
         self.warp_clocks[slot] = init_clock.clone();
         Ok(init_clock)
+    }
+
+    /// Record one more init of a slot that the strict protocol has not seen
+    /// used. A later use has to be ordered after this init as well.
+    pub(crate) fn mbarrier_init_again(
+        &mut self,
+        barrier_id: PhysicalBarrierId,
+        warp_id: usize,
+        lane_id: usize,
+    ) -> Result<(), SyncCausalityError> {
+        let clock = self.program_tick(warp_id)?;
+        let barrier =
+            self.barriers
+                .get_mut(&barrier_id)
+                .ok_or(SyncCausalityError::BarrierUninitialized {
+                    barrier_id,
+                    operation: MbarrierCausalUse::Reinitialize,
+                })?;
+        barrier.init_clock.merge(&clock)?;
+        barrier.init_repeated = true;
+        barrier.init_warp_id = warp_id;
+        barrier.init_lane_id = lane_id;
+        barrier.init_fence_clock = None;
+        Ok(())
+    }
+
+    /// Require every init of a slot that was initialized more than once to
+    /// happen before a wait or test that is about to run. The wait's own clock
+    /// does not tell: a phase that completes it brings the inits along, and a
+    /// test that answers false or sees no completed phase has none.
+    pub(crate) fn validate_repeated_init(
+        &mut self,
+        barrier_id: PhysicalBarrierId,
+        warp_id: usize,
+    ) -> Result<(), SyncCausalityError> {
+        if !self
+            .barriers
+            .get(&barrier_id)
+            .is_some_and(|barrier| barrier.init_repeated)
+        {
+            return Ok(());
+        }
+        self.ensure_warp(warp_id);
+        let use_clock = self.next_event_clock(warp_id)?;
+        let barrier = &self.barriers[&barrier_id];
+        Self::validate_init_happens_before(
+            barrier_id,
+            barrier,
+            barrier.latest_generation().unwrap_or(0),
+            MbarrierCausalUse::Wait,
+            &use_clock,
+        )
     }
 
     /// Record one `fence.mbarrier_init` event and bind it to every still-live
@@ -744,7 +800,7 @@ impl SyncCausalityTracker {
             {
                 continue;
             }
-            debug_assert!(barrier.init_clock.happens_before(&fence_clock));
+            debug_assert!(barrier.init_repeated || barrier.init_clock.happens_before(&fence_clock));
             barrier.init_fence_clock = Some(fence_clock.clone());
             barrier_ids.push(barrier_id);
         }
@@ -1063,6 +1119,7 @@ impl SyncCausalityTracker {
                 init_warp_id: warp_id,
                 init_lane_id: lane_id,
                 init_clock: event_clock.clone(),
+                init_repeated: false,
                 init_fence_clock: None,
                 generations: BTreeMap::new(),
                 conditional_completed_generation: None,
@@ -1467,6 +1524,27 @@ mod tests {
         ));
         tracker.synchronize_warps(&[0, 1]).unwrap();
         tracker.mbarrier_arrive(barrier_id(), 0, 1).unwrap();
+    }
+
+    #[test]
+    fn a_use_must_follow_every_init_of_the_barrier() {
+        for user in [0, 1] {
+            let mut tracker = SyncCausalityTracker::new(2);
+            tracker.mbarrier_init(barrier_id(), 0, 0).unwrap();
+            tracker.mbarrier_init_again(barrier_id(), 1, 0).unwrap();
+            // Each warp ran its own init, but not after the other one's.
+            assert!(matches!(
+                tracker.validate_repeated_init(barrier_id(), user),
+                Err(SyncCausalityError::InitNotHappensBeforeUse { .. })
+            ));
+            assert!(matches!(
+                tracker.mbarrier_arrive(barrier_id(), 0, user),
+                Err(SyncCausalityError::InitNotHappensBeforeUse { .. })
+            ));
+            tracker.synchronize_warps(&[0, 1]).unwrap();
+            tracker.validate_repeated_init(barrier_id(), user).unwrap();
+            tracker.mbarrier_arrive(barrier_id(), 0, user).unwrap();
+        }
     }
 
     #[test]

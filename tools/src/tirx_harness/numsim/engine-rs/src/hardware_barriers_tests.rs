@@ -322,6 +322,23 @@ fn physical_barrier_init_rejects_invalid_count_and_valid_object_reuse() {
 }
 
 #[test]
+fn the_same_init_again_is_accepted_until_the_barrier_is_used() {
+    let hub = PhysicalBarrierHub::new();
+    hub.init(physical_id(), 1).unwrap();
+    hub.init(physical_id(), 1).unwrap();
+    let refused = |hub: &PhysicalBarrierHub, count, layout_v1| {
+        matches!(
+            hub.init_many_layout(&[physical_id()], count, layout_v1),
+            Err(SynchronizationError::BarrierReinitializedWithoutInvalidation { .. })
+        )
+    };
+    assert!(refused(&hub, 2, false));
+    assert!(refused(&hub, 1, true));
+    hub.arrive(physical_id(), 0, 1).unwrap();
+    assert!(refused(&hub, 1, false));
+}
+
+#[test]
 fn physical_barrier_deadlock_reports_lane_and_transaction_counts() {
     let hub = Arc::new(PhysicalBarrierHub::new());
     hub.init(physical_id(), 64).unwrap();

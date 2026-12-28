@@ -61,8 +61,9 @@ use crate::{
     PhysicalAccessBatchError, PhysicalAccessDescriptor, PhysicalAccessKind, PhysicalAccessSpace,
     PhysicalAllocationId, PhysicalBarrierId, PhysicalMemory, ProfileKind, ProfileTimer,
     ProxyAsyncFenceEffect, ProxyAsyncFenceScope, RuntimeScalar, SETMAXNREG_WARPS_PER_GROUP,
-    SetmaxnregAction, StaticOpId, TcgenAllocation, TcgenFenceKind, TcgenLifecycleHub,
-    TcgenTransferKind, TmemAccessMode, WarpContext, WarpMask, WarpSyncEffect, WarpValue,
+    SetmaxnregAction, StaticOpId, SynchronizationError, TcgenAllocation, TcgenFenceKind,
+    TcgenLifecycleHub, TcgenTransferKind, TmemAccessMode, WarpContext, WarpMask, WarpSyncEffect,
+    WarpValue,
 };
 
 /// Launch-wide engine shared by every warp of one concrete kernel execution.
@@ -4053,7 +4054,27 @@ impl<M: EngineMode> WarpEngine<M> {
         let operation = self.checked_effect_operation(operation, OperationKind::Barrier)?;
         let effect = OperationEffect::MbarrierInit(&plan);
         self.before_effect(operation, effect)?;
-        plan.apply(&self.kernel.services().mbarriers())?;
+        let mbarriers = self.kernel.services().mbarriers();
+        let shared = self.kernel.physical().shared();
+        for (barrier_id, _) in plan.initializations(mask) {
+            let allocation = pointer.shared_barrier_allocation(barrier_id)?;
+            let byte_offset = barrier_id.byte_offset();
+            if !shared.is_stored_to(allocation, byte_offset, 8)? {
+                continue;
+            }
+            if mbarriers.is_initialized(barrier_id) {
+                return Err(
+                    SynchronizationError::BarrierReinitializedWithoutInvalidation {
+                        key: barrier_id.occurrence_key(),
+                    }
+                    .into(),
+                );
+            }
+            // The first init replaces what earlier stores left in the object,
+            // so bytes that are written at a later init were stored in between.
+            shared.forget_stores(allocation, byte_offset, 8)?;
+        }
+        plan.apply(&mbarriers)?;
         if let Some(operation) = operation {
             // Own the init-fence coverage set engine-side, off the same
             // (barrier, lane) pairing every observer sees in this effect.

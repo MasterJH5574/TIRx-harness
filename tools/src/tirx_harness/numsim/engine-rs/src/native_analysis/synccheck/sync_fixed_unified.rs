@@ -1592,7 +1592,29 @@ impl FixedSyncProgram {
                 matches!(command.kind, FixedSyncCommandKind::MbarrierInit { .. }).then_some(index)
             })
             .collect::<Vec<_>>();
-        let [init_index] = init_commands.as_slice() else {
+        // The live protocol accepts an init again only on an unused barrier and
+        // with the same count. A conditional wait names one init as its
+        // lifetime, which is not told apart here.
+        let conditional = self.commands.iter().any(|command| {
+            matches!(
+                command.kind,
+                FixedSyncCommandKind::MbarrierWait {
+                    conditional: true,
+                    ..
+                }
+            )
+        });
+        let counts = self
+            .commands
+            .iter()
+            .filter_map(|command| match &command.kind {
+                FixedSyncCommandKind::MbarrierInit {
+                    expected_arrivals, ..
+                } => Some(*expected_arrivals),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if counts.len() != 1 || (conditional && init_commands.len() > 1) {
             let operation = init_commands
                 .get(1)
                 .copied()
@@ -1608,31 +1630,38 @@ impl FixedSyncProgram {
                 )
                 .into_boxed_str(),
             }));
-        };
-        let init = &self.commands[*init_index];
+        }
+        let mut inits = Vec::with_capacity(init_commands.len());
+        for &index in &init_commands {
+            let init = &self.commands[index];
+            let FixedSyncCommandKind::MbarrierInit { barrier_ids, .. } = &init.kind else {
+                unreachable!("init command was selected by kind")
+            };
+            if barrier_ids.as_ref() != [projected_barrier] {
+                return Some(Err(FixedSyncProgramError::Incomplete {
+                    kind: FixedSyncProtocolKind::Mbarrier,
+                    operation: Some(init.witness.clone()),
+                    details: format!(
+                        "mbarrier projection for {projected_barrier:?} has init targets {barrier_ids:?}"
+                    )
+                    .into_boxed_str(),
+                }));
+            }
+            let Some(init_clock) = &init.causal_clock else {
+                return Some(Err(FixedSyncProgramError::Incomplete {
+                    kind: FixedSyncProtocolKind::Mbarrier,
+                    operation: Some(init.witness.clone()),
+                    details: "mbarrier init has no committed causal clock".into(),
+                }));
+            };
+            inits.push((init, init_clock));
+        }
+        let (init, init_clock) = inits[0];
         let FixedSyncCommandKind::MbarrierInit {
-            barrier_ids,
-            expected_arrivals,
+            expected_arrivals, ..
         } = &init.kind
         else {
             unreachable!("init command was selected by kind")
-        };
-        if barrier_ids.as_ref() != [projected_barrier] {
-            return Some(Err(FixedSyncProgramError::Incomplete {
-                kind: FixedSyncProtocolKind::Mbarrier,
-                operation: Some(init.witness.clone()),
-                details: format!(
-                    "mbarrier projection for {projected_barrier:?} has init targets {barrier_ids:?}"
-                )
-                .into_boxed_str(),
-            }));
-        }
-        let Some(init_clock) = &init.causal_clock else {
-            return Some(Err(FixedSyncProgramError::Incomplete {
-                kind: FixedSyncProtocolKind::Mbarrier,
-                operation: Some(init.witness.clone()),
-                details: "mbarrier init has no committed causal clock".into(),
-            }));
         };
 
         for command in self.commands.iter() {
@@ -1656,7 +1685,11 @@ impl FixedSyncProgram {
                     details: "mbarrier init fence has no committed causal clock".into(),
                 }));
             };
-            if !strict_happens_before(init_clock, fence_clock) {
+            // A fence covers the inits of its own thread, not those of the others.
+            if !inits
+                .iter()
+                .any(|(_, init_clock)| strict_happens_before(init_clock, fence_clock))
+            {
                 return Some(Err(FixedSyncProgramError::Protocol {
                     kind: FixedSyncProtocolKind::Mbarrier,
                     operation: command.witness.clone(),
@@ -1671,9 +1704,11 @@ impl FixedSyncProgram {
 
         let mut generations = BTreeMap::<u64, MbarrierCausalGeneration>::new();
         for (index, command) in self.commands.iter().enumerate() {
-            if index == *init_index
-                || matches!(command.kind, FixedSyncCommandKind::MbarrierInitFence { .. })
-            {
+            if matches!(
+                command.kind,
+                FixedSyncCommandKind::MbarrierInit { .. }
+                    | FixedSyncCommandKind::MbarrierInitFence { .. }
+            ) {
                 continue;
             }
             let Some(initial_clock) = &command.initial_causal_clock else {
@@ -1683,7 +1718,10 @@ impl FixedSyncProgram {
                     details: "mbarrier command has no initial causal clock".into(),
                 }));
             };
-            if !strict_happens_before(init_clock, initial_clock) {
+            if let Some((init, init_clock)) = inits
+                .iter()
+                .find(|(_, init_clock)| !strict_happens_before(init_clock, initial_clock))
+            {
                 return Some(Err(FixedSyncProgramError::Protocol {
                     kind: FixedSyncProtocolKind::Mbarrier,
                     operation: command.witness.clone(),
@@ -1889,7 +1927,7 @@ impl FixedSyncProgram {
                     generations.entry(generation).or_default().waits.push(index);
                 }
                 FixedSyncCommandKind::MbarrierInit { .. } => {
-                    unreachable!("all additional init commands were rejected")
+                    unreachable!("inits were handled before use validation")
                 }
                 FixedSyncCommandKind::MbarrierInitFence { .. } => {
                     unreachable!("init fences were handled before use validation")
@@ -6191,6 +6229,65 @@ mod tests {
         model.projection_key = Some(FixedSyncProjectionKey::Mbarrier(barrier_id));
 
         assert_eq!(model.verify_mbarrier_causally(), Some(Ok(())));
+    }
+
+    /// Warps 0 and 1 set up one barrier; warp 0 then uses it, with a wait that
+    /// needs no completed phase.
+    #[test]
+    fn every_init_must_happen_before_the_first_use_in_any_order() {
+        let barrier_id = PhysicalBarrierId::new(11, 0, 0);
+        let init = |warp: usize, clocks: [[u64; 2]; 2]| {
+            causal_command(
+                operation(warp, 0),
+                FixedSyncCommandKind::MbarrierInit {
+                    barrier_ids: Box::new([barrier_id]),
+                    expected_arrivals: 1,
+                },
+                None,
+                &clocks[0],
+                &clocks[1],
+            )
+        };
+        let model = |use_clock: [u64; 2]| {
+            let commands = vec![
+                init(0, [[0, 0], [1, 0]]),
+                init(1, [[0, 0], [0, 1]]),
+                causal_command(
+                    operation(0, 1),
+                    FixedSyncCommandKind::MbarrierWait {
+                        barrier_id,
+                        requested_phase: 1,
+                        conditional: false,
+                    },
+                    None,
+                    &use_clock,
+                    &use_clock,
+                ),
+            ];
+            let predecessors = build_causal_predecessors(&commands);
+            let mut model = direct_program(
+                commands,
+                [(0, vec![0, 2]), (1, vec![1])],
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            model.projection_key = Some(FixedSyncProjectionKey::Mbarrier(barrier_id));
+            model.causal_predecessors = predecessors;
+            model
+        };
+
+        let ordered = model([2, 1]);
+        assert_eq!(ordered.verify_mbarrier_causally(), Some(Ok(())));
+        assert!(explore(&ordered).failures().is_empty());
+
+        let unordered = model([2, 0]);
+        assert!(matches!(
+            unordered.verify_mbarrier_causally(),
+            Some(Err(FixedSyncProgramError::Protocol { .. }))
+        ));
+        // The search runs the second init after the wait as well.
+        assert!(!explore(&unordered).failures().is_empty());
+        assert!(!explore_reduced(&unordered).failures().is_empty());
     }
 
     #[test]

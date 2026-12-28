@@ -627,7 +627,7 @@ def test_one_lane_fences_a_barrier_that_every_lane_initializes(tmp_path):
     assert report.verdict == "clean", report.format()
 
 
-def test_a_barrier_that_two_warps_initialize_is_initialized_again(tmp_path):
+def test_two_warps_may_initialize_a_barrier_before_its_first_use(tmp_path):
     report = internal_synccheck(
         native_synccheck_two_warps_initialize,
         inputs={},
@@ -635,9 +635,7 @@ def test_a_barrier_that_two_warps_initialize_is_initialized_again(tmp_path):
         coverage_bounds=numsim.CoverageBounds(0, 0),
         resource_limits=_resource_limits(),
     )
-    assert report.verdict == "error", report.format()
-    kinds = {finding["kind"] for finding in report.to_dict()["findings"]}
-    assert kinds == {"mbarrier_reinit_without_inval"}
+    assert report.verdict == "clean", report.format()
 
 
 def test_public_native_synccheck_executes_data_dependent_protocol_exactly(tmp_path):

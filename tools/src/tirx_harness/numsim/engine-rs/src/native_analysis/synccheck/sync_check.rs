@@ -1475,6 +1475,10 @@ impl SyncCheckLaunchState {
             )));
         }
 
+        if let OwnedSyncEffect::Wait { plan, .. } = &effect {
+            require_repeated_init_before(&mut state, operation.id(), plan.barrier_id())?;
+        }
+
         let candidate = state.protocol.clone();
         let preview = match effect.apply(&candidate, operation.id()) {
             Ok(preview) => preview,
@@ -1529,6 +1533,7 @@ impl SyncCheckLaunchState {
             .expect("sync-check state poisoned");
         let mut first_wait = false;
         for &barrier_id in barrier_ids {
+            require_repeated_init_before(&mut state, operation.id(), barrier_id)?;
             match state.protocol.observe_wait(barrier_id) {
                 Ok(first) => first_wait |= first,
                 Err(error) => {
@@ -3369,6 +3374,12 @@ fn apply_mbarrier_commit_causality(
                         operation.id().global_warp_id(),
                         lane_id,
                     )?;
+                } else if state.causality.barrier_state(barrier_id).is_some() {
+                    state.causality.mbarrier_init_again(
+                        barrier_id,
+                        operation.id().global_warp_id(),
+                        lane_id,
+                    )?;
                 } else {
                     state.causality.mbarrier_init(
                         barrier_id,
@@ -3492,6 +3503,21 @@ fn apply_mbarrier_wait_causality(
         )?;
     }
     Ok(())
+}
+
+/// Reject a wait or test that is not ordered after every init of a barrier
+/// that was initialized more than once.
+fn require_repeated_init_before(
+    state: &mut SyncCheckState,
+    operation: &DynamicOpId,
+    barrier_id: PhysicalBarrierId,
+) -> Result<(), EngineError> {
+    state
+        .causality
+        .validate_repeated_init(barrier_id, operation.global_warp_id())
+        .map_err(|error| {
+            record_causality_error(state, operation, SyncCheckEffectKind::MbarrierWait, error)
+        })
 }
 
 fn record_causality_error(

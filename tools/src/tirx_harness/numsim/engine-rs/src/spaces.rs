@@ -594,6 +594,32 @@ impl SharedMemory {
         Ok(())
     }
 
+    /// Whether any of these bytes has been written in this launch, since the
+    /// last [`Self::forget_stores`].
+    pub(crate) fn is_stored_to(
+        &self,
+        allocation: &SharedAllocation,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<bool, AddressSpaceError> {
+        Ok(self
+            .bytes
+            .byte_validity(&allocation.raw, byte_offset, byte_len)?
+            .contains(&true))
+    }
+
+    /// Make these bytes count as never written.
+    pub(crate) fn forget_stores(
+        &self,
+        allocation: &SharedAllocation,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), AddressSpaceError> {
+        self.bytes
+            .invalidate(&allocation.raw, byte_offset, byte_len)?;
+        Ok(())
+    }
+
     /// The bytes `requester`'s CTA holds at `byte_offset` of `allocation`, for
     /// analysis; see [`GlobalMemory::peek_initialized_bytes_into`].
     pub(crate) fn peek_cta_bytes_into(
