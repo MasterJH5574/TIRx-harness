@@ -1,5 +1,6 @@
 """An error that stops the simulation names the kernel line that raised it."""
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,8 @@ from tirx_harness.numsim.checkers import _run_synccheck
 from tvm_tirx.script import tirx as T
 
 _LINES = Path(__file__).read_text().splitlines()
+# Text that looks like the generated code the line is added to.
+_MESSAGE = 'lane 7 fails "\\" (why)? return Err(this)?'
 
 
 @T.function
@@ -47,7 +50,7 @@ def kernel(case: T.int32, zero: T.int32, output: T.Tensor((32,), "uint32")):
         if case == 10:
             word[0] = T.Cast("uint32", lane // zero)  # division
         if case == 11:
-            T.assert_(lane < 7, "lane 7 fails")  # assertion
+            T.assert_(lane < 7, _MESSAGE)  # assertion
         if case == 12:
             T.ptx.discard.global_.L2(output.ptr_to([1]))  # discard
         if case == 13:
@@ -81,6 +84,8 @@ def test_a_failing_instruction_names_its_line(case):
     error = report.to_dict()["native"]["execution_error"]
     if kind is not None:
         assert error["kind"] == kind
+    if name == "assertion":
+        assert json.dumps(_MESSAGE) in error["message"]  # as TIRx prints it
     line = error["operation"]["source"]["source_span"]["line"]
     assert _LINES[line - 1].endswith(f"# {name}"), error
 

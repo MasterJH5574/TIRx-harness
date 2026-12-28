@@ -667,25 +667,39 @@ impl<'a> Emitter<'a> {
     ///
     /// An engine instruction receives its site and names itself. Each other
     /// fallible step of a statement (an address or index computation, a check)
-    /// goes through here, so that no error is without its kernel line.
+    /// goes through here, so that no error is without its kernel line. A quoted
+    /// text, such as the kernel's own assertion message, stays as it is.
     pub fn step(&self, code: &str) -> String {
         let locate = self.locate_step();
         if locate.is_empty() {
             return code.to_owned();
         }
-        let mut parts = code.split(")?");
-        let mut located = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
-            located.push(')');
-            // An operand inside `code` may name its step already.
-            if !located.ends_with(", error))") {
-                located.push_str(&locate);
-            }
-            located.push('?');
-            located.push_str(part);
-        }
         let fail = locate.replace(".map_err(|error| locate_step(", "return fail_step(");
-        located.replace("return Err(", fail.trim_end_matches("error))"))
+        let fail = fail.trim_end_matches("error))");
+        let (mut located, mut rest, mut quoted) = (String::new(), code, false);
+        while let Some(next) = rest.chars().next() {
+            let mut taken = next.len_utf8();
+            if !quoted && rest.starts_with(")?") {
+                taken = 2;
+                located.push(')');
+                // An operand inside `code` may name its step already.
+                if !located.ends_with(", error))") {
+                    located.push_str(&locate);
+                }
+                located.push('?');
+            } else if !quoted && rest.starts_with("return Err(") {
+                taken = "return Err(".len();
+                located.push_str(fail);
+            } else {
+                if quoted && next == '\\' {
+                    taken += rest[taken..].chars().next().map_or(0, char::len_utf8);
+                }
+                quoted ^= next == '"';
+                located.push_str(&rest[..taken]);
+            }
+            rest = &rest[taken..];
+        }
+        located
     }
 
     /// Emit a line of generated code that can fail without an engine instruction.
