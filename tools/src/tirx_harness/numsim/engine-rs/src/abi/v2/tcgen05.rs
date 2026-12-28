@@ -2,7 +2,12 @@
 
 pub use crate::runtime::instructions::tcgen05::{
     alloc, commit, cp, dealloc, fence, ld, mma, mma_sp, relinquish_alloc_permit, shift, st,
-    variant, wait_ld, wait_st, AllocVariant, CommitVariant, CpVariant, DeallocVariant,
-    FenceVariant, LdVariant, MmaSpVariant, MmaVariant, RelinquishAllocPermitVariant, ShiftVariant,
-    StVariant,
+    variant, AllocVariant, CommitVariant, CpVariant, DeallocVariant, FenceVariant, LdVariant,
+    MmaSpVariant, MmaVariant, RelinquishAllocPermitVariant, ShiftVariant, StVariant,
 };
+
+super::instruction::located_instructions! {
+    [crate::runtime::instructions::tcgen05]
+    pub async fn wait_ld() -> ();
+    pub async fn wait_st() -> ();
+}

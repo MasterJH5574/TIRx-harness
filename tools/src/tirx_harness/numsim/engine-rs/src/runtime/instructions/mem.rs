@@ -653,9 +653,13 @@ where
         std::any::type_name::<(T, S, Sem)>(),
     );
     let warp = engine(warp);
+    let instruction = context;
+    let locate = crate::abi::v2::locate_instruction_error;
     let context = context.into_inner();
     let (pointer, _logical_buffer) = address.into_parts();
-    let pointer = pointer.into_byte_storage_access_width(T::Storage::BYTE_LEN)?;
+    let pointer = pointer
+        .into_byte_storage_access_width(T::Storage::BYTE_LEN)
+        .map_err(|error| locate(warp, instruction, site, error.into()))?;
     let mask = context.active_mask();
     let operation =
         warp.begin_optional_operation(context, site.get(), OperationKind::Load, false)?;
@@ -668,7 +672,8 @@ where
             Sem::VALUE,
             accepts,
         )
-        .await?;
+        .await
+        .map_err(|error| locate(warp, instruction, site, error.into()))?;
     warp.finish_optional_operation(&operation)?;
     // The wait works in the word's bits; the destination wants the type the
     // kernel named. `decode_le` is the same door the ordinary load uses.

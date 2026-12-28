@@ -450,7 +450,7 @@ impl<'a> Emitter<'a> {
         }
         let root_reference = self.buffer_ref(&root)?;
         let name = self.control_name("global_root_pointer");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {name} = {{ let root = PhysicalPtr::new({root_reference}.clone(), WarpValue::splat(0_i64), 1); \
              let origin = root.generic_addresses_u64(&ctx, {active_mask})?; \
              let offsets = WarpValue::from_fn(|lane| {}[lane].wrapping_sub(origin[lane]) as i64); \

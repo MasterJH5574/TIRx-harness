@@ -758,7 +758,7 @@ impl<'a> Emitter<'a> {
             return Ok(pointer);
         }
         let address = self.temp("address_of");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {address} = ({}).generic_addresses_u64(&ctx, ctx.active_mask())?;",
             pointer.code
         ));
@@ -860,7 +860,7 @@ impl<'a> Emitter<'a> {
             }
             let (materialized, uniformity) = if argument.rust_type == "PhysicalPtr" {
                 let materialized = self.temp("reinterpret_address");
-                self.emit_line(&format!(
+                self.emit_step(&format!(
                     "let {materialized} = ({}).generic_addresses_u64(&ctx, ctx.active_mask())?;",
                     argument.code
                 ));
@@ -1297,7 +1297,7 @@ impl<'a> Emitter<'a> {
         };
         self.emit_line(&format!("    let warp_size = {warp_size};"));
         self.emit_line("    if selector < 0 || warp_size != WARP_SIZE as i64 || width <= 0 || width > WARP_SIZE as i64 || (WARP_SIZE as i64) % width != 0_i64 {");
-        self.emit_line(
+        self.emit_step(
             "        return Err(EngineError::message(\"invalid warp shuffle selector/width\"));",
         );
         self.emit_line("    }");

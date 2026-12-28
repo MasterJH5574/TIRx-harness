@@ -262,6 +262,31 @@ pub fn locate_error<M: crate::engine_mode::EngineMode>(
         .with_located_operation(&operation)
 }
 
+/// Name the source operation `source_op_id` on the error of a generated step
+/// that is no engine instruction: an address or index computation, a check.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn locate_step(
+    ctx: &WarpContext,
+    source_op_id: u64,
+    error: impl Into<crate::abi::v2::EngineError>,
+) -> EngineError {
+    let site = crate::abi::v2::SiteId::new(source_op_id);
+    crate::abi::v2::locate_step_error(v2_context(*ctx), site, error.into()).into()
+}
+
+/// `Err` of [`locate_step`], for a generated check that failed.
+#[doc(hidden)]
+#[cold]
+pub fn fail_step<T>(
+    ctx: &WarpContext,
+    source_op_id: u64,
+    error: EngineError,
+) -> Result<T, EngineError> {
+    Err(locate_step(ctx, source_op_id, error))
+}
+
 /// Materialize a frontend-owned index list without unrolling every buffer clone.
 #[inline(never)]
 pub fn select_runtime_buffers(buffers: &[RuntimeBuffer], indices: &[usize]) -> Vec<RuntimeBuffer> {

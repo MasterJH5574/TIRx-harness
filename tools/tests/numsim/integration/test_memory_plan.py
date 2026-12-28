@@ -319,8 +319,8 @@ def _runtime_pointer_view(kernel, byte_len, itemsize):
     source = emitted_module(kernel)
     views = [line for line in source.splitlines() if "let pointer_view_" in line]
     assert len(views) == 1
-    assert ".pointer_space_for_mask(ctx.active_mask())?" in views[0]
-    assert f"0_usize, {byte_len}_usize, {itemsize}_usize, &ctx, ctx.active_mask())?" in views[0]
+    assert ".pointer_space_for_mask(ctx.active_mask())" in views[0]
+    assert f"0_usize, {byte_len}_usize, {itemsize}_usize, &ctx, ctx.active_mask())" in views[0]
     return source
 
 

@@ -76,6 +76,15 @@ impl DiagnosticLabel {
             .with_context(format_args!("{}{detail}: ", self.value))
     }
 
+    /// Member masks that contradict each other or their own lane, whatever
+    /// lanes execute.
+    pub(crate) fn inconsistent_member_masks(
+        &self,
+        detail: fmt::Arguments<'_>,
+    ) -> crate::EngineError {
+        crate::EngineError::inconsistent_member_masks(format!("{}{detail}", self.value))
+    }
+
     /// A divergence from `required_mask` (the warp's existing lanes for a
     /// convergence or member-mask check), which never blames absent lanes.
     pub(crate) fn warp_collective_divergence_requiring(

@@ -36,10 +36,12 @@ pub struct WarpContext {
     global_warp_id: usize,
     cluster_id: usize,
     cta_id_in_cluster: usize,
-    warp_id_in_cta: usize,
+    warp_id_in_cta: u32,
     launch_mask: WarpMask,
     active_mask: WarpMask,
     control_provenance: ControlProvenance,
+    /// The kernel of the module that runs, for the source line of an error.
+    kernel_index: u32,
 }
 
 impl WarpContext {
@@ -53,14 +55,24 @@ impl WarpContext {
         let launch_mask = topology.lane_mask_for_warp_in_cta(warp_id_in_cta);
         Self {
             topology,
+            kernel_index: 0,
             global_warp_id,
             cluster_id,
             cta_id_in_cluster,
-            warp_id_in_cta,
+            warp_id_in_cta: warp_id_in_cta as u32,
             launch_mask,
             active_mask: launch_mask,
             control_provenance: ControlProvenance::None,
         }
+    }
+
+    pub(crate) const fn with_kernel_index(mut self, kernel_index: usize) -> Self {
+        self.kernel_index = kernel_index as u32;
+        self
+    }
+
+    pub(crate) const fn kernel_index(self) -> usize {
+        self.kernel_index as usize
     }
 
     pub const fn topology(self) -> LaunchTopology {
@@ -84,7 +96,7 @@ impl WarpContext {
     }
 
     pub const fn warp_id_in_cta(self) -> usize {
-        self.warp_id_in_cta
+        self.warp_id_in_cta as usize
     }
 
     pub const fn active_mask(self) -> WarpMask {

@@ -6947,6 +6947,7 @@ where
     #[cfg(feature = "profile")]
     crate::instruction_profile::record(context, site, std::any::type_name::<V>());
     issue_mapped_gemm_tile::<V>(warp, context, site, destination, a, b, args, false)
+        .map_err(|error| crate::abi::v2::locate_instruction_error(warp, context, site, error))
 }
 
 /// Static `tcgen05.mma.ws` specialization accepted by [`gemm_async_ws`].
@@ -6982,6 +6983,7 @@ where
     #[cfg(feature = "profile")]
     crate::instruction_profile::record(context, site, std::any::type_name::<V>());
     issue_mapped_gemm_tile::<V>(warp, context, site, destination, a, b, args, true)
+        .map_err(|error| crate::abi::v2::locate_instruction_error(warp, context, site, error))
 }
 
 #[cfg(test)]

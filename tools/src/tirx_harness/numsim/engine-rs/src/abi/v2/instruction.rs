@@ -113,6 +113,7 @@ macro_rules! register_instruction {
             #[cfg(feature = "profile")]
             $crate::instruction_profile::record(context, site, std::any::type_name::<V>());
             <V as $spec::sealed::Execute>::execute(context, site, args)
+                .map_err(|error| $crate::abi::v2::locate_step_error(context, site, error))
         }
     };
 }
@@ -434,9 +435,58 @@ macro_rules! async_mapped_instruction {
     };
 }
 
+/// Define the public form of instructions that have one spelling and therefore
+/// no specialization: the function of the same name in `$module`, whose error
+/// names the instruction. An implementation is never exported directly.
+macro_rules! located_instructions {
+    ($module:tt) => {};
+    (
+        [$($module:tt)*]
+        pub fn $name:ident $([const $parameter:ident: $kind:ty])?
+        ($($argument:ident: $type:ty),* $(,)?) -> $output:ty;
+        $($rest:tt)*
+    ) => {
+        #[inline(never)]
+        pub fn $name $(<const $parameter: $kind>)? (
+            engine: &mut $crate::abi::v2::Engine,
+            context: $crate::abi::v2::ExecCtx,
+            site: $crate::abi::v2::SiteId,
+            $($argument: $type,)*
+        ) -> Result<$output, $crate::abi::v2::EngineError> {
+            $($module)*::$name $(::<$parameter>)? (engine, context, site, $($argument,)*)
+                .map_err(|error| {
+                    $crate::abi::v2::locate_instruction_error(engine, context, site, error.into())
+                })
+        }
+        $crate::abi::v2::instruction::located_instructions!([$($module)*] $($rest)*);
+    };
+    (
+        [$($module:tt)*]
+        pub async fn $name:ident $([const $parameter:ident: $kind:ty])?
+        ($($argument:ident: $type:ty),* $(,)?) -> $output:ty;
+        $($rest:tt)*
+    ) => {
+        #[inline(never)]
+        pub async fn $name $(<const $parameter: $kind>)? (
+            engine: &mut $crate::abi::v2::Engine,
+            context: $crate::abi::v2::ExecCtx,
+            site: $crate::abi::v2::SiteId,
+            $($argument: $type,)*
+        ) -> Result<$output, $crate::abi::v2::EngineError> {
+            $($module)*::$name $(::<$parameter>)? (engine, context, site, $($argument,)*)
+                .await
+                .map_err(|error| {
+                    $crate::abi::v2::locate_instruction_error(engine, context, site, error.into())
+                })
+        }
+        $crate::abi::v2::instruction::located_instructions!([$($module)*] $($rest)*);
+    };
+}
+
 pub(crate) use async_instruction;
 pub(crate) use async_mapped_instruction;
 pub(crate) use instruction_variant;
+pub(crate) use located_instructions;
 pub(crate) use mapped_instruction;
 pub(crate) use register_instruction;
 pub(crate) use sync_instruction;

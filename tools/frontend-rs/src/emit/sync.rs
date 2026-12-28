@@ -2261,7 +2261,7 @@ impl<'a> Emitter<'a> {
         let mut remote_rank: Option<RustValue> = None;
         if marker.contains("Remote") {
             let rank_name = self.control_name("mbarrier_target_rank");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {rank_name} = ({}).shared_target_cta_ranks(&ctx, ctx.active_mask())?;",
                 pointer.code
             ));

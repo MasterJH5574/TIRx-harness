@@ -380,6 +380,13 @@ pub fn join_lane_groups(
         .map_err(Into::into)
 }
 
+/// Name the loop at `site` on an error of its bookkeeping.
+#[cold]
+fn locate_loop_error(warp: &super::Engine, site: SiteId, error: crate::EngineError) -> EngineError {
+    let context = ExecCtx::from_inner(warp.context());
+    crate::abi::v2::locate_instruction_error(warp, context, site, error.into())
+}
+
 /// Enter one dynamic native `for` body occurrence.  The body ordinal is a
 /// runtime control-flow fact, not part of the static specialization.
 #[inline(never)]
@@ -390,7 +397,7 @@ pub fn for_enter(
 ) -> Result<(), EngineError> {
     engine(warp)
         .native_for_enter(site.get(), iteration_ordinal)
-        .map_err(Into::into)
+        .map_err(|error| locate_loop_error(warp, site, error))
 }
 
 /// Finish one dynamic native `for` body occurrence. `next_iteration_ordinal`
@@ -406,7 +413,7 @@ pub async fn for_exit(
     engine(warp)
         .native_for_exit(site.get(), next_iteration_ordinal, next_live.into_inner())
         .await
-        .map_err(Into::into)
+        .map_err(|error| locate_loop_error(warp, site, error))
 }
 
 /// Enter one dynamic native `while` body occurrence.
@@ -419,7 +426,7 @@ pub async fn while_enter(
     engine(warp)
         .native_while_enter(site.get(), live.into_inner())
         .await
-        .map_err(Into::into)
+        .map_err(|error| locate_loop_error(warp, site, error))
 }
 
 /// Finish one dynamic native `while` body occurrence.
@@ -432,7 +439,7 @@ pub async fn while_exit(
     engine(warp)
         .native_while_exit(site.get(), next_live.into_inner())
         .await
-        .map_err(Into::into)
+        .map_err(|error| locate_loop_error(warp, site, error))
 }
 
 #[cfg(all(test, not(feature = "analysis-core")))]

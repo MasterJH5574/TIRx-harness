@@ -129,6 +129,14 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn emit_stmt(&mut self, stmt: &Stmt, previous: Option<&Stmt>) -> AResult<()> {
+        let outer = self.statement_site;
+        self.statement_site = self.op_ids.get(&oref(stmt.clone())).copied().or(outer);
+        let result = self.emit_stmt_reporting(stmt, previous);
+        self.statement_site = outer;
+        result
+    }
+
+    fn emit_stmt_reporting(&mut self, stmt: &Stmt, previous: Option<&Stmt>) -> AResult<()> {
         if !self.diagnostics.enabled {
             return self.emit_stmt_inner(stmt, previous);
         }

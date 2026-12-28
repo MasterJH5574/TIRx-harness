@@ -62,7 +62,7 @@ impl<'a> Emitter<'a> {
         let condition = self.coerce_value(condition, "bool", "trap_predicate")?;
         if condition.uniformity == Uniformity::Uniform {
             self.emit_line(&format!("if !({}) {{", condition.code));
-            self.emit_line(
+            self.emit_step(
                 "    return Err(EngineError::message(\"GPU assertion condition failed\"));",
             );
             self.emit_line("}");
@@ -80,7 +80,7 @@ impl<'a> Emitter<'a> {
             condition_mask.code
         ));
         self.emit_line(&format!("if !{failed}.is_empty() {{"));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "    return Err(EngineError::message(format!(\"GPU assertion condition failed; lanes={{:?}}\", {failed}.iter().collect::<Vec<_>>() )));"
         ));
         self.emit_line("}");

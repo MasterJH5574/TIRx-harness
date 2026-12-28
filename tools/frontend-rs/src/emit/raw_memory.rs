@@ -797,7 +797,7 @@ impl<'a> Emitter<'a> {
         let address = self.control_name("ldu_uniform_address");
         let locate = self.naming_operand("address", |this| this.locate_operand_error());
         self.emit_line("if !ctx.active_mask().is_empty() {");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {address} = ({}).resolve_uniform(&ctx, ctx.active_mask())?;",
             pointer.code
         ));
@@ -827,10 +827,10 @@ impl<'a> Emitter<'a> {
         let physical_offset = self.control_name("decoded_b128_physical_offset");
         self.emit_line(&format!("let {source_base} = ({}).clone();", pointer.code));
         self.emit_line(&format!("for b128_lane in {active_mask} {{"));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "    let _ = {source_base}.lane_read_byte_offset(b128_lane, 16_usize)?;"
         ));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "    let {physical_offset} = {source_base}.lane_physical_byte_offset(b128_lane, 16_usize)?;"
         ));
         self.emit_line(&format!("    if {physical_offset} % 16_usize != 0 {{"));
@@ -849,7 +849,7 @@ impl<'a> Emitter<'a> {
             self.emit_line(&format!(
                 "let {offsets} = WarpValue::splat({byte_offset}_i64);"
             ));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {half_pointer} = physical_ptr_byte_offset(&{source_base}, &{offsets}, 8_usize, {active_mask})?;"
             ));
             let site = self.v2_site(Some(source_op_id));
@@ -1071,7 +1071,7 @@ impl<'a> Emitter<'a> {
                     "let {offsets} = WarpValue::splat({}_i64);",
                     index * itemsize
                 ));
-                self.emit_line(&format!(
+                self.emit_step(&format!(
                     "let {element_pointer} = physical_ptr_byte_offset(&{source_base}, &{offsets}, {itemsize}_usize, ctx.active_mask())?;"
                 ));
                 let variant = decoded_load_variant(
@@ -1325,13 +1325,13 @@ impl<'a> Emitter<'a> {
             "let mut {source_byte_offsets} = WarpValue::splat(0_i64);"
         ));
         self.emit_line(&format!("for {lane} in ctx.active_mask() {{"));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "    {source_byte_offsets}[{lane}] = {}[{lane}].checked_mul({itemsize}_i64).ok_or_else(|| EngineError::message(\"legacy ldmatrix source byte offset overflow\"))?;",
             source_offsets.code
         ));
         self.emit_line("}");
         let source_pointer = self.control_name("legacy_ldmatrix_source_pointer");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {source_pointer} = physical_ptr_byte_offset(&{}, &{source_byte_offsets}, {itemsize}_usize, ctx.active_mask())?;",
             source.code
         ));
@@ -1365,17 +1365,17 @@ impl<'a> Emitter<'a> {
                 "let mut {destination_byte_offsets} = WarpValue::splat(0_i64);"
             ));
             self.emit_line(&format!("for {destination_lane} in ctx.active_mask() {{"));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "    {destination_byte_offsets}[{destination_lane}] = {}[{destination_lane}].checked_mul({itemsize}_i64).and_then(|value| value.checked_add({}_i64)).ok_or_else(|| EngineError::message(\"legacy ldmatrix destination byte offset overflow\"))?;",
                 destination_offsets.code,
                 index * 4
             ));
             self.emit_line("}");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {destination_pointer} = physical_ptr_byte_offset(&{}, &{destination_byte_offsets}, 4_usize, ctx.active_mask())?;",
                 destination.code
             ));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "write_frontend_register_result::<u32>(&physical, {}, &{destination_pointer}, {fragment})?;",
                 abi::context("ctx")
             ));
@@ -1403,26 +1403,26 @@ impl<'a> Emitter<'a> {
                 "let mut {source_byte_offsets} = WarpValue::splat(0_i64);"
             ));
             self.emit_line(&format!("for {lane} in ctx.active_mask() {{"));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "    let {thread} = ctx.warp_id_in_cta().checked_mul(WARP_SIZE).and_then(|value| value.checked_add({lane})).ok_or_else(|| EngineError::message(\"legacy ldmatrix thread index overflow\"))?;"
             ));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "    let {stride} = usize::try_from({source_strides}[{lane}]).map_err(|_| EngineError::message(\"negative legacy ldmatrix shared stride\"))?;"
             ));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "    let {source_element} = {}_usize.checked_mul({stride}).and_then(|value| value.checked_mul(16_usize)).and_then(|value| value.checked_add(({thread} % 4_usize) * 4_usize * {stride})).and_then(|value| value.checked_add({}_usize * {stride})).and_then(|value| value.checked_add({thread} / 4_usize)).and_then(|value| value.checked_add({}_usize)).ok_or_else(|| EngineError::message(\"legacy ldmatrix source offset overflow\"))?;",
                 (element % 8) / 4,
                 element % 4,
                 element / 8 * 8
             ));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "    {source_byte_offsets}[{lane}] = i64::try_from({source_element}).map_err(|_| EngineError::message(\"legacy ldmatrix source offset exceeds i64\"))?;"
             ));
             self.emit_line("}");
             let source_pointer =
                 self.control_name(&format!("legacy_ldmatrix_gather_source_pointer_{element}"));
             let loaded = self.control_name(&format!("legacy_ldmatrix_gather_value_{element}"));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {source_pointer} = physical_ptr_byte_offset(&{source}, &{source_byte_offsets}, 1_usize, ctx.active_mask())?;"
             ));
             let site = self.v2_site(Some(source_op_id));
@@ -1445,17 +1445,17 @@ impl<'a> Emitter<'a> {
                 "let mut {destination_byte_offsets} = ({destination_offsets}).clone();"
             ));
             self.emit_line(&format!("for {destination_lane} in ctx.active_mask() {{"));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "    {destination_byte_offsets}[{destination_lane}] = {destination_byte_offsets}[{destination_lane}].checked_add({element}_i64).ok_or_else(|| EngineError::message(\"legacy ldmatrix destination offset overflow\"))?;"
             ));
             self.emit_line("}");
             let destination_pointer = self.control_name(&format!(
                 "legacy_ldmatrix_gather_destination_pointer_{element}"
             ));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {destination_pointer} = physical_ptr_byte_offset(&{destination}, &{destination_byte_offsets}, 1_usize, ctx.active_mask())?;"
             ));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "write_frontend_register_result::<u8>(&physical, {}, &{destination_pointer}, {loaded})?;",
                 abi::context("ctx")
             ));
@@ -1466,7 +1466,7 @@ impl<'a> Emitter<'a> {
         let mut pointer = self.emit_expr(call.address.as_ref().expect("address"))?;
         if pointer.rust_type == "PhysicalPtr" {
             let address = self.temp("ptr_byte_offset_address");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {address} = ({}).generic_addresses_u64(&ctx, ctx.active_mask())?;",
                 pointer.code
             ));
@@ -1494,7 +1494,7 @@ impl<'a> Emitter<'a> {
         let mut pointer = self.emit_expr(call.address.as_ref().expect("address"))?;
         let result = self.temp("shared_address");
         if pointer.rust_type == "PhysicalPtr" {
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {result} = ({}).shared_byte_addresses_u32(&ctx, ctx.active_mask())?;",
                 pointer.code
             ));
@@ -1507,13 +1507,13 @@ impl<'a> Emitter<'a> {
                 ));
             }
             if self.use_typed_helpers && self.selected_lane.is_none() {
-                self.emit_line(&format!(
+                self.emit_step(&format!(
                     "let {result} = numsim_decode_shared_address(&({}), &physical, ctx)?;",
                     pointer.code
                 ));
             } else {
                 for line in shared_address_decode_lines(&pointer.code, &result) {
-                    self.emit_line(&line);
+                    self.emit_step(&line);
                 }
             }
         }

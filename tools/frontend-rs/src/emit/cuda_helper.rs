@@ -1103,7 +1103,7 @@ impl<'a> Emitter<'a> {
             }
             let site = self.expr_site(expr);
             let second_destination = self.temp("st_async_second_destination");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {second_destination} = ({destination_pointer}).with_byte_offset(&WarpValue::splat(16_i64), 1_usize, ctx.active_mask())?;"
             ));
             let variant = ST_ASYNC_TASK_INFO_VARIANT;
@@ -1457,7 +1457,7 @@ impl<'a> Emitter<'a> {
                 self.emit_line(&format!(
                     "let {byte_offset} = WarpValue::splat(({loop_index} + {offset}_i64) * 4_i64);"
                 ));
-                self.emit_line(&format!(
+                self.emit_step(&format!(
                     "let {element_pointer} = physical_ptr_byte_offset(&{}, &{byte_offset}, 4_usize, ctx.active_mask())?;",
                     pointer.code
                 ));
@@ -1593,7 +1593,7 @@ impl<'a> Emitter<'a> {
         self.emit_line(&format!(
             "let {offsets} = WarpValue::splat({byte_offset}_i64);"
         ));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {result} = {pointer}.with_byte_offset(&{offsets}, {itemsize}_usize, ctx.active_mask())?;"
         ));
         result

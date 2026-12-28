@@ -296,9 +296,9 @@ def _substituted_source(spec: ModuleSpec, kernels: tuple[PrimFuncSpec, ...]) -> 
     return substituted
 
 
-# Node kinds that take their nearest enclosing span when they have none, as in
-# the native frontend's `ENCLOSING_SPAN_KINDS`.
-_ENCLOSING_SPAN_KINDS = frozenset({"TensorLoad", "TensorStore"})
+# Nodes that take their nearest enclosing span when they have none, as in the
+# native frontend's `takes_enclosing_span`.
+_ENCLOSING_SPAN_NODES = (ir.Stmt, ir.Call, ir.TensorLoad)
 
 
 def attach_source_nodes(
@@ -343,9 +343,9 @@ def attach_source_nodes(
                     f"at entry {index}: expected {entry.kind}, found {type(node).__name__}"
                 )
             span = source_span_from_node(node)
-            if span is None and entry.kind in _ENCLOSING_SPAN_KINDS:
-                # As the native frontend does: an element access traced without
-                # its own span takes the kernel line that wrote it.
+            if span is None and isinstance(node, _ENCLOSING_SPAN_NODES):
+                # As the native frontend does: an operation traced without its
+                # own span takes the kernel line that wrote it.
                 if enclosing_spans is None:
                     enclosing_spans = native_frontend.post_order_enclosing_spans(func.body)
                     if len(enclosing_spans) != len(nodes):

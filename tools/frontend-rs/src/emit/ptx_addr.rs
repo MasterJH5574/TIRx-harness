@@ -109,7 +109,7 @@ impl<'a> Emitter<'a> {
         let mut pointer = self.emit_expr(&addr.base)?;
         if pointer.rust_type == "PhysicalPtr" {
             let base = self.temp("ptx_addr_base");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {base} = ({}).generic_addresses_u64(&ctx, ctx.active_mask())?;",
                 pointer.code
             ));

@@ -462,6 +462,7 @@ struct NativeWhileLoopState {
 
 impl<M: EngineMode> WarpEngine<M> {
     pub(crate) fn new(context: WarpContext, kernel: KernelEngine<M>) -> Self {
+        let context = context.with_kernel_index(kernel.kernel_index());
         Self {
             context,
             kernel,

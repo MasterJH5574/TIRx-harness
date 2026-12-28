@@ -380,7 +380,7 @@ impl<'a> Emitter<'a> {
             .clone()
             .filter(|mask| !mask.is_empty())
             .unwrap_or_else(|| "ctx.active_mask()".to_owned());
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {address} = ({}).generic_addresses_u64(&ctx, {mask})?;",
             value.code
         ));
@@ -720,7 +720,7 @@ impl<'a> Emitter<'a> {
             offset = RustValue::new(negated, "i64", Uniformity::Varying);
         }
         let result = self.temp("pointer_byte_offset");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {result} = {}.with_byte_offset(&{}, 1_usize, ctx.active_mask())?.into_byte_address(ctx.active_mask())?;",
             pointer.code, offset.code
         ));
@@ -1427,7 +1427,7 @@ impl<'a> Emitter<'a> {
             };
             let uniformity = join_uniformity([lhs.uniformity, rhs.uniformity]);
             let (code, requires_statement) = if is_integer_rust_type(&rust_type) {
-                render_integer_binary(
+                let (code, requires_statement) = render_integer_binary(
                     kind,
                     &lhs_code,
                     &rhs_code,
@@ -1435,7 +1435,12 @@ impl<'a> Emitter<'a> {
                     self.nonnegative_floor,
                     self.integer_error_context,
                     self.integer_error_label.as_deref(),
-                )?
+                )?;
+                if self.integer_error_context == "engine" {
+                    (self.step(&code), requires_statement)
+                } else {
+                    (code, requires_statement)
+                }
             } else {
                 (
                     render_float_binary(kind, &lhs_code, &rhs_code, &rust_type)?,

@@ -473,7 +473,7 @@ impl<'a> Emitter<'a> {
 
     /// A `.map_err` that names the innermost call being emitted as the site of
     /// an operand-resolution error, and the operand, so its report carries that
-    /// call's kernel line; empty outside a call.
+    /// call's kernel line; outside a call, one that names the statement.
     pub(super) fn locate_operand_error(&self) -> String {
         match self.call_site_stack.last().copied().flatten() {
             Some(op_id) => {
@@ -482,7 +482,7 @@ impl<'a> Emitter<'a> {
                     ".map_err(|error| locate_error(&*warp, &ctx, {op_id}_u64, {operand:?}, error))"
                 )
             }
-            None => String::new(),
+            None => self.locate_step(),
         }
     }
 
@@ -1195,7 +1195,7 @@ impl<'a> Emitter<'a> {
             "({}).pointer_space_for_mask(ctx.active_mask())?",
             pointer.code
         );
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {reference} = {pointer_code}.runtime_view(&physical, {pointer_space}, {byte_offset}_usize, {byte_len}_usize, {itemsize}_usize, &ctx, ctx.active_mask())?;"
         ));
         self.dynamic_buffers.push((tensor.clone(), reference));
@@ -1231,7 +1231,7 @@ impl<'a> Emitter<'a> {
         let message = json_string(message);
         if condition.uniformity == Uniformity::Uniform {
             self.emit_line(&format!("if !({}) {{", condition.code));
-            self.emit_line(&format!("    return Err(EngineError::{error}{message}));"));
+            self.emit_step(&format!("    return Err(EngineError::{error}{message}));"));
             self.emit_line("}");
             return Ok(());
         }
@@ -1247,7 +1247,7 @@ impl<'a> Emitter<'a> {
             condition_mask.code
         ));
         self.emit_line(&format!("if !{failed}.is_empty() {{"));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "    return Err(EngineError::{error}format!(\"{{}}; failed lanes={{:?}}\", {message}, {failed}.iter().collect::<Vec<_>>() )));"
         ));
         self.emit_line("}");
@@ -1631,7 +1631,7 @@ impl<'a> Emitter<'a> {
             self.emit_line(&format!("let mut {live} = {parent};"));
             if step.uniformity == Uniformity::Uniform {
                 self.emit_line(&format!("if ({}) <= 0_i64 {{", step.code));
-                self.emit_line(
+                self.emit_step(
                     "    return Err(EngineError::message(\"For step must be positive\"));",
                 );
                 self.emit_line("}");
@@ -1643,7 +1643,7 @@ impl<'a> Emitter<'a> {
                     step_lanes.code
                 ));
                 self.emit_line(&format!("if !{invalid_step}.is_empty() {{"));
-                self.emit_line(&format!(
+                self.emit_step(&format!(
                     "    return Err(EngineError::message(format!(\"For step must be positive; failed lanes={{:?}}\", {invalid_step}.iter().collect::<Vec<_>>() )));"
                 ));
                 self.emit_line("}");
@@ -1677,7 +1677,7 @@ impl<'a> Emitter<'a> {
                 "if ({}) > 0_i64 && ({}) <= 0_i64 {{",
                 extent.code, step.code
             ));
-            self.emit_line("    return Err(EngineError::message(\"For step must be positive\"));");
+            self.emit_step("    return Err(EngineError::message(\"For step must be positive\"));");
             self.emit_line("}");
             self.emit_line(&format!("let mut {offset} = 0_i64;"));
             self.emit_line(&format!("let mut {iteration} = 0_i64;"));
@@ -1699,11 +1699,11 @@ impl<'a> Emitter<'a> {
             self.emit_for_body(stmt, loop_stmt, allow_live_mutation, allow_nested_for_split)?;
             self.loop_depth -= 1;
             self.loop_live_masks.pop();
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "{offset} = {offset}.checked_add({}).ok_or_else(|| EngineError::message(\"For loop offset overflow\"))?;",
                 step.code
             ));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "{iteration} = {iteration}.checked_add(1_i64).ok_or_else(|| EngineError::message(\"For loop iteration overflow\"))?;"
             ));
             let next_iteration_mask = format!("next_iteration_mask_{suffix}");
@@ -1726,7 +1726,7 @@ impl<'a> Emitter<'a> {
                 step_lanes.code, extent_lanes.code
             ));
             self.emit_line(&format!("if !{invalid_step}.is_empty() {{"));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "    return Err(EngineError::message(format!(\"For step must be positive; failed lanes={{:?}}\", {invalid_step}.iter().collect::<Vec<_>>() )));"
             ));
             self.emit_line("}");
@@ -1756,12 +1756,12 @@ impl<'a> Emitter<'a> {
             self.loop_depth -= 1;
             self.loop_live_masks.pop();
             self.emit_line(&format!("for lane in {live} {{"));
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "    {offset}[lane] = {offset}[lane].checked_add({}[lane]).ok_or_else(|| EngineError::message(\"For loop offset overflow\"))?;",
                 step_lanes.code
             ));
             self.emit_line("}");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "{iteration} = {iteration}.checked_add(1_i64).ok_or_else(|| EngineError::message(\"For loop iteration overflow\"))?;"
             ));
             let next_iteration_mask = format!("next_iteration_mask_{suffix}");
@@ -1813,7 +1813,7 @@ impl<'a> Emitter<'a> {
             return unsupported("Return from inside a generated loop is not implemented");
         }
         self.emit_line("if ctx.active_mask() != ctx.launch_mask() {");
-        self.emit_line(
+        self.emit_step(
             "    return Err(EngineError::message(\"kernel return requires a full warp\"));",
         );
         self.emit_line("}");
@@ -1897,7 +1897,7 @@ impl<'a> Emitter<'a> {
         let mut raw_value = self.emit_expr(&oref(stmt.value.clone()))?;
         if raw_value.rust_type == "PhysicalPtr" {
             let address = self.control_name("stored_generic_address");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {address} = ({}).generic_addresses_u64(&ctx, ctx.active_mask())?;",
                 raw_value.code
             ));

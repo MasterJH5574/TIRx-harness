@@ -325,6 +325,8 @@ pub struct Emitter<'a> {
     /// Source op ids of the calls being emitted, innermost last: the site an
     /// operand-resolution error names.
     pub call_site_stack: Vec<Option<i64>>,
+    /// The source operation of the innermost statement being emitted.
+    pub statement_site: Option<i64>,
     /// The operand of the innermost call whose address is being resolved.
     pub operand_name: Option<&'static str>,
     pub integer_error_context: &'static str,
@@ -628,6 +630,7 @@ impl<'a> Emitter<'a> {
             nonnegative_floor: false,
             call_expr_stack: Vec::new(),
             call_site_stack: Vec::new(),
+            statement_site: None,
             operand_name: None,
             integer_error_context: "engine",
             integer_error_label: None,
@@ -650,6 +653,47 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// A `.map_err` that names the source operation being emitted, the innermost
+    /// call or else the statement, on the error of a step before its `?`.
+    pub(super) fn locate_step(&self) -> String {
+        let call = self.call_site_stack.iter().rev().flatten().next();
+        match call.copied().or(self.statement_site) {
+            Some(site) => format!(".map_err(|error| locate_step(&ctx, {site}_u64, error))"),
+            None => String::new(),
+        }
+    }
+
+    /// `code` with [`Self::locate_step`] at each `?` and each returned `Err`.
+    ///
+    /// An engine instruction receives its site and names itself. Each other
+    /// fallible step of a statement (an address or index computation, a check)
+    /// goes through here, so that no error is without its kernel line.
+    pub fn step(&self, code: &str) -> String {
+        let locate = self.locate_step();
+        if locate.is_empty() {
+            return code.to_owned();
+        }
+        let mut parts = code.split(")?");
+        let mut located = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            located.push(')');
+            // An operand inside `code` may name its step already.
+            if !located.ends_with(", error))") {
+                located.push_str(&locate);
+            }
+            located.push('?');
+            located.push_str(part);
+        }
+        let fail = locate.replace(".map_err(|error| locate_step(", "return fail_step(");
+        located.replace("return Err(", fail.trim_end_matches("error))"))
+    }
+
+    /// Emit a line of generated code that can fail without an engine instruction.
+    pub fn emit_step(&mut self, line: &str) {
+        let line = self.step(line);
+        self.emit_line(&line);
+    }
+
     pub fn emit_suspend_line(&mut self, line: &str) {
         self.mark_suspend();
         self.emit_line(line);
@@ -665,7 +709,7 @@ impl<'a> Emitter<'a> {
             return unsupported(format!("{label} cannot scalarize a lane mask"));
         }
         let scalar = self.control_name("uniform_i64");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {scalar} = require_uniform_i64(&{}, ctx.active_mask(), {})?;",
             value.code,
             json_string(label)

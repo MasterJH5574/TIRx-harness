@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::abi::v2::{ExecCtx, SiteId, WarpHandle};
+use crate::abi::v2::{locate_instruction_error, ExecCtx, SiteId, WarpHandle};
 use crate::effect::TensorMapObservation;
 use crate::{
     BufferView, EngineError, GlobalMemory, MemoryScope, OperationKind, PhysicalAddress,
@@ -371,6 +371,20 @@ impl RuntimeTensorMapRegistry {
         site: SiteId,
         scope: MemoryScope,
     ) -> Result<(), EngineError> {
+        self.release_all(warp, context, site, scope)
+            .map_err(|error| {
+                let warp = super::abi_transport::engine(warp);
+                locate_instruction_error(warp, context, site, error.into()).into()
+            })
+    }
+
+    fn release_all(
+        &self,
+        warp: &mut impl WarpHandle,
+        context: ExecCtx,
+        site: SiteId,
+        scope: MemoryScope,
+    ) -> Result<(), EngineError> {
         let context = context.into_inner();
         if context.active_mask().is_empty() {
             return Ok(());
@@ -472,6 +486,21 @@ impl RuntimeTensorMapRegistry {
         descriptor: &PhysicalPtr,
         scope: MemoryScope,
     ) -> Result<(), EngineError> {
+        self.acquire_lanes(warp, context, site, descriptor, scope)
+            .map_err(|error| {
+                let warp = super::abi_transport::engine(warp);
+                locate_instruction_error(warp, context, site, error.into()).into()
+            })
+    }
+
+    fn acquire_lanes(
+        &self,
+        warp: &mut impl WarpHandle,
+        context: ExecCtx,
+        site: SiteId,
+        descriptor: &PhysicalPtr,
+        scope: MemoryScope,
+    ) -> Result<(), EngineError> {
         let context = context.into_inner();
         let mask = context.active_mask();
         let warp = super::abi_transport::engine(warp);
@@ -566,6 +595,21 @@ impl RuntimeTensorMapRegistry {
     }
 
     pub fn lookup(
+        &self,
+        warp: &mut impl WarpHandle,
+        context: ExecCtx,
+        site: SiteId,
+        descriptor: &PhysicalPtr,
+        expected_rank: usize,
+    ) -> Result<RuntimeTensorMap, EngineError> {
+        self.lookup_bound(warp, context, site, descriptor, expected_rank)
+            .map_err(|error| {
+                let warp = super::abi_transport::engine(warp);
+                locate_instruction_error(warp, context, site, error.into()).into()
+            })
+    }
+
+    fn lookup_bound(
         &self,
         warp: &mut impl WarpHandle,
         context: ExecCtx,

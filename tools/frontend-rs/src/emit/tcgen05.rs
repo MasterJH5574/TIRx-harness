@@ -340,10 +340,10 @@ impl<'a> Emitter<'a> {
     fn tcgen_dealloc_operand(&mut self, parts: &AllocationParts) -> AResult<String> {
         let columns = self.uniform_i64(&parts.columns, "tcgen05.dealloc ncols")?;
         let address = self.uniform_i64(&parts.address, "tcgen05.dealloc address")?;
-        let operand = abi::splat(&format!(
+        let operand = abi::splat(&self.step(&format!(
             "u32::try_from({}).map_err(|_| EngineError::message(\"tcgen05.dealloc address is outside uint32\"))?",
             address.code
-        ));
+        )));
         Ok(format!(
             "({operand}, {} as usize, {}_usize)",
             columns.code, parts.group

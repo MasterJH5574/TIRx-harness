@@ -1053,7 +1053,7 @@ impl<'a> Emitter<'a> {
             unreachable!("dense MMA parts are lowered above");
         };
         let metadata_mask = self.control_name("decoded_sparse_mma_metadata_mask");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {metadata_mask} = WarpMask::from_bits(<{}>::metadata_source_mask({}_usize)?.bits()) & ctx.active_mask();",
             parts.variant, parts.selector
         ));
@@ -1095,16 +1095,16 @@ impl<'a> Emitter<'a> {
     ) -> AResult<String> {
         let (register_bytes, logical_itemsize) = matrix_register_storage(dtype)?;
         let base = self.control_name(&format!("{label}_base"));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {base} = {}.element_offset(&v2_register(({offsets}).clone()), {logical_itemsize}_usize, v2_mask(ctx.active_mask()))?;",
             abi::address(space, &abi::cloned(pointer), None)
         ));
         let registers: Vec<String> = (0..count)
             .map(|index| {
-                format!(
+                self.step(&format!(
                     "{base}.byte_offset(&{}, {logical_itemsize}_usize, v2_mask(ctx.active_mask()))?",
                     abi::splat(&format!("{}_i64", index * register_bytes))
-                )
+                ))
             })
             .collect();
         Ok(format!("[{}]", registers.join(", ")))
@@ -1220,12 +1220,12 @@ impl<'a> Emitter<'a> {
                 ))
             }
         };
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {base} = {}.element_offset(&v2_register({offsets}), {itemsize}_usize, v2_mask(ctx.active_mask()))?;",
             abi::address("v2::Generic", &destination, None)
         ));
         self.emit_line(&format!("for {slot} in 0..{local_size}_usize {{"));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "    let {address} = {base}.byte_offset(&{}, {itemsize}_usize, v2_mask(ctx.active_mask()))?;",
             abi::splat(&format!("({slot} * {itemsize}_usize) as i64"))
         ));
@@ -1279,11 +1279,11 @@ impl<'a> Emitter<'a> {
             "        (row as i64).wrapping_mul({destination_strides}[lane]).wrapping_add(col as i64)"
         ));
         self.emit_line("    });");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "    let {source_address} = {}.element_offset(&v2_register({source_elements}), {itemsize}_usize, v2_mask(ctx.active_mask()))?;",
             abi::address("v2::Generic", &abi::cloned(&source), None)
         ));
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "    let {destination_address} = {}.element_offset(&v2_register({destination_elements}), {itemsize}_usize, v2_mask(ctx.active_mask()))?;",
             abi::address("v2::Generic", &abi::cloned(&destination), None)
         ));

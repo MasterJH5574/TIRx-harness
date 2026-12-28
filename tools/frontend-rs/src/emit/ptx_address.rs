@@ -222,7 +222,7 @@ impl<'a> Emitter<'a> {
             self.emit_raw_generic_pointer(pointer, "ctx.active_mask()")?
         };
         let result = self.control_name("local_window_address");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {result} = ({}).local_addresses_u64(ctx.active_mask())?;",
             pointer.code
         ));
@@ -264,7 +264,7 @@ impl<'a> Emitter<'a> {
         } else {
             let shared = if value.rust_type == "PhysicalPtr" {
                 let shared = self.control_name("getctarank_shared_address");
-                self.emit_line(&format!(
+                self.emit_step(&format!(
                     "let {shared} = ({}).shared_byte_addresses_u32(&ctx, ctx.active_mask())?;",
                     value.code
                 ));
@@ -276,7 +276,7 @@ impl<'a> Emitter<'a> {
                 } else if value.rust_type == "u64" {
                     let shared = self.control_name("getctarank_shared_address");
                     if op_name == "tirx.ptx.getctarank_generic" {
-                        self.emit_line(&format!(
+                        self.emit_step(&format!(
                             "if ctx.active_mask().into_iter().any(|lane| decode_generic_shared_address({}[lane]).is_none()) {{ return Err(EngineError::message(\"getctarank requires a generic shared address\")); }}",
                             value.code
                         ));
@@ -285,7 +285,7 @@ impl<'a> Emitter<'a> {
                             value.code
                         ));
                     } else {
-                        self.emit_line(&format!(
+                        self.emit_step(&format!(
                             "if ctx.active_mask().into_iter().any(|lane| {}[lane] > u64::from(u32::MAX)) {{ return Err(EngineError::message(\"getctarank shared address exceeds 32 bits\")); }}",
                             value.code
                         ));
@@ -433,7 +433,7 @@ impl<'a> Emitter<'a> {
         let source = self.emit_expr(&parts.source)?;
         let source = if source.rust_type == "PhysicalPtr" {
             let source_bits = self.control_name("mapa_generic_source");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "let {source_bits} = ({}).generic_addresses_u64(&ctx, ctx.active_mask())?;",
                 source.code
             ));
@@ -450,7 +450,7 @@ impl<'a> Emitter<'a> {
         let mapped = self.control_name("mapped_shared_u64_address");
         if parts.space == "shared::cluster" {
             let shared_source = self.control_name("mapa_shared_u64_source");
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "if ctx.active_mask().into_iter().any(|lane| decode_generic_shared_address({}[lane]).is_none() && {}[lane] > u64::from(u32::MAX)) {{ return Err(EngineError::message(\"mapa.shared::cluster.u64 source is not a shared address\")); }}",
                 source.code, source.code
             ));
@@ -463,7 +463,7 @@ impl<'a> Emitter<'a> {
                 rank.code
             ));
         } else {
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "if ctx.active_mask().into_iter().any(|lane| replace_generic_shared_address_cta_rank({}[lane], {}[lane] as u32).is_none()) {{ return Err(EngineError::message(\"mapa.u64 requires a generic shared address\")); }}",
                 source.code, rank.code
             ));

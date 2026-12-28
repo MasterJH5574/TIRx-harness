@@ -186,20 +186,14 @@ pub(crate) fn validate_warp_collective_participants(
     for lane in active_mask {
         let actual = participant_masks[lane];
         if actual != expected {
-            return Err(operation.warp_collective_divergence_requiring_with_detail(
-                active_mask,
-                named,
-                format_args!(
-                    " participant masks disagree: lane {lane} has 0x{actual:08x}, expected 0x{expected:08x}"
-                ),
-            ));
+            return Err(operation.inconsistent_member_masks(format_args!(
+                " participant masks disagree: lane {lane} has 0x{actual:08x}, expected 0x{expected:08x}"
+            )));
         }
         if actual & (1_u32 << lane) == 0 {
-            return Err(operation.warp_collective_divergence_requiring_with_detail(
-                active_mask,
-                named,
-                format_args!(" executing lane {lane} is not in its member mask"),
-            ));
+            return Err(operation.inconsistent_member_masks(format_args!(
+                " executing lane {lane} is not in its member mask"
+            )));
         }
     }
     Ok(named.bits())
@@ -534,13 +528,18 @@ mod tests {
         let error =
             validate_warp_collective_participants(WarpMask::FULL, WarpMask::FULL, &missing_self, &label)
                 .unwrap_err();
-        assert!(error.to_string().contains("executing lane 7 is not in its member mask"));
+        assert_eq!(error.to_string(), "collective executing lane 7 is not in its member mask");
+        assert_eq!(crate::engine_error_kind(&error), "warp_collective_divergence");
         let inconsistent =
             WarpValue::from_fn(|lane| if lane == 7 { !(1_u32 << 0) } else { u32::MAX });
         let error =
             validate_warp_collective_participants(WarpMask::FULL, WarpMask::FULL, &inconsistent, &label)
                 .unwrap_err();
-        assert!(error.to_string().contains("participant masks disagree"));
+        assert_eq!(
+            error.to_string(),
+            "collective participant masks disagree: lane 7 has 0xfffffffe, expected 0xffffffff"
+        );
+        assert_eq!(crate::engine_error_kind(&error), "warp_collective_divergence");
     }
 
     #[test]

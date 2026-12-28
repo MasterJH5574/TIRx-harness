@@ -1800,7 +1800,7 @@ impl<'a> Emitter<'a> {
                 self.emit_line("}");
             }
             if descriptor_mask == 0xFFFF_FFFF {
-                self.emit_line(
+                self.emit_step(
                     "_ => return Err(EngineError::message(\"TCGEN descriptor escaped its proven finite set\")),",
                 );
             } else {

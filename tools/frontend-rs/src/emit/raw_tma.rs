@@ -1592,7 +1592,7 @@ impl<'a> Emitter<'a> {
                 "if !{selected}.is_empty() && {selected} != {active_mask} {{"
             ));
             self.indent += 1;
-            self.emit_line(&format!(
+            self.emit_step(&format!(
                 "return Err(EngineError::message(\"{label} must be uniform across issuing lanes\"));"
             ));
             self.indent -= 1;
@@ -1602,7 +1602,7 @@ impl<'a> Emitter<'a> {
         }
         let first = self.control_name("raw_tma_selector_lane");
         let result = self.control_name("raw_tma_selector_condition");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {first} = {active_mask}.first_active().ok_or_else(|| EngineError::message(\"{label} has no active issuing lane\"))?;"
         ));
         self.emit_line(&format!("let {result} = {}.contains({first});", value.code));
@@ -2811,12 +2811,12 @@ impl<'a> Emitter<'a> {
         };
         let pointer = self.control_name("tensor_map_parameter_address");
         let registry = self.tensor_map_registry_ref()?;
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {pointer} = {registry}.parameter_address({})?;",
             json_string(&binding_name)
         ));
         let address = self.control_name("tensor_map_parameter_address_bits");
-        self.emit_line(&format!(
+        self.emit_step(&format!(
             "let {address} = ({pointer}).generic_addresses_u64(&ctx, ctx.active_mask())?;"
         ));
         Ok(RustValue::new(address, "u64", Uniformity::Varying))

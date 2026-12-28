@@ -7,36 +7,36 @@ use crate::runtime::abi_transport::PtxAddressSpace;
 /// Query the state-space owner of a resolved generic address.
 #[allow(private_bounds)]
 pub fn isspacep<S: PtxAddressSpace>(
-    _warp: &mut super::Engine,
+    warp: &mut super::Engine,
     context: ExecCtx,
-    _site: SiteId,
+    site: SiteId,
     address: Address<Generic>,
 ) -> Result<R<bool>, EngineError> {
     #[cfg(feature = "profile")]
-    crate::instruction_profile::record(context, _site, std::any::type_name_of_val(&isspacep::<S>));
+    crate::instruction_profile::record(context, site, std::any::type_name_of_val(&isspacep::<S>));
     let mut result = crate::WarpValue::splat(false);
     for lane in context.active_mask().into_inner() {
-        result[lane] = address.inner().is_in_ptx_address_space(
-            &context.into_inner(),
-            lane,
-            S::PTX_SPACE,
-        )?;
+        result[lane] = address
+            .inner()
+            .is_in_ptx_address_space(&context.into_inner(), lane, S::PTX_SPACE)
+            .map_err(|error| super::locate_instruction_error(warp, context, site, error.into()))?;
     }
     Ok(R::from_inner(result))
 }
 
 /// Both generic and shared spellings resolve the same physical CTA owner.
 pub fn getctarank(
-    _warp: &mut super::Engine,
+    warp: &mut super::Engine,
     context: ExecCtx,
-    _site: SiteId,
+    site: SiteId,
     address: Address<Shared>,
 ) -> Result<R<u32>, EngineError> {
     #[cfg(feature = "profile")]
-    crate::instruction_profile::record(context, _site, std::any::type_name_of_val(&getctarank));
+    crate::instruction_profile::record(context, site, std::any::type_name_of_val(&getctarank));
     let ranks = address
         .inner()
-        .shared_target_cta_ranks(&context.into_inner(), context.active_mask().into_inner())?;
+        .shared_target_cta_ranks(&context.into_inner(), context.active_mask().into_inner())
+        .map_err(|error| super::locate_instruction_error(warp, context, site, error.into()))?;
     Ok(R::from_inner(ranks.map(|_, rank| rank as u32)))
 }
 

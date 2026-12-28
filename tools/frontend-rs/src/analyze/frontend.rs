@@ -10,7 +10,7 @@ use tvm_tirx::ir::{
 use tvm_tirx::ir::{CallObj, PtrTypeObj, TensorLoadObj, Var};
 use tvm_tirx::ir::prim::{Cast, CastObj, RampObj, ShuffleObj};
 use tvm_tirx::ir::{
-    Evaluate, EvaluateObj, ForObj, IfObj, RegionStmtObj, SeqStmtObj, Stmt, TensorStore,
+    Evaluate, EvaluateObj, ForObj, IfObj, RegionStmtObj, SeqStmtObj, Stmt, StmtObj, TensorStore,
     TensorStoreObj, WhileObj,
 };
 use tvm_tirx::tirx::Function;
@@ -760,10 +760,15 @@ pub(crate) fn with_node_span(failure: Failure, node: &ObjectRef) -> Failure {
     }
 }
 
-/// Element accesses without a span of their own (written by Python code that
-/// unrolls at trace time) take the span of the nearest enclosing node: the
-/// kernel line that wrote them.
-pub(crate) const ENCLOSING_SPAN_KINDS: [&str; 2] = ["TensorLoad", "TensorStore"];
+/// Whether a node without a span of its own takes the span of the nearest
+/// enclosing node, the kernel line that wrote it: every operation that a
+/// finding can name. An element access or a call used as a value has no span
+/// when Python code builds it at trace time.
+fn takes_enclosing_span(node: &ObjectRef) -> bool {
+    node.downcast_ref::<StmtObj>().is_some()
+        || node.downcast_ref::<CallObj>().is_some()
+        || node.downcast_ref::<TensorLoadObj>().is_some()
+}
 
 /// The `source_map` entry of one node.
 fn source_entry(
@@ -774,7 +779,7 @@ fn source_entry(
 ) -> AResult<Json> {
     let span = span_json(node_span(node).as_ref()).or_else(|| {
         enclosing_span
-            .filter(|_| ENCLOSING_SPAN_KINDS.contains(&kind))
+            .filter(|_| takes_enclosing_span(node))
             .cloned()
     });
     let mut entry = vec![

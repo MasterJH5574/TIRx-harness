@@ -541,7 +541,7 @@ impl<'a> Emitter<'a> {
                 true,
                 false,
             );
-            self.emit_line(&format!("let {source_lane_mask} = {call};"));
+            self.emit_step(&format!("let {source_lane_mask} = {call};"));
             self.emit_line(&format!(
                 "let {source_access_mask} = WarpMask::from_bits({source_lane_mask}.bits());"
             ));

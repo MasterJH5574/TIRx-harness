@@ -876,6 +876,8 @@ pub(crate) enum EngineErrorKind {
         /// operation needs all 32 lanes; 0 otherwise.
         absent_mask: u32,
     },
+    /// The member masks of a warp collective contradict each other.
+    InconsistentMemberMasks(String),
     AsyncGroupIssuerViolation {
         operation: String,
         expected_lane_count: usize,
@@ -1034,6 +1036,10 @@ impl EngineError {
             required_mask,
             absent_mask: 0,
         })
+    }
+
+    pub(crate) fn inconsistent_member_masks(message: String) -> Self {
+        Self::from_kind(EngineErrorKind::InconsistentMemberMasks(message))
     }
 
     /// Name the lanes of a partial warp that do not exist in a warp-collective
@@ -1526,6 +1532,7 @@ impl fmt::Display for EngineError {
                 }
                 Ok(())
             }
+            EngineErrorKind::InconsistentMemberMasks(message) => f.write_str(message),
             EngineErrorKind::AsyncGroupIssuerViolation {
                 operation,
                 expected_lane_count,
@@ -1610,7 +1617,8 @@ pub(crate) fn engine_error_kind(error: &EngineError) -> &'static str {
         EngineErrorKind::Synchronization(source) => synchronization_error_kind(source),
         EngineErrorKind::CompletionFailed { source, .. } => synchronization_error_kind(source),
         EngineErrorKind::TmemAccess(source) => source.kind().name(),
-        EngineErrorKind::WarpCollectiveDivergence { .. } => "warp_collective_divergence",
+        EngineErrorKind::WarpCollectiveDivergence { .. }
+        | EngineErrorKind::InconsistentMemberMasks(_) => "warp_collective_divergence",
         EngineErrorKind::AsyncGroupIssuerViolation { .. } => "async_group_issuer_violation",
         EngineErrorKind::TmaSharedAddressMisaligned { .. } => "tma_shared_address_misaligned",
         EngineErrorKind::PtxContractViolation(_) => "ptx_contract_violation",
