@@ -129,8 +129,8 @@ def test_stmatrix_analyze_rejects_a_pointer_without_backing():
     value = tirx.Var("value", "uint32")
     call = T.ptx.stmatrix.sync.aligned.m8n8.x1.shared.b16(pointer, value)
     spec = analyze(tirx.Function([pointer, value], ir.Evaluate(call)))
-    assert any("Unbound TIRx variable" in reason for reason in spec.unsupported)
-    with pytest.raises(numsim.UnsupportedTIRxError, match="Unbound TIRx variable"):
+    assert any("is used where it is not defined" in reason for reason in spec.unsupported)
+    with pytest.raises(numsim.UnsupportedTIRxError, match="is used where it is not defined"):
         verify(spec)
 
 

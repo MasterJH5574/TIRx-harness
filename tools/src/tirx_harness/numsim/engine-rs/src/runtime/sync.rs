@@ -1476,12 +1476,12 @@ fn validate_named_barrier_operands(
 ) -> Result<(u32, u64), EngineError> {
     let barrier_id = u32::try_from(barrier_id).map_err(|_| {
         EngineError::message(format!(
-            "named barrier id must be in 0..15, got {barrier_id}"
+            "named barrier id must be 0 to 15, got {barrier_id}"
         ))
     })?;
     if barrier_id >= 16 {
         return Err(EngineError::message(format!(
-            "named barrier id must be in 0..15, got {barrier_id}"
+            "named barrier id must be 0 to 15, got {barrier_id}"
         )));
     }
     let expected_arrivals = u64::try_from(expected_arrivals).map_err(|_| {

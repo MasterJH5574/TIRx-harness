@@ -175,10 +175,11 @@ pub(crate) fn validate_warp_collective_participants(
     if expected == 0 {
         return Err(operation.engine_error(format_args!(" participant mask must not be zero")));
     }
-    if expected & launch_mask.bits() & !active_mask.bits() != 0 {
+    let named = WarpMask::from_bits(expected & launch_mask.bits());
+    if named.bits() & !active_mask.bits() != 0 {
         return Err(operation.warp_collective_divergence_requiring_with_detail(
             active_mask,
-            launch_mask,
+            named,
             format_args!(" participant mask names an inactive lane"),
         ));
     }
@@ -187,7 +188,7 @@ pub(crate) fn validate_warp_collective_participants(
         if actual != expected {
             return Err(operation.warp_collective_divergence_requiring_with_detail(
                 active_mask,
-                launch_mask,
+                named,
                 format_args!(
                     " participant masks disagree: lane {lane} has 0x{actual:08x}, expected 0x{expected:08x}"
                 ),
@@ -196,12 +197,12 @@ pub(crate) fn validate_warp_collective_participants(
         if actual & (1_u32 << lane) == 0 {
             return Err(operation.warp_collective_divergence_requiring_with_detail(
                 active_mask,
-                launch_mask,
+                named,
                 format_args!(" executing lane {lane} is not in its member mask"),
             ));
         }
     }
-    Ok(expected & launch_mask.bits())
+    Ok(named.bits())
 }
 
 pub fn require_uniform_i64(
@@ -563,7 +564,7 @@ mod tests {
         let error = validate_warp_collective_participants(diverged, present, &full, &label)
             .unwrap_err()
             .with_absent_lanes(!present);
-        assert!(error.to_string().contains("requires all 16 existing lanes"), "{error}");
+        assert!(error.to_string().contains("requires lanes 0x0000ffff"), "{error}");
         assert!(!error.to_string().contains("do not exist"), "{error}");
     }
 

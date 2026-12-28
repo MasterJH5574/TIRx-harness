@@ -1512,8 +1512,7 @@ impl fmt::Display for EngineError {
                 } else {
                     write!(
                         f,
-                        "{operation} requires all {} existing lanes, got mask 0x{active_mask:08x}",
-                        required_mask.count_ones()
+                        "{operation} requires lanes 0x{required_mask:08x}, got mask 0x{active_mask:08x}"
                     )?;
                 }
                 if *absent_mask != 0 {

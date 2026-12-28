@@ -1371,7 +1371,7 @@ impl<'a> Emitter<'a> {
             return match self.lookup_variable(expr) {
                 Some(value) => Ok(value),
                 None => unsupported(format!(
-                    "Unbound TIRx variable in Rust codegen: {}",
+                    "variable '{}' is used where it is not defined",
                     ffi_text(&variable.name)
                 )),
             };
