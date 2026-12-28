@@ -384,6 +384,21 @@ impl PhysicalMbarrierInitPlan {
         &self.barrier_ids
     }
 
+    /// Each target once, with the first lane of `mask`, the lanes of the
+    /// instruction, that names it: lanes that name the same slot initialize
+    /// it together, in one event.
+    pub(crate) fn initializations(
+        &self,
+        mask: WarpMask,
+    ) -> impl Iterator<Item = (PhysicalBarrierId, usize)> + '_ {
+        let mut seen = BTreeSet::new();
+        self.barrier_ids
+            .iter()
+            .copied()
+            .zip(mask)
+            .filter(move |&(barrier_id, _)| seen.insert(barrier_id))
+    }
+
     pub const fn expected_arrivals(&self) -> u64 {
         self.expected_arrivals
     }

@@ -4059,7 +4059,7 @@ impl<M: EngineMode> WarpEngine<M> {
             // (barrier, lane) pairing every observer sees in this effect.
             let fences = self.kernel.services().mbarrier_init_fences();
             let warp_id = operation.id().global_warp_id();
-            for (&barrier_id, lane) in plan.barrier_ids().iter().zip(operation.active_mask()) {
+            for (barrier_id, lane) in plan.initializations(operation.active_mask()) {
                 fences.record_init(barrier_id, warp_id, lane);
             }
         }

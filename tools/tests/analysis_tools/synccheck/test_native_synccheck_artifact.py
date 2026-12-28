@@ -86,6 +86,32 @@ def native_synccheck_plain_arrival_overflow():
 
 
 @T.function
+def native_synccheck_every_lane_initializes():
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    barriers = T.alloc_shared((1,), "uint64")
+    T.ptx.mbarrier.init.shared.b64(T.address_of(barriers[0]), 32)
+    if lane == 0:
+        T.ptx.fence.mbarrier_init.release.cluster()
+    T.cuda.cta_sync()
+    T.ptx.mbarrier.arrive.shared.b64(T.address_of(barriers[0]))
+    T.cuda.mbarrier_wait(T.address_of(barriers[0]), 0)
+
+
+@T.function
+def native_synccheck_two_warps_initialize():
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=64))
+    barriers = T.alloc_shared((1,), "uint64")
+    T.ptx.mbarrier.init.shared.b64(T.address_of(barriers[0]), 64)
+    tid = T.cuda.thread_idx("x")
+    if tid == 0:
+        T.ptx.fence.mbarrier_init.release.cluster()
+    T.cuda.cta_sync()
+    T.ptx.mbarrier.arrive.shared.b64(T.address_of(barriers[0]))
+    T.cuda.mbarrier_wait(T.address_of(barriers[0]), 0)
+
+
+@T.function
 def native_synccheck_data_dependent_protocol(
     slot: T.int32, base_count: T.uint32, active_lanes: T.int32
 ):
@@ -588,6 +614,30 @@ def test_public_native_synccheck_plain_arrival_overflow_is_typed_error(tmp_path)
     )
     assert finding["operation"]["source_op_id"] > 0
     assert "received 2 arrivals, expected 1" in finding["message"]
+
+
+def test_one_lane_fences_a_barrier_that_every_lane_initializes(tmp_path):
+    report = internal_synccheck(
+        native_synccheck_every_lane_initializes,
+        inputs={},
+        cache_dir=tmp_path,
+        coverage_bounds=numsim.CoverageBounds(0, 0),
+        resource_limits=_resource_limits(),
+    )
+    assert report.verdict == "clean", report.format()
+
+
+def test_a_barrier_that_two_warps_initialize_is_initialized_again(tmp_path):
+    report = internal_synccheck(
+        native_synccheck_two_warps_initialize,
+        inputs={},
+        cache_dir=tmp_path,
+        coverage_bounds=numsim.CoverageBounds(0, 0),
+        resource_limits=_resource_limits(),
+    )
+    assert report.verdict == "error", report.format()
+    kinds = {finding["kind"] for finding in report.to_dict()["findings"]}
+    assert kinds == {"mbarrier_reinit_without_inval"}
 
 
 def test_public_native_synccheck_executes_data_dependent_protocol_exactly(tmp_path):

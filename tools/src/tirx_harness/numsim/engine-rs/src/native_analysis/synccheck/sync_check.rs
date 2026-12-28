@@ -3357,16 +3357,7 @@ fn apply_mbarrier_commit_causality(
         }
         (OwnedSyncEffect::Init(plan), SyncEffectPreview::Applied) => {
             debug_assert_eq!(plan.barrier_ids().len(), operation.active_mask().len());
-            let mut seen_barriers = BTreeSet::new();
-            for (&barrier_id, lane_id) in plan.barrier_ids().iter().zip(operation.active_mask()) {
-                if !seen_barriers.insert(barrier_id) {
-                    // PTX mbarrier.init is idempotent when multiple active
-                    // lanes in one instruction name the same physical slot.
-                    // The strict protocol already collapses those targets;
-                    // causal clocks must do the same so one instruction
-                    // contributes one initialization event.
-                    continue;
-                }
+            for (barrier_id, lane_id) in plan.initializations(operation.active_mask()) {
                 let prior_generation = state
                     .causality
                     .barrier_state(barrier_id)
