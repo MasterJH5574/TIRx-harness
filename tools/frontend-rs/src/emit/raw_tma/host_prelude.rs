@@ -1,7 +1,8 @@
 //! Promote canonical host-created TensorMaps to implicit device parameters.
 
 use crate::tvm_compat::TryCast;
-use crate::decode::{projected_buffer, tensor_decl, TensorDecl};
+use crate::decode::pointers::byte_offset_parts;
+use crate::decode::{element_address, projected_buffer, tensor_decl, TensorDecl};
 use tvm_tirx::tirx::{TensorMapTypeObj, TensorType};
 
 use std::collections::HashSet;
@@ -26,10 +27,10 @@ use tvm_tirx::ir::{
     TensorLoadObj,
     Var,
 };
-use tvm_tirx::ir::prim::Add;
 use tvm_tirx::backend::cuda::TensorMapEncodeTiledAttrObj;
 use tvm_tirx::ir::{AssertStmtObj, BindObj, EvaluateObj, RegionStmtObj, SeqStmt, SeqStmtObj, Stmt, Type};
 use tvm_tirx::tirx::Function;
+use crate::analyze::layout::op_binary;
 use crate::analyze::topology::{is_launch_entry, LAUNCH_THREAD};
 use tvm_tirx::tvm_ffi::object::ObjectRef;
 use tvm_tirx::tvm_ffi::{
@@ -135,50 +136,29 @@ impl Context<'_> {
     fn base_buffer_and_offset(
         &self,
         bindings: &BufferBindings,
-        mut expression: ObjectRef,
+        mut address: Expr,
     ) -> AResult<(String, Json)> {
         let mut offsets: Vec<Expr> = Vec::new();
         let buffer = loop {
-            if let Some(call) = expression.downcast_ref::<CallObj>() {
-                if call_op_name(call)?.as_deref() == Some("tirx.handle_add_byte_offset")
-                    && call.args.len() == 2
-                {
-                    offsets.push(call.args.get(1).expect("byte offset"));
-                    expression = oref(call.args.get(0).expect("base pointer"));
-                    continue;
-                }
-            }
-            let source = match element_address(&expression)? {
-                Some((source, element_bytes)) => {
-                    offsets.push(int_const("int64", element_bytes)?.into());
-                    source
-                }
-                None => match projected_buffer(&expression)? {
-                    Some(source) => source,
-                    None => {
-                        return unsupported(
-                            "host TensorMap global address must derive from a typed-buffer data projection",
-                        )
-                    }
-                },
+            let Some((source, added)) = tensor_address(address)? else {
+                return unsupported(
+                    "operand data: NumSim supports the address of a kernel argument's data, of \
+                     one of its elements, or a byte offset from these",
+                );
             };
+            offsets.extend(added);
             offsets.extend(bindings.root_byte_offset(&source)?);
             let root = bindings.storage_key(&source)?;
             if let Some(buffer) = as_buffer(&root) {
                 break buffer;
             }
-            expression = root;
+            address = root.try_cast()?;
         };
-        let mut offsets = offsets.into_iter();
-        let byte_offset = match offsets.next() {
-            Some(mut value) => {
-                for offset in offsets {
-                    value = Add::new(crate::analyze::util::primitive(value)?, crate::analyze::util::primitive(offset)?, tvm_tirx::ir::UNKNOWN_LOC)?.into();
-                }
-                oref(value)
-            }
-            None => oref(int_const("int64", 0)?),
-        };
+        let mut byte_offset: Expr = int_const("int64", 0)?.into();
+        for offset in offsets {
+            byte_offset = op_binary("_OpAdd", Any::from(byte_offset), Any::from(offset))?;
+        }
+        let byte_offset = oref(byte_offset);
         let serialized = self.serialize_integer(&byte_offset, "global address byte offset")?;
         if self
             .func
@@ -271,7 +251,7 @@ impl Context<'_> {
             }
         }
         let (base_buffer, base_byte_offset) =
-            self.base_buffer_and_offset(bindings, oref(args[4].clone()))?;
+            self.base_buffer_and_offset(bindings, args[4].clone())?;
         self.check_encode_rules(
             call,
             &base_buffer,
@@ -355,9 +335,36 @@ impl Context<'_> {
     }
 }
 
-/// `(tensor, byte offset)` of `address_of(tensor[indices])` with static indices
-/// into a tensor with the default row-major layout.
-fn element_address(expression: &ObjectRef) -> AResult<Option<(Var, i64)>> {
+/// The tensor `address` points into and the byte offsets from its data that lead
+/// there: through pointer offsets and casts, its data or one of its elements.
+fn tensor_address(mut address: Expr) -> AResult<Option<(Var, Vec<Expr>)>> {
+    let mut offsets = Vec::new();
+    while let Some(call) = address.downcast_ref::<CallObj>() {
+        let base = if let Some((base, offset)) = byte_offset_parts(call)? {
+            offsets.push(offset);
+            base
+        } else if call_op_name(call)?.as_deref() == Some("tirx.reinterpret") {
+            call.args.get(0).ok_or_else(|| ffi_error("missing call argument 0"))?
+        } else {
+            break;
+        };
+        address = base;
+    }
+    if let Some(tensor) = projected_buffer(&oref(address.clone()))? {
+        return Ok(Some((tensor, offsets)));
+    }
+    let element = match element_address(&address)? {
+        Some(element) => Some(element),
+        None => static_element_address(&oref(address))?,
+    };
+    Ok(element.map(|(tensor, offset)| {
+        offsets.push(offset);
+        (tensor, offsets)
+    }))
+}
+
+/// `element_address` with static indices, for elements that are not whole bytes too.
+fn static_element_address(expression: &ObjectRef) -> AResult<Option<(Var, Expr)>> {
     let Some(call) = expression.downcast_ref::<CallObj>() else {
         return Ok(None);
     };
@@ -392,7 +399,7 @@ fn element_address(expression: &ObjectRef) -> AResult<Option<(Var, i64)>> {
     if (offset * element_bits) % 8 != 0 {
         return unsupported("host TensorMap global address must be byte aligned");
     }
-    Ok(Some((source, offset * element_bits / 8)))
+    Ok(Some((source, int_const("int64", offset * element_bits / 8)?.into())))
 }
 
 fn string_imm(value: &Expr) -> Option<String> {
@@ -565,6 +572,11 @@ pub fn normalize(func: Function, tvm_version: FfiString) -> AResult<Function> {
                 // The complete buffer binding table below keeps these aliases.
             } else if let Some(binding) = scalar_bind(statement) {
                 let value = crate::substitute(oref(binding.value.clone()), replacements)?;
+                if tensor_address(value.clone().try_cast()?)?.is_some() {
+                    substitutions.retain(|(variable, _)| !same(variable, &binding.var));
+                    substitutions.push((binding.var.clone(), value.try_cast()?));
+                    continue;
+                }
                 if crate::post_order_nodes(value.clone())?
                     .iter()
                     .any(|node| matches!(kind(&node), Some("Call" | "TensorLoad")))
@@ -645,6 +657,11 @@ pub fn normalize(func: Function, tvm_version: FfiString) -> AResult<Function> {
                         message,
                         span: None,
                     } => Failure::InvalidLaunch {
+                        message,
+                        span: span_json(location.as_ref()),
+                    },
+                    Failure::Unsupported { message, .. } => Failure::Unmodeled {
+                        target: "call:tirx.cuda.tensormap_encode_tiled".to_owned(),
                         message,
                         span: span_json(location.as_ref()),
                     },

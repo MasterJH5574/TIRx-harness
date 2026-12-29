@@ -274,7 +274,7 @@ pub fn data_source(data: &Expr) -> AResult<Option<(Var, Vec<Expr>)>> {
 /// (`decl_tensor(data=tensor.ptr_to([offset]))`), where a TIR buffer carried
 /// `elem_offset` over its parent's data. A tensor with an explicit layout, or in
 /// register storage, keeps its address a plain pointer.
-fn element_address(expr: &Expr) -> AResult<Option<(Var, Expr)>> {
+pub fn element_address(expr: &Expr) -> AResult<Option<(Var, Expr)>> {
     use crate::analyze::util::TensorVarExt;
     use tvm_tirx::ir::TensorLoadObj;
     use tvm_tirx::tvm_ffi::{Any, DLDataType, DLDataTypeExt};

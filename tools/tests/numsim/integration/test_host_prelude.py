@@ -116,6 +116,104 @@ def test_an_error_in_a_tensor_map_names_the_map_and_the_line_that_declares_it(tm
     assert details["operation"]["source"]["source_span"]["line"] == declared
 
 
+def _offset_tensor_map(address, elements=32):
+    """Store 0..31 through a TensorMap that starts at ``address(output, n)``."""
+
+    @T.function
+    def kernel(output: T.Tensor((4, 32), "int32"), n: T.int32):
+        tensor_map: T.let[T.Ptr(T.TensorMap())] = T.stack_alloca("tensormap", 1)
+        T.cuda.tensormap_encode_tiled(
+            tensor_map,
+            address(output, n),
+            elements,
+            32,
+            1,
+            descriptor_dtype="int32",
+            rank=1,
+            interleave=0,
+            swizzle=0,
+            l2_promotion=2,
+            oob_fill=0,
+            force_cu_dtype=-1,
+        )
+        T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+        lane = T.cuda.lane_id()
+        shared = T.alloc_shared((32,), "int32")
+        shared[lane] = lane
+        T.cuda.warp_sync()
+        T.ptx.fence.proxy.async_.shared__cta()
+        if lane == 0:
+            T.evaluate(
+                T.ptx["cp.async.bulk.tensor.1d.global.shared::cta.tile.bulk_group"](
+                    T.address_of(tensor_map), 0, T.address_of(shared[0])
+                )
+            )
+            T.ptx.cp.async_.bulk.commit_group()
+            T.ptx.cp.async_.bulk.wait_group.read(0)
+
+    return kernel
+
+
+_INT32 = T.Ptr("int32")
+
+
+def _bytes(pointer, offset):
+    return T.ptr_byte_offset(pointer, offset, ty=_INT32)
+
+
+_OFFSET_INPUTS = {"output": np.zeros((4, 32), dtype=np.int32), "n": 2}
+_ADDRESSES = {
+    "handle offset": lambda output, n: T.handle_add_byte_offset(output.data, 256),
+    "pointer offset": lambda output, n: _bytes(output.data, 256),
+    "int64 offset": lambda output, n: _bytes(output.data, T.int64(256)),
+    "tensor": lambda output, n: _bytes(output, 256),
+    "nested": lambda output, n: _bytes(_bytes(output.data, 384), -128),
+    "cast": lambda output, n: _bytes(T.reinterpret(output.data, ty=T.Ptr("uint8")), 256),
+    "of an element": lambda output, n: _bytes(output.ptr_to([1, 0]), 128),
+    "runtime offset": lambda output, n: _bytes(output.data, n * 128),
+    "runtime element": lambda output, n: output.ptr_to([n, 0]),
+}
+
+
+@pytest.mark.parametrize("address", _ADDRESSES.values(), ids=_ADDRESSES)
+def test_a_tensor_map_starts_where_its_pointer_points(address, tmp_path):
+    kernel = _offset_tensor_map(address)
+    result = numsim.Engine().run(numsim.transpile(kernel, cache_dir=tmp_path), _OFFSET_INPUTS)
+    expected = np.zeros((4, 32), dtype=np.int32)
+    expected[2] = np.arange(32)
+    np.testing.assert_array_equal(result.outputs["output"], expected)
+    for checker in (synccheck, racecheck):
+        checker(kernel, _OFFSET_INPUTS).require_clean()
+
+
+@pytest.mark.parametrize("offset", [260, 264, 400, 512, 516, -16])
+def test_a_wrong_tensor_map_address_is_found_in_every_spelling(offset, tmp_path):
+    messages = set()
+    for address in (
+        lambda output, n: T.handle_add_byte_offset(output.data, offset),
+        lambda output, n: _bytes(output.data, offset),
+        lambda output, n: _bytes(output, offset),
+        lambda output, n: _bytes(output.data, n * (offset // 2)),
+    ):
+        module = numsim.transpile(_offset_tensor_map(address), cache_dir=tmp_path)
+        with pytest.raises((numsim.NumSimError, ValueError)) as error:
+            numsim.Engine().run(module, _OFFSET_INPUTS)
+        messages.add(str(error.value).split(" at ")[0])
+    assert len(messages) == 1, messages
+
+
+def test_a_tensor_map_address_without_a_tensor_names_its_line():
+    kernel = _offset_tensor_map(lambda output, n: T.reinterpret(T.uint64(4096), ty=_INT32))
+    lines, first = inspect.getsourcelines(_offset_tensor_map)
+    encoded = first + next(i for i, line in enumerate(lines) if "tensormap_encode_tiled" in line)
+    for checker in (synccheck, racecheck):
+        report = checker(kernel, _OFFSET_INPUTS)
+        assert report.verdict == "incomplete"
+        (finding,) = report.findings
+        assert "operand data" in finding.message
+        assert finding.details["source_anchor"]["source_span"]["line"] == encoded
+
+
 def _typed_host_tensor_map_box(box_inner, swizzle):
     """A bfloat16 rank-2 TensorMap over a 128 x 128 source with a 64-row box."""
 
