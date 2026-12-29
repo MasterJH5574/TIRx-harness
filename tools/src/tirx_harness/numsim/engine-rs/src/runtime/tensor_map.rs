@@ -1649,12 +1649,15 @@ impl RuntimeTensorMap {
             .collect::<Vec<_>>();
         varying_outer_axes.sort_unstable_by_key(|(stride, _, axis)| (*stride, *axis));
         let mut occupied_span = inner_global_bytes;
+        let mut inner = format!("dimension 0 (extent {})", global_shape[0]);
         for (stride, dimension, axis) in varying_outer_axes {
+            let axis = axis + 1;
             if stride < occupied_span {
                 return Err(EngineError::message(format!(
-                    "TensorMap global stride {axis} is {stride} bytes, which overlaps the prior {occupied_span}-byte span"
+                    "TensorMap stride {stride} of dimension {axis} (extent {dimension}) is below the {occupied_span} bytes that {inner} spans; the simulator does not support such strides (dimension 0 is the innermost)"
                 )));
             }
+            inner = format!("dimension {axis} (extent {dimension}, stride {stride})");
             occupied_span = (dimension - 1)
                 .checked_mul(stride)
                 .and_then(|axis_span| occupied_span.checked_add(axis_span))
@@ -5371,7 +5374,9 @@ mod tests {
         .unwrap();
         assert!(overlapping_global_stride
             .to_string()
-            .contains("overlaps the prior 32-byte span"));
+            .contains(
+                "TensorMap stride 16 of dimension 2 (extent 2) is below the 32 bytes that dimension 1 (extent 2, stride 16) spans; the simulator does not support such strides"
+            ));
 
         let invalid_inner_transfer = try_make_map(
             vec![0; 16],
