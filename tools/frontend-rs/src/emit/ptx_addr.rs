@@ -62,11 +62,13 @@ pub fn ptx_addr_parts(
             "tirx.ptx.addr"
         ));
     }
-    if crate::analyze::util::expr_type(base)
-        .is_none_or(|ty| !crate::analyze::util::is_pointer_type(&ty))
+    // TIRx converts a shared base to its uint32 address inside the wrapper.
+    if crate::analyze::util::dtype_of(base)? != "uint32"
+        && crate::analyze::util::expr_type(base)
+            .is_none_or(|ty| !crate::analyze::util::is_pointer_type(&ty))
     {
         return unsupported(format!(
-            "{} base must retain a physical pointer type",
+            "{} base must retain a physical pointer type or be a uint32 shared address",
             "tirx.ptx.addr"
         ));
     }

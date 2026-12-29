@@ -24,6 +24,7 @@ SPELLINGS = {
     "cast": f"T.ptr_byte_offset(T.reinterpret({{tile}}.data, ty=T.Ptr('uint8')), {{at}}, {F32})",
     "handle": "T.handle_add_byte_offset({tile}.data, {at})",
     "int64": "T.ptr_byte_offset({tile}, T.int64({at}), " + F32 + ")",
+    "constant offset": f"T.ptx.addr(T.ptr_byte_offset({{tile}}, ({{at}}) - 64, {F32}), 64)",
 }
 EACH = pytest.mark.parametrize("spelling", SPELLINGS.values(), ids=SPELLINGS)
 CHECKERS = pytest.mark.parametrize("checker", [racecheck, synccheck])
