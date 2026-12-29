@@ -1,11 +1,15 @@
 //! Instruction-owned pointer flow facts consumed by generic root analysis.
 
-use tvm_tirx::ir::CallObj;
+use tvm_tirx::ir::{Call, CallObj, Expr, Op, SeqStmt, Type};
+use tvm_tirx::tirx::Function;
 use tvm_tirx::tvm_ffi::object::ObjectRef;
+use tvm_tirx::tvm_ffi::{self, structural_map, Any, WalkOrder};
 
 use super::ptx::DecodedPtx;
+use super::TENSOR_DATA_PTR;
 use crate::analyze::buffers::call_op_name;
-use crate::analyze::util::{ffi_error, oref, AResult};
+use crate::analyze::util::{as_buffer, ffi_error, function_body, oref, same, AResult};
+use crate::tvm_compat::TryCast;
 
 pub enum PointerCall {
     Address(ObjectRef),
@@ -48,6 +52,57 @@ pub fn pointer_call(call: &CallObj) -> AResult<PointerCall> {
         }
         _ => PointerCall::Opaque,
     })
+}
+
+/// The pointer and the bytes that a pointer offset adds to it.
+pub fn byte_offset_parts(call: &CallObj) -> AResult<Option<(Expr, Expr)>> {
+    let name = call_op_name(call)?;
+    if !matches!(name.as_deref(), Some("tirx.ptr_byte_offset" | "tirx.handle_add_byte_offset")) {
+        return Ok(None);
+    }
+    Ok(match (call.args.get(0), call.args.get(1)) {
+        (Some(pointer), Some(offset)) if call.args.len() == 2 => Some((pointer, offset)),
+        _ => None,
+    })
+}
+
+/// `func` with `tensor.data` in place of a bare `tensor` whose address a pointer
+/// call takes, as in `ptr_byte_offset(tensor, n)`: both are the same C variable.
+pub fn spell_data_pointers(func: Function) -> AResult<Function> {
+    let body = oref(function_body(&func)?);
+    let spelled: ObjectRef = structural_map(
+        body.clone(),
+        |call: Call| -> tvm_ffi::Result<Any> {
+            let tensor = match pointer_call(&call) {
+                Ok(PointerCall::Forward(source)) => as_buffer(&source),
+                _ => None,
+            };
+            let Some(tensor) = tensor else {
+                return Ok(call.into());
+            };
+            let mut args: Vec<Expr> = call.args.iter().cloned().collect();
+            let data = Op::get(TENSOR_DATA_PTR)?;
+            args[0] =
+                Call::new(None, data, [tensor], None, Vec::<Type>::new(), call.loc.clone())?.into();
+            Ok(Call::from_fields(
+                call.loc.clone(),
+                call.ty.clone(),
+                call.op.clone(),
+                args,
+                call.attrs.clone(),
+                call.ty_args.clone(),
+            )
+            .into())
+        },
+        WalkOrder::PostOrder,
+    )?
+    .try_into()?;
+    if same(&spelled, &body) {
+        return Ok(func);
+    }
+    let body = spelled.try_cast::<SeqStmt>()?;
+    let params = func.params.iter().cloned().collect::<Vec<_>>();
+    Ok(Function::new(params, &body, func.ret_type.clone(), func.attrs.clone(), func.loc.clone()))
 }
 
 /// Sources whose pointer roots survive a register write. Other writes keep

@@ -101,7 +101,7 @@ pub fn resolve_legacy_memory_call(
         ));
     };
     match op_name {
-        "tirx.ptr_byte_offset" => {
+        "tirx.ptr_byte_offset" | "tirx.handle_add_byte_offset" => {
             let args = require_arity(call, 2)?;
             let (source, byte_offset) = (&args[0], &args[1]);
             if dtype_of(node)? != "handle" || dtype_of(source)? != "handle" {
@@ -110,16 +110,14 @@ pub fn resolve_legacy_memory_call(
             if !is_integer_dtype(&dtype_of(byte_offset)?) {
                 return unsupported(format!("{op_name} byte offset must be an integer"));
             }
-            let Some(target_dtype) = pointer_pointee_dtype(node) else {
+            if pointer_pointee_dtype(node).is_none() {
                 return unsupported(format!(
                     "{op_name} result must be a pointer to a primitive element type"
                 ));
-            };
-            dtype_byte_len(ctx.schema, &target_dtype)?;
+            }
             let mut parsed = LegacyMemoryCall::new(op_name);
             parsed.address = Some(source.clone());
             parsed.byte_offset = Some(byte_offset.clone());
-            parsed.target_dtype = Some(target_dtype);
             Ok(parsed)
         }
         "tirx.cuda.cvta_generic_to_shared" | "tirx.cuda.cvta_generic_to_local" => {
@@ -1553,7 +1551,9 @@ pub fn emit_legacy(emitter: &mut Emitter, call: &Decoded) -> AResult<Option<Rust
         }
         _ => emitter
             .with_call_expr(call.node, |emitter| match call.op_name.as_str() {
-                "tirx.ptr_byte_offset" => emitter.emit_ptr_byte_offset(&parts),
+                "tirx.ptr_byte_offset" | "tirx.handle_add_byte_offset" => {
+                    emitter.emit_ptr_byte_offset(&parts)
+                }
                 "tirx.cuda.cvta_generic_to_shared" => emitter.emit_cvta_shared(&parts),
                 "tirx.cuda.cvta_generic_to_local" => {
                     let pointer = emitter.emit_expr(parts.address.as_ref().expect("address"))?;

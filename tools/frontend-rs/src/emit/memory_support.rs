@@ -15,6 +15,7 @@ use super::super::analyze::util::{
 };
 use super::abi;
 use super::{ControlProvenance, Emitter, RustValue, Uniformity};
+use crate::decode::pointers::byte_offset_parts;
 use crate::tables::{
     dtype_itemsize, expr_rust_type, is_integer_rust_type, stmt_rust_scalar_by_dtype,
     v2_memory_type_rust, vector_rust_type,
@@ -366,7 +367,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The global tensor parameter `G` a pointer expression is derived from:
-    /// through `ptr_byte_offset`, `T.ptx.addr` and `reinterpret` layers, the
+    /// through byte offsets, `T.ptx.addr` and `reinterpret` layers, the
     /// tensor of a `tensor_data_ptr` or an exact `address_of(T[indices])`,
     /// where `T` is `G` itself or a declared view whose storage root is `G`.
     fn global_parameter_root(&self, address: &ObjectRef) -> AResult<Option<tvm_tirx::ir::Var>> {
@@ -375,11 +376,13 @@ impl<'a> Emitter<'a> {
             let Some(call) = node.downcast_ref::<CallObj>() else {
                 return Ok(None);
             };
+            if let Some((base, _)) = byte_offset_parts(call)? {
+                node = oref(base);
+                continue;
+            }
             let name = call_op_name(call)?;
             let next = match name.as_deref() {
-                Some("tirx.ptr_byte_offset" | "tirx.ptx.addr") if call.args.len() == 2 => {
-                    oref(call.args[0].clone())
-                }
+                Some("tirx.ptx.addr") if call.args.len() == 2 => oref(call.args[0].clone()),
                 Some("tirx.reinterpret") if call.args.len() == 1 => oref(call.args[0].clone()),
                 _ => break,
             };

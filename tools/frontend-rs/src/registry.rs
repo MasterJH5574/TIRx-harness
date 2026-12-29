@@ -285,6 +285,7 @@ pub const OPS: &[OpRow] = &[
     OpRow::new("tirx.gpu_warp_shuffle_down", "pure_scalar", crate::emit::pure::tvm_warp_shuffle_down),
     OpRow::new("tirx.gpu_warp_shuffle_up", "pure_scalar", crate::emit::pure::tvm_warp_shuffle_up),
     OpRow::new("tirx.gpu_warp_shuffle_xor", "pure_scalar", crate::emit::pure::tvm_warp_shuffle_xor),
+    OpRow::new("tirx.handle_add_byte_offset", "raw_memory", crate::emit::raw_memory::emit_legacy).per_thread(true),
     OpRow::new("tirx.isnullptr", "pure_scalar", crate::emit::pure::isnullptr).per_thread(true),
     OpRow::new("tirx.ptr_byte_offset", "raw_memory", crate::emit::raw_memory::emit_legacy).per_thread(true),
     OpRow::new("tirx.ptx.abs", "register_bit_manipulation", crate::emit::ptx_bitops::emit).reason(BIT_MANIPULATION_PREDICATES),

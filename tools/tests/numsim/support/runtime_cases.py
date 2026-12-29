@@ -1335,6 +1335,12 @@ RUNTIME_CASES = (
         ),
     ),
     RuntimeCase(
+        target_ids=("call:tirx.handle_add_byte_offset",),
+        tests=(
+            "../analysis_tools/shared/test_pointer_spellings.py::test_every_spelling_reaches_the_same_bytes[handle]",
+        ),
+    ),
+    RuntimeCase(
         target_ids=("call:tirx.ptx.addr",),
         tests=("runtime/test_ptx_addr_runtime.py::test_ptx_addr_applies_a_signed_byte_offset",),
     ),

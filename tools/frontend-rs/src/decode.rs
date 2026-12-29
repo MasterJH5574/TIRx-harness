@@ -232,17 +232,15 @@ pub fn tensor_decl(stmt: &Stmt) -> AResult<Option<(Var, TensorDecl)>> {
     Ok(Some((bind.var.clone(), decl)))
 }
 
-/// The pointer under `tirx.ptr_byte_offset` layers, and their byte offsets,
-/// outermost first.
+/// The pointer under pointer offsets, and their bytes, outermost first.
 fn strip_byte_offsets(data: &Expr) -> AResult<(Expr, Vec<Expr>)> {
     let mut current = data.clone();
     let mut offsets = Vec::new();
     while let Some(call) = current.downcast_ref::<CallObj>() {
-        if call_op_name(call)?.as_deref() != Some("tirx.ptr_byte_offset") || call.args.len() != 2 {
+        let Some((base, offset)) = pointers::byte_offset_parts(call)? else {
             break;
-        }
-        let base = call.args.get(0).ok_or_else(|| ffi_error("missing call argument 0"))?;
-        offsets.push(call.args.get(1).ok_or_else(|| ffi_error("missing call argument 1"))?);
+        };
+        offsets.push(offset);
         current = base;
     }
     Ok((current, offsets))
@@ -255,8 +253,8 @@ pub fn is_tensor_data_pointer(data: &Expr) -> AResult<bool> {
 }
 
 /// The tensor whose data `data` points into, with the byte offsets that
-/// `tirx.ptr_byte_offset` layers add to it, outermost first, then the offset of
-/// an addressed element.
+/// pointer offsets add to it, outermost first, then the offset of an addressed
+/// element.
 pub fn data_source(data: &Expr) -> AResult<Option<(Var, Vec<Expr>)>> {
     let (base, mut offsets) = strip_byte_offsets(data)?;
     if let Some(tensor) = projected_buffer(&oref(base.clone()))? {

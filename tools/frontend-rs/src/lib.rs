@@ -210,7 +210,10 @@ pub(crate) fn substitute(node: ObjectRef, replacements: Map<Var, Expr>) -> Resul
 }
 
 fn normalize_host_tensor_maps(func: Function, tvm_version: String) -> Result<Map<String, Any>> {
-    service_result(emit::raw_tma::host_prelude::normalize(func, tvm_version))
+    service_result(
+        decode::pointers::spell_data_pointers(func)
+            .and_then(|func| emit::raw_tma::host_prelude::normalize(func, tvm_version)),
+    )
 }
 
 fn ptx_call_parts(call: Call, modifier_count: i64) -> Result<Array<Any>> {
