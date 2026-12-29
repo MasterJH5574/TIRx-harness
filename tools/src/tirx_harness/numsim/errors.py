@@ -128,6 +128,7 @@ _KERNEL_ERRORS = frozenset(
 # what the simulator models, or break a rule that no GPU test has confirmed.
 _KERNEL_ERROR_TYPES = frozenset(
     {
+        "endless_loop",
         "invalid_descriptor",
         "misaligned_load",
         "misaligned_store",

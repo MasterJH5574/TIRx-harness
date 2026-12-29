@@ -9,6 +9,7 @@ use tvm_tirx::tvm_ffi::Map;
 
 pub mod buffers;
 pub mod cuda_arch;
+pub mod endless_loops;
 pub mod expression_bindings;
 pub mod frontend;
 pub mod launch_limits;

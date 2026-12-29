@@ -9,6 +9,7 @@ use tvm_tirx::ir::{
 };
 use tvm_tirx::tvm_ffi::object::ObjectRef;
 use tvm_tirx::tvm_ffi::{Any, ObjectRefCore};
+use crate::analyze::endless_loops::unchanged_condition;
 use crate::analyze::util::static_string;
 use crate::analyze::util::tensor_var;
 use crate::analyze::util::prim_expr;
@@ -1859,6 +1860,19 @@ impl<'a> Emitter<'a> {
             self.emit_line(&format!("ctx.set_active_mask({iteration_mask});"));
         } else {
             return unsupported("Varying while condition did not lower to WarpMask");
+        }
+        if let Some(values) = unchanged_condition(self.ctx, self.plan, stmt)? {
+            let reason = if values.is_empty() {
+                "its condition is constant".to_owned()
+            } else {
+                format!("its body does not change what its condition reads ({})", values.join(", "))
+            };
+            let message = json_string(&format!("the loop never ends: {reason}"));
+            self.emit_line(&format!("if {iterations} != 0 {{"));
+            self.emit_step(&format!(
+                "    return Err(EngineError::refused(ErrorType::EndlessLoop, {message}).on_lane({live}.first_active().unwrap_or(0)));"
+            ));
+            self.emit_line("}");
         }
         self.emit_native_loop_enter("while", loop_site_id, &live, None);
         self.loop_live_masks.push(live.clone());

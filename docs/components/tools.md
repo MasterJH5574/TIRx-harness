@@ -124,6 +124,10 @@ for full signatures.
 - Hardware timing and some instruction results use deterministic
   representatives. Simulation time is not GPU latency, and numerical fidelity
   depends on the operation's documented model.
+- A `while` loop is reported as endless only when that is proven: it has no
+  `break` or trap, its condition reads only the thread's own variables, and nothing in
+  its body can change them. Any other loop that keeps running stops at the
+  iteration limit, which proves nothing.
 - NumSim is not a numerical oracle or a race/synchronization verifier. Use
   independent reference outputs, the two checkers below, and device tests.
 

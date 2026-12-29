@@ -182,6 +182,8 @@ error_types! {
     TmemNotAllocated => "tmem_not_allocated",
     // An instruction descriptor that the PTX ISA does not define.
     InvalidDescriptor => "invalid_descriptor",
+    // A loop whose condition can never change: proven, unlike the iteration limit.
+    EndlessLoop => "endless_loop",
 }
 
 /// The reason of an [`ErrorType`], and the lane where it is known. The text
