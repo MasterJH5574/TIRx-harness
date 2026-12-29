@@ -6,7 +6,7 @@ use tvm_tirx::tvm_ffi::object::ObjectRef;
 use tvm_tirx::tvm_ffi::{self, structural_map, Any, WalkOrder};
 
 use super::ptx::DecodedPtx;
-use super::TENSOR_DATA_PTR;
+use super::{DECL_TENSOR, TENSOR_DATA_PTR};
 use crate::analyze::buffers::call_op_name;
 use crate::analyze::util::{as_buffer, ffi_error, function_body, oref, same, AResult};
 use crate::tvm_compat::TryCast;
@@ -67,7 +67,8 @@ pub fn byte_offset_parts(call: &CallObj) -> AResult<Option<(Expr, Expr)>> {
 }
 
 /// `func` with `tensor.data` in place of a bare `tensor` whose address a pointer
-/// call takes, as in `ptr_byte_offset(tensor, n)`: both are the same C variable.
+/// call or a view takes, as in `ptr_byte_offset(tensor, n)` and
+/// `decl_tensor(tensor)`: both are the same C variable.
 pub fn spell_data_pointers(func: Function) -> AResult<Function> {
     let body = oref(function_body(&func)?);
     let spelled: ObjectRef = structural_map(
@@ -75,6 +76,9 @@ pub fn spell_data_pointers(func: Function) -> AResult<Function> {
         |call: Call| -> tvm_ffi::Result<Any> {
             let tensor = match pointer_call(&call) {
                 Ok(PointerCall::Forward(source)) => as_buffer(&source),
+                _ if matches!(call_op_name(&call), Ok(Some(name)) if name == DECL_TENSOR) => {
+                    call.args.get(0).and_then(|data| as_buffer(&oref(data)))
+                }
                 _ => None,
             };
             let Some(tensor) = tensor else {

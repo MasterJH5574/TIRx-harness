@@ -7,6 +7,7 @@ import inspect
 import numpy as np
 import pytest
 
+import tvm_tirx
 from tirx_harness import numsim, racecheck, synccheck
 from tirx_harness.numsim.errors import InvalidLaunchError, UnsupportedTIRxError
 from tvm_tirx.script import tirx as T
@@ -200,6 +201,63 @@ def test_a_wrong_tensor_map_address_is_found_in_every_spelling(offset, tmp_path)
             numsim.Engine().run(module, _OFFSET_INPUTS)
         messages.add(str(error.value).split(" at ")[0])
     assert len(messages) == 1, messages
+
+
+# Host lines before the encode call, and the address it takes: byte 256 of `output`.
+_DECLARED_ADDRESSES = {
+    "bound pointer": (
+        "p: T.let[T.Ptr(T.int32)] = T.ptr_byte_offset(output, 256, ty=INT32)",
+        "p",
+    ),
+    "offset of a bound pointer": (
+        "p: T.let[T.Ptr(T.int32)] = output.data",
+        "T.ptr_byte_offset(p, 256, ty=INT32)",
+    ),
+    "view of a tensor": (
+        "w = T.decl_tensor(output, ty_args=[T.Tensor((128,), 'int32')])",
+        "w.ptr_to([64])",
+    ),
+    "view of an offset": (
+        "w = T.decl_tensor(T.ptr_byte_offset(output, 128, ty=INT32), "
+        "ty_args=[T.Tensor((96,), 'int32')])",
+        "T.ptr_byte_offset(w, 128, ty=INT32)",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("line", "address"), _DECLARED_ADDRESSES.values(), ids=_DECLARED_ADDRESSES
+)
+def test_a_tensor_map_follows_a_declared_pointer(line, address, tmp_path):
+    kernel = tvm_tirx.script.from_source(
+        f"""@T.function
+def kernel(output: T.Tensor((4, 32), "int32")):
+    tensor_map: T.let[T.Ptr(T.TensorMap())] = T.stack_alloca("tensormap", 1)
+    {line}
+    T.cuda.tensormap_encode_tiled(
+        tensor_map, {address}, 32, 32, 1, descriptor_dtype="int32", rank=1, interleave=0,
+        swizzle=0, l2_promotion=2, oob_fill=0, force_cu_dtype=-1)
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=32))
+    lane = T.cuda.lane_id()
+    shared = T.alloc_shared((32,), "int32")
+    shared[lane] = lane
+    T.cuda.warp_sync()
+    T.ptx.fence.proxy.async_.shared__cta()
+    if lane == 0:
+        T.evaluate(T.ptx["cp.async.bulk.tensor.1d.global.shared::cta.tile.bulk_group"](
+            T.address_of(tensor_map), 0, T.address_of(shared[0])))
+        T.ptx.cp.async_.bulk.commit_group()
+        T.ptx.cp.async_.bulk.wait_group.read(0)
+""",
+        {"T": T, "INT32": _INT32},
+    )
+    inputs = {"output": np.zeros((4, 32), dtype=np.int32)}
+    result = numsim.Engine().run(numsim.transpile(kernel, cache_dir=tmp_path), inputs)
+    expected = np.zeros((4, 32), dtype=np.int32)
+    expected[2] = np.arange(32)
+    np.testing.assert_array_equal(result.outputs["output"], expected)
+    for checker in (synccheck, racecheck):
+        checker(kernel, inputs).require_clean()
 
 
 def test_a_tensor_map_address_without_a_tensor_names_its_line():
